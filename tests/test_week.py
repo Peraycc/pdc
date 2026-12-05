@@ -96,6 +96,19 @@ async def main():
           "модели показано, что она в тот момент спала")
     check(found and found[0]["level"] == "противоречие" and "спала" in found[0]["text"], "противоречие от модели — в отчёте")
 
+    # офлайн-пробел ядра (>4 ч за ночь) не даёт ложных ошибок «без сна»
+    st_gap = mind.sim.get(iid)
+    t_base = st_gap["timeline"][0][0]
+    st_gap["timeline"] = [
+        [t_base, t_base + 1800, "idle", "отдыхает", "room01", []],
+        [t_base + 4 * 86400, t_base + 4 * 86400 + 1800, "idle", "отдыхает", "room01", []],
+    ]
+    st_gap["act"] = None
+    mind.sim.save(iid, st_gap)
+    gap_rep = Audit(mind).run(iid, since=t_base, until=t_base + 4 * 86400 + 1800)
+    check(not any(f["rule"] == "без сна" for f in gap_rep["findings"]),
+          "Audit не ругается «без сна» на ночи, когда ядро было выключено")
+
     print(f"\n{sum(ok)}/{len(ok)} проверок пройдено")
     return all(ok)
 

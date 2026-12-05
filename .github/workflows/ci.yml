@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: minecraft/package-lock.json
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Python test suite
+        run: |
+          set -e
+          for t in tests/test_*.py; do
+            echo "=== $t ==="
+            python "$t"
+          done
+          python tools/check_world.py worlds/pur01 --sim 7
+
+      - name: Install & test Minecraft client
+        run: |
+          npm --prefix minecraft ci
+          npm --prefix minecraft test

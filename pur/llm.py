@@ -202,41 +202,65 @@ class Gateway:
             return r
 
     async def transcribe(self, data: bytes, filename: str, mime: str, language="") -> str:
-        model, prov = self.chain("audio")[0]
-        form = {"model": model, "response_format": "json"}
-        if language:
-            form["language"] = language
-        t0 = self.clock.time()
-        r = await self._post(f"{prov.url}/audio/transcriptions", prov, data=form,
-                             files={"file": (filename, data, mime)}, timeout=180)
-        ok = r.status_code < 400
-        self._stat("audio", model, prov, ok, self.clock.time() - t0)
-        if not ok:
-            raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
-        try:
-            return (r.json().get("text") or "").strip()
-        except ValueError:
-            return r.text.strip()
+        errors = []
+        for model, prov in self.chain("audio"):
+            form = {"model": model, "response_format": "json"}
+            if language:
+                form["language"] = language
+            t0 = self.clock.time()
+            try:
+                r = await asyncio.wait_for(
+                    self._post(f"{prov.url}/audio/transcriptions", prov, data=form,
+                               files={"file": (filename, data, mime)}, timeout=180),
+                    timeout=self.timeout("audio"),
+                )
+                if r.status_code >= 400:
+                    raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
+                self._stat("audio", model, prov, True, self.clock.time() - t0)
+                try:
+                    return (r.json().get("text") or "").strip()
+                except ValueError:
+                    return r.text.strip()
+            except asyncio.TimeoutError:
+                err = f"таймаут {self.timeout('audio'):.0f} с"
+                self._stat("audio", model, prov, False, err=err)
+                errors.append(f"{model}: {err}")
+                log.warning("%s (audio): %s", model, err)
+            except Exception as e:
+                err = str(e)[:200]
+                self._stat("audio", model, prov, False, self.clock.time() - t0, err=err)
+                errors.append(f"{model}: {err}")
+                log.warning("%s (audio): %s", model, err)
+        raise RuntimeError("ни одна модель audio не ответила: " + "; ".join(errors))
 
     async def speak(self, text: str, voice: str = "alloy") -> bytes:
         """Синтез речи (TTS). Возвращает mp3. Использует OpenAI-совместимый TTS API."""
-        model, prov = self.chain("tts")[0]
-        t0 = self.clock.time()
-
-        # Используем OpenAI-совместимый TTS API (/audio/speech)
-        try:
-            r = await self._post(f"{prov.url}/audio/speech", prov,
-                                json={"model": model, "input": text, "voice": voice, "response_format": "mp3"},
-                                timeout=60)
-            ok = r.status_code < 400
-            self._stat("tts", model, prov, ok, self.clock.time() - t0)
-            if not ok:
-                raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
-            log.info("синтезировала речь: %d символов → %d байт", len(text), len(r.content))
-            return r.content
-        except Exception as e:
-            self._stat("tts", model, prov, False, err=str(e)[:200])
-            raise RuntimeError(f"TTS синтез не удался: {e}")
+        errors = []
+        for model, prov in self.chain("tts"):
+            t0 = self.clock.time()
+            try:
+                r = await asyncio.wait_for(
+                    self._post(f"{prov.url}/audio/speech", prov,
+                               json={"model": model, "input": text, "voice": voice, "response_format": "mp3"},
+                               timeout=60),
+                    timeout=self.timeout("tts"),
+                )
+                if r.status_code >= 400:
+                    raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
+                self._stat("tts", model, prov, True, self.clock.time() - t0)
+                log.info("синтезировала речь: %d символов → %d байт", len(text), len(r.content))
+                return r.content
+            except asyncio.TimeoutError:
+                err = f"таймаут {self.timeout('tts'):.0f} с"
+                self._stat("tts", model, prov, False, err=err)
+                errors.append(f"{model}: {err}")
+                log.warning("%s (tts): %s", model, err)
+            except Exception as e:
+                err = str(e)[:200]
+                self._stat("tts", model, prov, False, self.clock.time() - t0, err=err)
+                errors.append(f"{model}: {err}")
+                log.warning("%s (tts): %s", model, err)
+        raise RuntimeError("TTS синтез не удался: " + "; ".join(errors))
 
     async def list_models(self, provider="main"):
         prov = self.providers.get(provider) or self.providers["main"]

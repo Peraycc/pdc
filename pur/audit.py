@@ -88,13 +88,17 @@ class Audit:
         loc = self.clock.local
 
         # 1. непрерывность дня
+        gaps = []
         for a, b in zip(tl, tl[1:]):
             if b[0] < a[1] - 60:
                 out.append(finding("ошибка", "накладываются", b[0], f"занятия накладываются: «{a[3]}» до {loc(a[1]):%H:%M} "
                                                                     f"и «{b[3]}» с {loc(b[0]):%H:%M}"))
             elif b[0] - a[1] > 30 * 60:
+                gaps.append((a[1], b[0]))
                 out.append(finding("заметка", "пробел", a[1], f"пробел в её жизни {human_gap(b[0] - a[1])} — "
                                                               "ядро не работало, жизнь продолжилась без подробностей"))
+        if tl and until - tl[-1][1] > 30 * 60:
+            gaps.append((tl[-1][1], until))
 
         # 2. сон каждую ночь
         sleeps = [x for x in tl if x[2] == "sleep"]
@@ -104,6 +108,10 @@ class Audit:
         nights = 0
         while (d + timedelta(hours=12)).timestamp() <= until:
             a, b = d.timestamp(), (d + timedelta(hours=12)).timestamp()
+            offline = sum(max(0, min(b, g1) - max(a, g0)) for g0, g1 in gaps)
+            if offline > 4 * 3600:
+                d += timedelta(days=1)
+                continue
             slept = sum(max(0, min(b, x[1]) - max(a, x[0])) for x in sleeps)
             nights += 1
             if slept < 3 * 3600:

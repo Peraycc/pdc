@@ -36,6 +36,9 @@ class ShortReconnect(logging.Filter):
     """Discord при обрыве сети пишет на каждую попытку переподключения простыню трейсбэка — оставляем одну строку."""
 
     def filter(self, record):
+        if record.name == "asyncio" and record.exc_info and isinstance(record.exc_info[1], ConnectionAbortedError):
+            if "_ProactorBasePipeTransport" in str(record.msg) or "10053" in str(record.exc_info[1]):
+                return False
         if record.name.startswith("discord") and record.exc_info and "reconnect" in str(record.msg).lower():
             exc = record.exc_info[1]
             cause = getattr(exc, "__cause__", None) or exc

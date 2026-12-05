@@ -108,12 +108,12 @@ class TelegramPlatform(Platform):
         me = await self.call("getMe")
         self.bot_id, self.username = me["id"], me.get("username", "")
         log.info("Telegram: бот @%s на связи", self.username)
-        offset, conflicts = 0, 0
+        offset, conflicts, wait = 0, 0, 5
         while not self._stop:
             try:
                 updates = await self.call("getUpdates", retries=1, offset=offset, timeout=50,
                                           allowed_updates=["message"])
-                conflicts = 0
+                conflicts, wait = 0, 5
             except Exception as e:
                 if "409" in str(e):
                     conflicts += 1
@@ -122,7 +122,8 @@ class TelegramPlatform(Platform):
                                   "телефоне). Останови её или дай v2 отдельного бота.")
                 else:
                     log.warning("getUpdates: %s", str(e) or type(e).__name__)
-                await asyncio.sleep(5)
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, 120)
                 continue
             for u in updates:
                 offset = u["update_id"] + 1

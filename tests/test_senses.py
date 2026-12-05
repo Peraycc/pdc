@@ -3,6 +3,7 @@
     python tests/test_senses.py
 """
 import asyncio
+import json
 import os
 import random
 import shutil
@@ -191,6 +192,37 @@ async def main():
     await mind.on_incoming(media_msg(media=["фото"], attachments=[{"kind": "image", "label": "фото", "ref": "PH"}]))
     await settle(mind, clock)
     check("не можешь это рассмотреть" in last(), "без модуля чувств — честная пометка")
+
+    # 6. перебор цепочки моделей в Gateway.transcribe() и Gateway.speak()
+    from pur.llm import Gateway, Provider
+    gw = Gateway(store, clock, providers={"main": Provider("main", "http://fake", "k")})
+    store.set_setting("model.audio", "bad-audio, good-audio")
+    store.set_setting("model.tts", "bad-tts, good-tts")
+
+    class FakeResp:
+        def __init__(self, code, data=None, content=b""):
+            self.status_code, self._data, self.content = code, data, content
+            self.text = json.dumps(data) if isinstance(data, dict) else ""
+
+        def json(self):
+            return self._data
+
+    async def fake_post(url, prov, **kw):
+        m = (kw.get("data") or kw.get("json") or {}).get("model")
+        if m == "bad-audio":
+            return FakeResp(400, {"error": "wrong model"})
+        if m == "good-audio":
+            return FakeResp(200, {"text": "привет с второй модели"})
+        if m == "bad-tts":
+            return FakeResp(503, {"error": "down"})
+        return FakeResp(200, content=b"ID3mp3bytes")
+
+    gw._post = fake_post
+    tr = await gw.transcribe(b"ogg", "v.ogg", "audio/ogg", "ru")
+    sp = await gw.speak("тест")
+    check(tr == "привет с второй модели" and sp == b"ID3mp3bytes",
+          "transcribe() и speak() перебирают цепочку моделей при ошибке первой")
+    await gw.close()
 
     print(f"\n{sum(ok)}/{len(ok)} проверок пройдено")
     return all(ok)

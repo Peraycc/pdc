@@ -184,6 +184,28 @@ async def main():
     await mind.memory.reflect(gcid)
     check(store.val("SELECT about FROM facts WHERE text='играет на барабанах'") == petya, "в группе факт привязан к участнику")
 
+    # 8. защита дневника от отказов модели (Claude refusal) и откат на chat
+    class RefusalLLM:
+        def chain(self, role):
+            return [("claude-test" if role == "smart" else "ds-test", type("P", (), {"name": "fake"})())]
+
+        async def chat(self, role, messages, **kw):
+            if role == "smart":
+                return "Я не могу написать это от первого лица как будто я сама Пур 01. Я Claude, сделан компанией Anthropic."
+            return "Весь вечер паяла датчик и слушала дождь за окном. На душе спокойно."
+
+    orig_llm = mind.memory.llm
+    mind.memory.llm = RefusalLLM()
+    store.run("INSERT INTO events(instance_id, ts, kind, text, significance, source, told) VALUES(?,?,?,?,?,?,0)",
+              iid, clock.time() - 3600, "sim", "проверяла датчик", 2, "sim")
+    before_d = store.val("SELECT COUNT(*) FROM diary WHERE kind='day'")
+    wrote_ok = await mind.memory.write_diary(iid, clock.time() - 86400)
+    after_d = store.val("SELECT COUNT(*) FROM diary WHERE kind='day'")
+    last_d = store.val("SELECT text FROM diary WHERE kind='day' ORDER BY id DESC LIMIT 1") or ""
+    check(wrote_ok and after_d == before_d + 1 and "Claude" not in last_d and "паяла" in last_d,
+          "дневник отверг отказ smart и сохранил запись через chat")
+    mind.memory.llm = orig_llm
+
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)
 

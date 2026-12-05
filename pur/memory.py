@@ -17,11 +17,20 @@ SESSION_END = 10 * 60
 REFLECT_EVERY = 20
 MIN_FOR_REFLECT = 4
 CYRILLIC = re.compile(r"[а-яё]", re.I)
+REFUSAL_RE = re.compile(
+    r"(?:я\s*[—–-]?\s*claude|made by anthropic|компани\w+\s+anthropic|i'?m claude|i cannot|"
+    r"я не могу (?:написать|выполнить|вести|отыгрывать)|от первого лица как будто|как ии-?ассистент|языковая модель)",
+    re.I,
+)
 
 
 def russian(text, min_share=0.5):
     letters = re.findall(r"[a-zа-яё]", text or "", re.I)
     return bool(letters) and len(CYRILLIC.findall(text)) / len(letters) >= min_share
+
+
+def is_refusal(text):
+    return bool(REFUSAL_RE.search(text or ""))
 
 
 class Keeper:
@@ -111,18 +120,29 @@ class Keeper:
             facts=facts_txt, self_facts=self_txt, loops=loops_txt, dialog=dialog, people_block=people_block,
             bond_block=bond_block, bond_field=bond_field,
             about_hint="" if dm else " В группе у каждого факта о человеке укажи \"about\": id участника.")
-        raw = await self.llm.chat("smart", [{"role": "user", "content": prompt}], max_tokens=2000, temperature=0.3)
-        data = parse_json(raw)
+        reflect_msgs = [{"role": "system", "content": prompts.REFLECT_SYS}, {"role": "user", "content": prompt}]
+        raw = await self.llm.chat("smart", reflect_msgs, max_tokens=2000, temperature=0.3, json_mode=True)
+        data = None if is_refusal(raw) else parse_json(raw)
+        if not data:
+            smart_m = self.llm.chain("smart")[0][0]
+            chat_m = self.llm.chain("chat")[0][0]
+            if chat_m != smart_m:
+                log.warning("рефлексия: smart (%s) не дал JSON/отказал — пробую chat (%s)", smart_m, chat_m)
+                try:
+                    raw2 = await self.llm.chat("chat", reflect_msgs, max_tokens=2000, temperature=0.3, json_mode=True)
+                    data = None if is_refusal(raw2) else parse_json(raw2)
+                except Exception:
+                    data = None
         if not data:
             log.warning("рефлексия: модель вернула не JSON: %r", (raw or "")[:200])
             return
         upd = {"since_reflect": 0}
         summary = str(data.get("summary") or "").strip()
-        if summary and russian(summary):
+        if summary and russian(summary) and not is_refusal(summary):
             upd["summary"] = summary[:2000]
         mind.patch_conv(cid, **upd)
         mood = str(data.get("mood") or "").strip()
-        if mood and russian(mood):
+        if mood and russian(mood) and not is_refusal(mood):
             self.store.patch_state("instances", iid, mood=mood[:80])
         added, replaced = self.save_facts(iid, cid, conv, data, known_ids, speakers, now)
         new_loops, closed = self.save_loops(iid, cid, conv, data, {x["id"] for x in loops}, now)
@@ -132,7 +152,7 @@ class Keeper:
                 uid = int(str(uid).strip().lstrip("id="))
             except ValueError:
                 continue
-            if uid in speakers and str(text).strip():
+            if uid in speakers and str(text).strip() and not is_refusal(str(text)):
                 self.store.run("INSERT OR REPLACE INTO people(instance_id, user_id, scope, text, ts) VALUES(?,?,?,?,?)",
                                iid, uid, scope, str(text).strip()[:600], now)
         delta = 0
@@ -201,13 +221,17 @@ class Keeper:
     def save_loops(self, iid, cid, conv, data, open_ids, now):
         added = closed = 0
         uid = conv["user_id"] if conv["kind"] == "dm" else None
+        her_name = self.mind.char.name.lower()
         for x in data.get("loops") or []:
             if not isinstance(x, dict) or not str(x.get("text") or "").strip():
+                continue
+            loop_txt = str(x["text"]).strip()
+            ask = str(x.get("ask") or "").strip() or f"как прошло: {loop_txt}"
+            if is_refusal(loop_txt) or her_name in loop_txt.lower() or her_name in ask.lower():
                 continue
             due = self.parse_when(x.get("when"), now)
             if due is None or due < now - 3600:
                 continue
-            ask = str(x.get("ask") or "").strip() or f"как прошло: {x['text']}"
             if conv["kind"] != "dm":
                 try:
                     uid = int(str(x.get("about", "")).strip().lstrip("id="))
@@ -259,14 +283,23 @@ class Keeper:
         day = day_label(self.clock.local(since_ts + 3600))
         prompt = prompts.DIARY.format(name=name, day=day, dialog=dialog or "(не переписывались)",
                                       events="\n".join(f"- {e['text']}" for e in events) or "(ничего особенного)")
-        for attempt in range(2):
-            text = (await self.llm.chat("smart", [{"role": "user", "content": prompt}], max_tokens=1200,
-                                        temperature=0.7)).strip()
+        diary_msgs = [{"role": "system", "content": prompts.DIARY_SYS}, {"role": "user", "content": prompt}]
+        roles = ["smart", "smart"]
+        smart_m = self.llm.chain("smart")[0][0]
+        chat_m = self.llm.chain("chat")[0][0]
+        if chat_m != smart_m:
+            roles.append("chat")
+        for attempt, role in enumerate(roles):
+            try:
+                text = (await self.llm.chat(role, diary_msgs, max_tokens=1200, temperature=0.7)).strip()
+            except Exception as e:
+                log.warning("дневник: сбой модели %s: %s", role, str(e)[:120])
+                continue
             text = re.sub(r"^```\w*|```$", "", text).strip()
-            if russian(text) and len(text) >= 40 and text[-1:] in ".!?…)»":
+            if russian(text) and not is_refusal(text) and len(text) >= 40 and text[-1:] in ".!?…)»":
                 self.store.run("INSERT INTO diary(instance_id, conv_id, kind, day, text, ts) VALUES(?,?,?,?,?,?)",
                                iid, None, "day", day, text[:1500], self.clock.time())
                 log.info("дневник за %s: %s", day, text[:120])
                 return True
-            log.warning("дневник не прошёл проверку (попытка %d): %r", attempt + 1, text[:120])
+            log.warning("дневник не прошёл проверку (попытка %d, %s): %r", attempt + 1, role, text[:120])
         return False

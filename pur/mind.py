@@ -930,6 +930,7 @@ class Mind:
             first = re.split(r"(?<=[.!?])\s", stage["prompt"].strip(), maxsplit=2)
             parts.append(prompts.STAGE_REMINDER.format(name=stage.get("name", ""), line=" ".join(first[:2])[:300]))
         parts.append(hint)
+        parts.append(prompts.JSON_REMINDER)
         return "\n\n".join(p for p in parts if p)
 
     # ---------- куда писать ----------

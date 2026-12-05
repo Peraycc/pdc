@@ -351,6 +351,7 @@ class Nav extends EventEmitter {
     }
 
     if (goal.isEnd(cur.x, cur.y, cur.z) && (bot.entity.onGround || bot.entity.isInWater) && !this.search) {
+      this.lastY = e.position.y
       // на лестнице цель «пришли» не засчитываем: на клетке лестницы нельзя бросать управление (стянет вниз),
       // продолжаем, пока не сойдём на твёрдую землю/воду — путь после лестницы всегда ведёт дальше
       const onLadder = this.onLadder()
@@ -362,9 +363,10 @@ class Nav extends EventEmitter {
 
     if (this.search && !(airborne && this.path)) this.think()
     if (!this.path) {
+      this.lastY = e.position.y
       // путей нет: может, стоит у края, откуда хозяин только что спрыгнул? повторим его прыжок.
       if (this.ownerJumpChance(cur)) { this.head.tick(); return }
-      this.release()
+      if (this.onLadder()) { this.release(); bot.setControlState('sneak', true) } else this.release()
       if (!this.search && Date.now() >= Math.max(this.retryAt, this.coolUntil)) this.plan()
       this.idle()
       return
@@ -397,6 +399,7 @@ class Nav extends EventEmitter {
       this.failures = 0
       this.still = 0
       this.off = 0
+      this.lastY = this.bot.entity ? this.bot.entity.position.y : null
       this.climbHold = this.climbHoldFor(r.path) // клетка стены лестницы (упор в неё, если придётся висеть)
       return
     }
@@ -443,7 +446,7 @@ class Nav extends EventEmitter {
     }
     if (this.idx >= path.length) {
       this.path = null
-      this.release()
+      if (this.onLadder()) { this.release(); bot.setControlState('sneak', true) } else this.release()
       if (this.partial || !this.goal.isEnd(cur.x, cur.y, cur.z)) this.retryAt = Date.now() + 200
       return
     }
@@ -457,7 +460,7 @@ class Nav extends EventEmitter {
 
     // сбились с пути
     const far = (n) => Math.abs(cur.x - n.x) > 2 || Math.abs(cur.z - n.z) > 2 || Math.abs(cur.y - n.y) > 3
-    const falling = !e.onGround && !e.isInWater && (t.move === 'drop' || t.move === 'jump')
+    const falling = !e.onGround && !e.isInWater && (t.move === 'drop' || t.move === 'jump' || t.move === 'climb_down')
     if (far(t) && far(prev) && !falling) { // в полёте спуска/прыжка высота и должна быть «не та»
       if (++this.off > 12) { this.log('nav', `сбилась с пути у ${fmt(cur)}`); this.off = 0; this.path = null; this.plan(); return }
     } else this.off = 0
@@ -638,7 +641,17 @@ class Nav extends EventEmitter {
         break
       }
       case 'climb_down':
-        if (flatTo(t) < 0.3) aim = null
+        {
+          const wall = ladderWall(w, t) || ladderWall(w, prev)
+          if (wall && !this.onLadder() && pos.y >= t.y + 0.95) {
+            c.sneak = true
+            const tx = t.x + 0.5 - wall[0] * 0.08
+            const tz = t.z + 0.5 - wall[1] * 0.08
+            aim = Math.hypot(tx - pos.x, tz - pos.z) < 0.04 ? null : { x: tx, z: tz }
+          } else if (flatTo(t) < 0.3) {
+            aim = null
+          }
+        }
         pitch = -0.8
         break
       case 'bridge': {
@@ -723,7 +736,7 @@ class Nav extends EventEmitter {
           this.mlg = null
         }
       }
-      this.release()
+      if (this.onLadder()) { this.release(); bot.setControlState('sneak', true) } else this.release()
       return true
     }
     // приземлились в этот тик, а вода ещё не поставлена — ставим сейчас (сервер обработает её раньше приземления)
@@ -731,7 +744,7 @@ class Nav extends EventEmitter {
       this.aimAt(server, m.land)
       bot.activateItem()
       this.mlg = { phase: 'placed', at: new Vec3(Math.floor(m.land.x), Math.round(m.land.y), Math.floor(m.land.z)), ticks: 0, wait: 0 }
-      this.release()
+      if (this.onLadder()) { this.release(); bot.setControlState('sneak', true) } else this.release()
       return true
     }
     if (e.onGround || e.isInWater || this.onLadder()) {
@@ -1200,7 +1213,7 @@ class Nav extends EventEmitter {
     this.log('nav', `застряла у ${fmt(cur)} → ${fmt(t)} ${t.move}`)
     this.emit('stuck', { at: cur, to: t })
     this.snap('застряла')
-    if (this.strikes % 2 === 1) {
+    if (this.strikes % 2 === 1 && t.move !== 'climb_down') {
       this.forceJumpUntil = Date.now() + 250
       return false
     }
