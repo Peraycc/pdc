@@ -1,0 +1,218 @@
+# Звери и птицы для фотоловушек и встреч (предварительная версия)
+# Еловый лес на южной окраине Москвы.
+# months — когда встречается; spots — у каких ловушек (edge опушка, clearing просека, stream ручей, lake озеро, fields поле)
+# weight — частота на кадрах; significance — 1…5; night — чаще на ночных кадрах (ИК)
+# actions — что может быть на кадре (модель выбирает и дорисовывает деталь)
+# tracks — оставляет заметные следы на снегу
+
+all_year: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+warm: [4, 5, 6, 7, 8, 9, 10]
+
+fauna:
+  - id: hare
+    name: заяц-беляк
+    months: all_year
+    spots: [edge, clearing, fields]
+    weight: 10
+    significance: 2
+    night: true
+    tracks: true
+    note: с ноября белеет
+    actions: [сидит столбиком, пробежал смазанным пятном, грызёт кору, смотрит прямо в камеру]
+
+  - id: fox
+    name: лиса
+    months: all_year
+    spots: [edge, stream, fields]
+    weight: 7
+    significance: 3
+    night: true
+    tracks: true
+    actions: [нюхает ловушку, мышкует, прошла хвостом к камере, сидит и смотрит]
+
+  - id: squirrel
+    name: белка
+    months: all_year
+    spots: [edge, clearing, stream]
+    weight: 9
+    significance: 2
+    actions: [с шишкой, вниз головой по стволу, прыгнула прямо на объектив]
+
+  - id: boar
+    name: кабан
+    months: all_year
+    spots: [clearing, stream]
+    weight: 4
+    significance: 3
+    night: true
+    tracks: true
+    actions: [роет землю, целое семейство с полосатыми поросятами, чешется о ёлку]
+
+  - id: moose
+    name: лось
+    months: all_year
+    spots: [clearing, lake, edge]
+    weight: 3
+    significance: 4
+    tracks: true
+    actions: [идёт через просеку, ест ветки, стоит в тумане]
+
+  - id: roe
+    name: косуля
+    months: all_year
+    spots: [edge, fields, clearing]
+    weight: 3
+    significance: 4
+    tracks: true
+    actions: [замерла и смотрит, две косули, прыжок через кадр]
+
+  - id: marten
+    name: куница
+    months: all_year
+    spots: [clearing, stream]
+    weight: 2
+    significance: 3
+    night: true
+    tracks: true
+    actions: [на поваленном стволе, мелькнула, глаза светятся в ИК]
+
+  - id: raccoon_dog
+    name: енотовидная собака
+    months: [4, 5, 6, 7, 8, 9, 10, 11]
+    spots: [stream, lake]
+    weight: 3
+    significance: 3
+    night: true
+    actions: [копается у воды, идёт вперевалку]
+
+  - id: badger
+    name: барсук
+    months: [4, 5, 6, 7, 8, 9, 10]
+    spots: [edge, clearing]
+    weight: 2
+    significance: 3
+    night: true
+    actions: [пыхтит у норы, тащит траву]
+
+  - id: hedgehog
+    name: ёж
+    months: [5, 6, 7, 8, 9]
+    spots: [edge, fields]
+    weight: 4
+    significance: 2
+    night: true
+    actions: [топает через кадр, свернулся]
+
+  - id: beaver
+    name: бобр
+    months: [4, 5, 6, 7, 8, 9, 10, 11]
+    spots: [lake, stream]
+    weight: 2
+    significance: 4
+    night: true
+    actions: [тащит ветку, плывёт, грызёт осину]
+
+  - id: mallard
+    name: кряквы
+    months: [4, 5, 6, 7, 8, 9, 10, 11]
+    spots: [lake]
+    weight: 6
+    significance: 1
+    actions: [стайкой на воде, утка с утятами]
+
+  - id: heron
+    name: серая цапля
+    months: [4, 5, 6, 7, 8, 9]
+    spots: [lake, stream]
+    weight: 2
+    significance: 3
+    actions: [стоит на одной ноге, поймала рыбу]
+
+  - id: raven
+    name: ворон
+    months: all_year
+    spots: [edge, clearing, fields, lake]
+    weight: 5
+    significance: 2
+    actions: [сел на ловушку, клюёт что-то в снегу, смотрит одним глазом]
+
+  - id: jay
+    name: сойка
+    months: all_year
+    spots: [edge, clearing]
+    weight: 6
+    significance: 1
+    actions: [с жёлудем, села прямо на ловушку]
+
+  - id: woodpecker
+    name: большой пёстрый дятел
+    months: all_year
+    spots: [edge, clearing, stream]
+    weight: 5
+    significance: 1
+    actions: [долбит ель, вниз головой]
+
+  - id: bullfinch
+    name: снегири
+    months: [11, 12, 1, 2, 3]
+    spots: [edge, fields]
+    weight: 4
+    significance: 2
+    actions: [стайка на рябине, красные точки на снегу]
+
+  - id: tit
+    name: синицы
+    months: all_year
+    spots: [edge, clearing, stream]
+    weight: 6
+    significance: 1
+    actions: [толпятся у объектива]
+
+  - id: owl
+    name: серая неясыть
+    months: all_year
+    spots: [clearing, edge]
+    weight: 1.5
+    significance: 4
+    night: true
+    actions: [сидит на ветке, пролетела бесшумно, смотрит прямо в ИК]
+
+  - id: vole
+    name: полёвка
+    months: all_year
+    spots: [edge, fields, stream]
+    weight: 6
+    significance: 1
+    night: true
+    actions: [шмыгнула, сидит на снегу]
+
+  - id: dog
+    name: собака собачника
+    months: all_year
+    spots: [edge, fields]
+    weight: 3
+    significance: 2
+    actions: [нюхает ловушку, бежит за палкой]
+
+  - id: cat
+    name: рыжий кот
+    months: all_year
+    spots: [edge, fields]
+    weight: 1
+    significance: 3
+    night: true
+    note: тот самый, с крыльца; она его узнаёт
+    actions: [охотится на краю поля, смотрит в камеру с видом хозяина]
+
+  - id: lynx
+    name: рысь?
+    months: all_year
+    spots: [clearing]
+    weight: 0.1
+    significance: 5
+    night: true
+    note: так близко к городу — почти невозможно; кадр смазан, и она не уверена — может, просто очень большой кот
+    actions: [смазанный силуэт с кисточками на ушах]
+
+# что можно разглядеть по следам на снегу (forest_tracks_snow)
+tracks_from: [hare, fox, boar, moose, roe, marten, squirrel, dog]

@@ -1,0 +1,88 @@
+# Долгие дела Пур 01 (предварительная версия)
+# Проект — цепочка шагов. Шаг делается в своём занятии (activity) и требует часов работы (hours)
+# или ожидания (wait_days). fail — шанс, что шаг не удался: тогда событие и повтор.
+# start: initial — уже идёт при создании инстанса; after — после других проектов; pool — может взяться сама.
+# Состояние проекта (шаг, прогресс, неудачи) хранится в инстансе — на «как там ловушка?» она отвечает из него.
+
+initial_state:            # с чего начинается её жизнь в новом инстансе
+  trap4: {step: wait}     # детали уже заказаны, ждёт посылку
+  book_electronics: {step: ch3}
+  physics_waves: {step: ch1}
+
+projects:
+  - id: trap4
+    name: фотоловушка №4 своими руками
+    why: хочет поставить ловушку у озера, а готовая слишком дорогая
+    start: initial
+    steps:
+      - {id: plan,     name: продумать схему,          activity: study_el, hours: [1, 2]}
+      - {id: order,    name: заказать детали,          instant: true}
+      - {id: wait,     name: ждать посылку,            wait_days: [3, 10], ends_with: misha_parcel}
+      - {id: assemble, name: собрать плату,            activity: solder, hours: [3, 5], fail: 0.2}
+      - {id: flash,    name: прошить и научить её видеть движение, activity: solder, hours: [2, 4], fail: 0.3}
+      - {id: case,     name: сделать корпус от снега,  activity: solder, hours: [1, 2]}
+      - {id: install,  name: поставить у озера,        activity: traps, place: lake}
+    done: {unlock_trap: t4, significance: 4}
+
+  - id: radio
+    name: старый радиоприёмник из кладовки
+    why: нашла в кладовке ламповый приёмник и хочет услышать, как он гудит
+    start: pool
+    steps:
+      - {id: find,     name: вытащить из кладовки и почистить, activity: solder, hours: [1, 1.5], requires: {p03_home: false}}
+      - {id: diagnose, name: "найти, что сгорело",       activity: solder, hours: [2, 3], fail: 0.3}
+      - {id: order,    name: заказать конденсаторы,    instant: true}
+      - {id: wait,     name: ждать посылку,            wait_days: [4, 8], ends_with: misha_parcel}
+      - {id: repair,   name: перепаять,                activity: solder, hours: [2, 3], fail: 0.25}
+      - {id: test,     name: включить,                 activity: solder, hours: [0.5, 1], fail: 0.3, on_fail: diagnose}
+    done: {unlock_activity_variant: {idle: слушает старое радио}, significance: 4, tags: [sound]}
+
+  - id: weather_station
+    name: свой термометр за окном
+    why: хочет знать, сколько градусов, своими датчиками, а не из интернета
+    start: {after: [trap4]}
+    steps:
+      - {id: plan,     name: выбрать датчик,           activity: study_el, hours: [1, 2]}
+      - {id: wait,     name: ждать посылку,            wait_days: [3, 7], ends_with: misha_parcel}
+      - {id: assemble, name: собрать и вывести на монитор, activity: solder, hours: [2, 4], fail: 0.25}
+      - {id: mount,    name: повесить за окно,         activity: solder, hours: [0.5, 1]}
+    done: {unlock: own_thermometer, significance: 3}   # дальше может называть температуру «по своему датчику»
+
+  - id: book_electronics
+    name: «Искусство схемотехники»
+    why: хочет понимать, что паяет, а не просто повторять схемы
+    start: initial
+    activity: study_el
+    chapters:             # главы как шаги; часы на главу
+      - {id: ch1, name: "основы — напряжение, ток, сопротивление", hours: [3, 5]}
+      - {id: ch2, name: конденсаторы и фильтры,  hours: [3, 5]}
+      - {id: ch3, name: диоды и выпрямители,      hours: [3, 5]}
+      - {id: ch4, name: транзисторы,              hours: [5, 8]}
+      - {id: ch5, name: операционные усилители,   hours: [5, 8]}
+      - {id: ch6, name: цифровая логика,          hours: [4, 6]}
+      - {id: ch7, name: микроконтроллеры,         hours: [5, 8]}
+    done: {significance: 3}
+
+  - id: physics_waves
+    name: физика — колебания и волны
+    why: хочет понять, что такое звук на самом деле
+    start: initial
+    activity: study_ph
+    chapters:
+      - {id: ch1, name: гармонические колебания,  hours: [3, 5]}
+      - {id: ch2, name: резонанс,                 hours: [3, 5]}
+      - {id: ch3, name: волны,                    hours: [3, 5]}
+      - {id: ch4, name: звук,                     hours: [4, 6]}
+      - {id: ch5, name: как слышит ухо,           hours: [3, 5]}
+    done: {significance: 4, tags: [sound]}
+
+  - id: physics_light
+    name: физика — свет и оптика
+    why: после звёзд захотелось понять, почему они мерцают
+    start: {after: [physics_waves], requires_log: stars}
+    activity: study_ph
+    chapters:
+      - {id: ch1, name: что такое свет,            hours: [3, 5]}
+      - {id: ch2, name: линзы и телескопы,         hours: [3, 5]}
+      - {id: ch3, name: почему мерцают звёзды,     hours: [2, 4]}
+    done: {significance: 3}

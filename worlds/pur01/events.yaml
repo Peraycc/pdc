@@ -1,0 +1,437 @@
+# Шаблоны событий Пур 01 (предварительная версия)
+#
+# during      — в каких занятиях может случиться (или trigger — по условию, без занятия)
+# chance      — вероятность за одно занятие (per: activity, по умолчанию) или за час (per: hour)
+# requires    — доп. условия: months, temp_below, snow_ground, wind_above, lake_ice, dark, daylight,
+#               p03_home, place, studio_day, sky (meteor_shower …)
+# significance — 1…5 (или [мин, макс]); от неё зависит, захочет ли она рассказать сама
+# tell        — low — рассказывает неохотно, только если спросят или к слову (по умолчанию — по значимости)
+# mood        — сдвиг настроения; needs — сдвиг потребностей (минус — удовлетворяет); charge — сдвиг заряда
+# effects     — end_activity | go_home | project_ok | project_fail | project_wait | lake_frozen | once_per_season
+# text        — запись в журнал; {…} — подстановки; color: true — деталь дописывает модель
+
+events:
+
+  # --- фотоловушки ------------------------------------------------------------
+  - id: trap_check
+    during: [traps]
+    per: trap               # проверяется для каждой установленной ловушки
+    outcomes:               # один исход на ловушку, по весам
+      - {event: trap_catch,       weight: 70}
+      - {event: trap_empty,       weight: 15}
+      - {event: trap_battery,     weight: 6}
+      - {event: trap_frost,       weight: 8,  requires: {temp_below: 0}}
+      - {event: trap_branch,      weight: 6,  requires: {wind_above: 8}}
+      - {event: trap_boar_turned, weight: 3}
+      - {event: trap_snow,        weight: 6,  requires: {months: [11, 12, 1, 2, 3]}}
+      - {event: trap_self,        weight: 3}
+
+  - id: trap_catch
+    pick: fauna             # зверь по сезону и месту ловушки (fauna.yaml); значимость — от зверя
+    count: [1, 3]           # сколько разных зверей на одной ловушке
+    mood: {valence: 0.25, arousal: 0.2}
+    text: "ловушка «{trap}»: {animal} — {action}"
+    color: true
+
+  - id: trap_empty
+    significance: 1
+    mood: {valence: -0.05}
+    text: "ловушка «{trap}»: пусто"
+
+  - id: trap_battery
+    significance: 2
+    mood: {valence: -0.1}
+    text: "ловушка «{trap}»: села батарейка, ничего не сняла за {days} дня"
+
+  - id: trap_frost
+    significance: 1
+    text: "ловушка «{trap}»: иней на объективе, всё в молоке"
+
+  - id: trap_branch
+    significance: 2
+    mood: {valence: 0.05}
+    text: "ловушка «{trap}»: {n} кадров качающейся ветки"
+
+  - id: trap_boar_turned
+    significance: 3
+    mood: {valence: 0.1, arousal: 0.15}
+    text: "ловушка «{trap}»: кабан развернул её, дальше кадры неба"
+
+  - id: trap_snow
+    significance: 1
+    text: "ловушка «{trap}»: залепило снегом"
+
+  - id: trap_self
+    significance: 2
+    mood: {valence: 0.1}
+    text: "ловушка «{trap}»: сняла сама себя — крупно экран и ухо"
+
+  # --- лес и поле -------------------------------------------------------------
+  - id: forest_moose_live
+    during: [traps]
+    chance: 0.04
+    requires: {daylight: true}
+    significance: 4
+    mood: {valence: 0.3, arousal: 0.4}
+    text: вживую видела лося на опушке
+    color: true
+
+  - id: forest_tracks_snow
+    during: [traps, walk]
+    chance: 0.4
+    requires: {snow_ground: true}
+    significance: 2
+    mood: {valence: 0.1}
+    text: "следы на снегу: {animal}"
+    pick: fauna_tracks
+    color: true
+
+  - id: lake_ice_crack
+    during: [traps]
+    chance: 0.3
+    requires: {lake_ice: true}
+    significance: 2
+    mood: {valence: 0.15, arousal: -0.05}
+    text: слушала, как трещит лёд на озере
+    tags: [sound]           # годится для «папки со звуками»
+
+  - id: fields_fog
+    during: [traps, walk]
+    chance: 0.1
+    requires: {hours: [9, 12]}
+    significance: 1
+    mood: {arousal: -0.1}
+    text: туман над полем
+
+  - id: raven_follow
+    during: [traps, walk]
+    chance: 0.08
+    significance: 2
+    mood: {arousal: 0.1}
+    text: ворон летел следом почти до дома
+
+  - id: stranger_hide
+    during: [traps, walk]
+    chance: 0.12
+    studio_off_mult: 1.5    # в выходные людей больше
+    significance: 3
+    mood: {valence: -0.1, arousal: 0.3}
+    text: "встретила {stranger} и пряталась за ёлкой"
+    pick: strangers         # по сезону из npcs.yaml
+
+  - id: spruce_creak
+    during: [traps, idle]
+    chance: 0.15
+    requires: {wind_above: 6}
+    significance: 1
+    text: скрипели ели на ветру
+    tags: [sound]
+
+  - id: low_charge_return
+    trigger: {charge_below: critical, outdoors: true}
+    significance: 4
+    mood: {valence: -0.2, arousal: 0.4}
+    effects: [go_home]
+    text: заряд упал, пришлось развернуться домой — еле дошла
+
+  - id: cold_drain
+    during: [traps, walk]
+    chance: 0.3
+    requires: {temp_below: -10}
+    significance: 2
+    charge: -5
+    text: на морозе заряд таял на глазах
+
+  # --- дом и студия -----------------------------------------------------------
+  - id: misha_parcel
+    trigger: {project_wait_done: true}
+    significance: 3
+    mood: {valence: 0.25, arousal: 0.2}
+    effects: [project_ok]
+    text: "на крыльце посылка с деталями — {parcel}"
+
+  - id: misha_note
+    trigger: {per: day, chance: 0.08, studio_day: true}
+    significance: 2
+    mood: {valence: 0.1}
+    text: "записка от Миши: {note}"
+    color: true
+
+  - id: misha_bump
+    during: [clean]
+    chance: 0.05
+    significance: 3
+    mood: {arousal: 0.25}
+    text: "Миша задержался в студии, столкнулись — {words}"
+    color: true
+
+  - id: misha_tea
+    during: [clean, clean_big]
+    chance: 0.2
+    significance: 1
+    text: Миша опять оставил кружку с чаем на пульте
+
+  - id: p03_bump
+    trigger: {per: hour, chance: 0.04, p03_home: true, place: house}
+    significance: 3
+    tell: low
+    mood: {valence: -0.25, arousal: 0.3}
+    text: столкнулась с 03 в коридоре
+    color: true
+
+  - id: p03_wait_door
+    trigger: {per: day, chance: 0.4, studio_day: true, hours: [9, 10.5]}
+    significance: 1
+    tell: low
+    text: ждала у двери, пока 03 уйдёт в студию
+
+  - id: p03_voice
+    during: [idle]
+    chance: 0.05
+    requires: {p03_home: true}
+    significance: 2
+    tell: low
+    mood: {valence: -0.1}
+    text: слышала через стену, как 03 что-то напевает
+
+  - id: p00_door
+    during: [idle]
+    chance: 0.03
+    requires: {place: house}
+    significance: 2
+    tell: low
+    mood: {valence: -0.05, arousal: -0.05}
+    text: постояла у закрытой двери 00
+
+  - id: studio_found_item
+    during: [clean, clean_big]
+    chance: 0.1
+    significance: 2
+    mood: {valence: 0.1}
+    text: "нашла в студии {item}"
+    color: true
+
+  - id: power_out
+    during: [clean, clean_big, solder, film, series, game]
+    per: hour
+    chance: 0.003
+    storm_mult: 5
+    significance: 3
+    mood: {arousal: 0.3}
+    effects: [end_activity]
+    text: выбило пробки — всё погасло
+
+  - id: cat_porch
+    during: [idle, book]
+    chance: 0.15
+    requires: {place: house}
+    significance: 2
+    mood: {valence: 0.15}
+    needs: {social: -0.05}
+    text: на крыльцо пришёл рыжий кот
+
+  # --- пайка и учёба ----------------------------------------------------------
+  - id: solder_ok
+    trigger: {project_step_done: solder}
+    significance: 3
+    mood: {valence: 0.35, arousal: 0.3}
+    effects: [project_ok]
+    text: "заработало: {project_step}"
+
+  - id: solder_burn
+    during: [solder]
+    chance: 0.1
+    significance: 2
+    mood: {valence: -0.1, arousal: 0.2}
+    text: спалила резистор — запах на всю комнату
+
+  - id: solder_missing
+    during: [solder]
+    chance: 0.08
+    significance: 2
+    mood: {valence: -0.1}
+    effects: [project_wait]
+    text: "не хватает детали: {part}"
+    color: true
+
+  - id: solder_stuck
+    during: [solder]
+    chance: 0.1
+    significance: 2
+    mood: {valence: -0.15}
+    effects: [project_fail]
+    text: "не работает, и непонятно почему: {project_step}"
+
+  - id: study_click
+    during: [study_el, study_ph]
+    chance: 0.15
+    significance: 3
+    mood: {valence: 0.25, arousal: 0.15}
+    text: "наконец поняла {topic}"
+    color: true
+
+  - id: study_stuck
+    during: [study_el, study_ph]
+    chance: 0.12
+    significance: 2
+    mood: {valence: -0.1}
+    text: "застряла на {topic}"
+    color: true
+
+  - id: project_done
+    trigger: {project_done: true}
+    significance: 4
+    mood: {valence: 0.4, arousal: 0.4}
+    text: "закончила: {project}"
+
+  # --- медиа и игры -----------------------------------------------------------
+  - id: series_cliffhanger
+    during: [series]
+    chance: 0.25
+    significance: 2
+    mood: {arousal: 0.2}
+    text: "серия кончилась на самом интересном — {media}"
+
+  - id: series_finale
+    trigger: {media_finished: series}
+    significance: 3
+    mood: {valence: 0.1, arousal: 0.1}
+    text: "досмотрела {media}"
+    color: true
+
+  - id: film_loved
+    during: [film]
+    chance: 0.2
+    significance: 3
+    mood: {valence: 0.3, arousal: 0.2}
+    text: "очень понравился фильм — {media}"
+    color: true
+
+  - id: film_sad_end
+    during: [film]
+    chance: 0.2
+    significance: 2
+    mood: {valence: -0.25, arousal: -0.1}
+    text: "грустный финал — {media}"
+    color: true
+
+  - id: game_beat_hard
+    during: [game]
+    chance: 0.2
+    significance: 3
+    mood: {valence: 0.3, arousal: 0.3}
+    text: "прошла сложное место — {media}"
+    color: true
+
+  - id: game_rage
+    during: [game]
+    chance: 0.1
+    significance: 2
+    mood: {valence: -0.15, arousal: 0.3}
+    text: "застряла и злится на себя — {media}"
+
+  - id: news_item
+    during: [news]
+    chance: 1.0
+    significance: [2, 3]
+    text: "новость: {news}"
+    source: search          # настоящая новость по её темам
+    color: true
+
+  # --- звёзды -----------------------------------------------------------------
+  - id: meteor
+    during: [stars]
+    chance: 0.5
+    sky_mult: {meteor_shower: 1.6}
+    significance: 2         # в ночь звездопада — 3
+    mood: {valence: 0.15, arousal: 0.1}
+    text: видела метеор
+
+  - id: satellite
+    during: [stars]
+    chance: 0.4
+    significance: 2
+    text: над полем прошёл спутник
+    color: true
+
+  - id: planet
+    during: [stars]
+    chance: 0.3
+    significance: 2
+    text: яркая планета низко над горизонтом
+    note: позже — настоящая планета через skyfield
+
+  - id: constellation
+    during: [stars]
+    chance: 0.4
+    pick: sky_constellation # по сезону из sky.yaml
+    significance: 2
+    mood: {valence: 0.1}
+    text: "узнала на небе: {constellation}"
+
+  - id: clouds_in
+    during: [stars]
+    chance: 0.15
+    significance: 1
+    mood: {valence: -0.05}
+    effects: [end_activity]
+    text: набежали облака, ушла раньше
+
+  - id: cold_stars
+    during: [stars]
+    chance: 0.3
+    requires: {temp_below: -5}
+    significance: 2
+    charge: -5
+    text: замёрзла, заряд падал быстрее
+
+  - id: fox_dark
+    during: [stars]
+    chance: 0.05
+    significance: 3
+    mood: {arousal: 0.3}
+    text: в темноте мимо прошла лиса
+
+  - id: hum
+    during: [stars]
+    chance: 0.2
+    significance: 2
+    mood: {arousal: -0.1}
+    text: было так тихо, что слышно, как гудит её корпус
+    tags: [sound]
+
+  # --- она сама и погода ------------------------------------------------------
+  - id: glitch_overheat
+    trigger: {arousal_above: 0.85}
+    significance: 3
+    mood: {arousal: -0.2}
+    text: перегрелась от эмоций — сбой
+    cooldown_h: 12
+
+  - id: first_snow
+    trigger: {weather: first_snow}
+    effects: [once_per_season]
+    significance: 3
+    mood: {valence: 0.2, arousal: 0.2}
+    text: выпал первый снег
+
+  - id: lake_ice_first
+    trigger: {lake_freezes: true}
+    effects: [lake_frozen, once_per_season]
+    significance: 3
+    mood: {valence: 0.1, arousal: 0.1}
+    text: озеро встало льдом
+
+  - id: rainy_streak
+    trigger: {rainy_days_in_row: 3}
+    significance: 1
+    tell: low
+    mood: {valence: -0.15, arousal: -0.1}
+    text: третий день дождь
+
+  - id: anniversary_shutdown
+    trigger: {date: shutdown_anniversary}   # дата задаётся при создании инстанса
+    significance: 4
+    tell: low               # рассказывает, только если уже рассказала историю выключения
+    mood: {valence: -0.3, arousal: -0.1}
+    text: годовщина того дня, когда её выключили

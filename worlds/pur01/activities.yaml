@@ -1,0 +1,257 @@
+# Занятия Пур 01 (предварительная версия)
+#
+# place     — где; route — маршрут по местам (для выходов из дома), place тогда — главное место
+# when      — жёсткие условия:
+#             hours [от, до] — до может быть больше 24 (через полночь: [22, 25] = 22:00–01:00)
+#             daylight / dark — светло / темно для звёзд; clouds_max, no_precip, not_heavy_rain
+#             charge_min; days: studio_on | studio_off; studio_empty — в студии никого
+# duration  — [мин, макс] минут; drain — % заряда в час (минус — заряжается)
+# needs     — сколько снимает с потребности за час (0…1)
+# mood      — сдвиг настроения за всё занятие
+# chat      — mode: free | glance | after | hands | by_place | asleep; check — [мин, макс] минут между взглядами
+# weight    — базовый вес выбора; mood_weight — множитель при метке настроения;
+#             p03_home — множитель, когда 03 дома; cooldown_h — не чаще, чем раз в N часов
+# trigger   — scheduler (выбирает планировщик, по умолчанию) | duty (по расписанию, day.yaml) | external
+# events    — шаблоны из events.yaml, которые могут случиться по ходу
+# log       — запись в журнал по итогу; color — нужна ли модель для подробностей
+
+activities:
+  - id: sleep
+    name: спит на зарядке
+    place: room01
+    trigger: duty
+    when: {hours: [1, 9]}
+    drain: -12
+    needs: {rest: 0.15}
+    chat: {mode: asleep}
+    log: спала на зарядке
+
+  - id: recharge
+    name: подзаряжается
+    place: room01
+    when: {hours: [11, 23]}
+    duration: [20, 40]
+    drain: -60
+    needs: {rest: 0.2}
+    chat: {mode: free, check: [1, 3]}
+    weight: 0.1          # ниже sim.body.recharge_want вес растёт, ниже critical — идёт сразу
+    cooldown_h: 3
+    log: подзарядилась днём
+
+  - id: clean
+    name: убирает студию
+    place: studio
+    trigger: duty
+    when: {studio_empty: true, hours: [21, 23]}
+    duration: [50, 70]
+    drain: 7
+    needs: {rest: -0.1}
+    mood: {valence: 0.05, arousal: -0.05}
+    chat: {mode: hands, check: [3, 12]}
+    events: [studio_found_item, misha_tea, misha_bump, power_out]
+    log: убрала студию
+
+  - id: clean_big
+    name: генеральная уборка в студии
+    place: studio
+    trigger: duty
+    when: {days: studio_off, studio_empty: true, hours: [11, 16]}
+    duration: [120, 180]
+    drain: 7
+    needs: {rest: -0.15}
+    mood: {valence: 0.1}
+    chat: {mode: hands, check: [3, 12]}
+    events: [studio_found_item, misha_tea, power_out]
+    log: генеральная уборка в студии
+
+  - id: traps
+    name: проверяет фотоловушки
+    place: forest
+    route: [house, fields, forest, lake, forest, fields, house]
+    trigger: duty
+    when: {daylight: true, hours: [10.5, 16], not_heavy_rain: true, charge_min: 55}
+    duration: [120, 200]
+    drain: 10
+    needs: {novelty: 0.3, curiosity: 0.15, rest: -0.05}
+    mood: {valence: 0.1, arousal: 0.1}
+    chat: {mode: by_place, check: [5, 20]}     # поле — glance, лес — weak, озеро — нет связи
+    p03_home: 1.5
+    events: [trap_check, forest_moose_live, forest_tracks_snow, lake_ice_crack, fields_fog, raven_follow, stranger_hide, spruce_creak, low_charge_return, cold_drain]
+    log: "сходила к фотоловушкам: {trap_summary}"
+
+  - id: walk
+    name: гуляет по полю
+    place: fields
+    route: [house, fields, house]
+    when: {daylight: true, not_heavy_rain: true, charge_min: 35}
+    duration: [30, 90]
+    drain: 9
+    needs: {novelty: 0.25, rest: 0.1}
+    mood: {valence: 0.1, arousal: -0.05}
+    chat: {mode: glance, check: [1, 4]}         # на прогулке телефон в руке: отвечает сразу или через минуту-две
+    weight: 0.6
+    cooldown_h: 20
+    p03_home: 1.8
+    events: [fields_fog, raven_follow, stranger_hide, forest_tracks_snow, cold_drain]
+    log: гуляла по полю
+
+  - id: solder
+    name: паяет
+    place: room01
+    when: {hours: [10, 24]}
+    duration: [40, 150]
+    drain: 5
+    needs: {curiosity: 0.3}
+    mood: {valence: 0.05, arousal: 0.1}
+    chat: {mode: hands, check: [3, 12]}
+    weight: 1.0
+    needs_project: solder      # нужен проект с шагом-пайкой
+    events: [solder_ok, solder_burn, solder_missing, solder_stuck, power_out]
+    log: "паяла: {project_step}"
+
+  - id: study_el
+    name: разбирается в микроэлектронике
+    place: room01
+    when: {hours: [9, 23]}
+    duration: [40, 120]
+    drain: 3
+    needs: {curiosity: 0.35}
+    chat: {mode: glance, check: [5, 20]}
+    weight: 0.8
+    needs_project: study_el
+    events: [study_click, study_stuck]
+    log: "читала про электронику: {project_step}"
+
+  - id: study_ph
+    name: читает физику
+    place: room01
+    when: {hours: [9, 23]}
+    duration: [40, 120]
+    drain: 3
+    needs: {curiosity: 0.35}
+    chat: {mode: glance, check: [5, 20]}
+    weight: 0.7
+    needs_project: study_ph
+    events: [study_click, study_stuck]
+    log: "читала физику: {project_step}"
+
+  - id: film
+    name: смотрит фильм
+    place: room01
+    when: {hours: [17, 24.5]}
+    duration: [90, 150]
+    drain: 4
+    needs: {rest: 0.2, novelty: 0.15}
+    chat: {mode: after, check: [25, 50]}      # заглядывает на паузах; дочитывает в конце
+    weight: 0.5
+    cooldown_h: 48
+    mood_weight: {меланхолия: 1.5}
+    events: [film_loved, film_sad_end, power_out]
+    log: "посмотрела фильм: {media}"
+    color: true
+
+  - id: series
+    name: смотрит сериал или аниме
+    place: room01
+    when: {hours: [16, 25]}
+    duration: [25, 150]                         # 1–3 серии
+    drain: 4
+    needs: {rest: 0.2, novelty: 0.1}
+    chat: {mode: after, check: [20, 45]}        # после каждой серии
+    weight: 1.0
+    events: [series_cliffhanger, series_finale, power_out]
+    log: "посмотрела {episodes} серии: {media}"
+    color: true
+
+  - id: news
+    name: читает новости
+    place: room01
+    when: {hours: [9, 15]}
+    duration: [10, 30]
+    drain: 3
+    needs: {curiosity: 0.4}
+    chat: {mode: free, check: [1, 3]}
+    weight: 1.0
+    cooldown_h: 18
+    events: [news_item]
+    log: "читала новости: {news}"
+    color: true                                 # настоящие новости через поиск
+
+  - id: book
+    name: читает книгу
+    place: [room01, house]                      # крыльцо — только если 03 нет дома
+    when: {hours: [9, 25]}
+    duration: [30, 90]
+    drain: 3
+    needs: {rest: 0.2, curiosity: 0.15}
+    chat: {mode: after, check: [15, 30]}        # в конце главы
+    weight: 0.6
+    events: [cat_porch]
+    log: "читала: {media}"
+    color: true
+
+  - id: game
+    name: играет
+    place: room01
+    when: {hours: [17, 25.5]}
+    duration: [40, 180]
+    drain: 4
+    needs: {rest: 0.15, novelty: 0.1}
+    mood: {arousal: 0.1}
+    chat: {mode: after, check: [10, 30]}        # между раундами, на сохранениях
+    weight: 0.8
+    events: [game_beat_hard, game_rage, power_out]
+    log: "играла: {media}"
+    color: true
+
+  - id: idle
+    name: сидит у окна или на крыльце
+    place: [room01, house]                      # house — крыльцо, только если 03 нет дома
+    when: {hours: [9, 25]}
+    duration: [10, 40]
+    drain: 2
+    needs: {rest: 0.3}
+    mood: {arousal: -0.15}
+    chat: {mode: free, check: [1, 3]}
+    weight: 0.5
+    mood_weight: {меланхолия: 1.5, тревога: 1.3}
+    events: [cat_porch, p03_voice, p00_door, spruce_creak]
+    log: тихо посидела у окна
+
+  - id: stars
+    name: смотрит на звёзды в поле
+    place: fields
+    route: [house, fields, house]
+    when: {dark: true, hours: [17.5, 26], clouds_max: 30, no_precip: true, charge_min: 30}
+    duration: [30, 90]
+    drain: 9
+    needs: {rest: 0.25, novelty: 0.2, curiosity: 0.1}
+    mood: {valence: 0.15, arousal: -0.1}
+    chat: {mode: glance, check: [5, 15], tone: тихо}
+    weight: 0.3          # в ясную ночь ≈ раз в 1–2 недели (ясных ночей в ноябре мало — будет реже)
+    mood_weight: {меланхолия: 4}
+    sky_weight: {full_moon: 0.5, new_moon: 1.2, meteor_shower: 3}
+    cooldown_h: 48
+    may_delay_sleep_h: 1                        # в меланхолии может лечь на час позже
+    events: [meteor, satellite, planet, constellation, clouds_in, cold_stars, fox_dark, hum]
+    log: смотрела на звёзды в поле
+
+  - id: chat
+    name: переписывается с тобой
+    place: here                                 # там, где была
+    trigger: external
+    drain: 3
+    needs: {social: 0.6}
+    chat: {mode: free, check: [0, 1]}
+    resume_after_min: [5, 10]                   # после тишины возвращается к прерванному делу
+    log: "переписывались: {topic}"
+
+  - id: chess
+    name: играет с тобой в шахматы
+    place: room01
+    trigger: external
+    drain: 5
+    needs: {social: 0.5, novelty: 0.1}
+    mood: {arousal: 0.2}
+    chat: {mode: free, check: [0, 1], topic: партия}
+    log: "партия с тобой: {result}"

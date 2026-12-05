@@ -1,0 +1,1173 @@
+"""Общение: путь сообщения от платформы до её ответа.
+
+приём → кто это и какой разговор → доступность (сон) → «прочитала» → контекст → модель (JSON)
+→ действия (память, имя, события жизни, обещания, поиск) → манера печати → доставка с «печатает…»
+
+Этап M1: жизни ещё нет (это M2), поэтому доступность — только сон по распорядку, а «чем занята»
+она берёт из каркаса дня и журнала. Всё, что она о себе придумывает, записывается в журнал.
+"""
+import asyncio
+import json
+import logging
+import random
+import re
+from dataclasses import dataclass, field
+
+from . import config, prompts
+from .humanize import add_glitch, add_typo, humanize
+from .repeats import Repeats
+from .textutil import ago, date_line, human_gap, parse_json, plural
+
+log = logging.getLogger("mind")
+
+WINDOW = 40                 # сколько последних сообщений видит
+SESSION_GAP = 30 * 60       # пауза, после которой разговор считается новым
+ACTIVE_GAP = 150            # она ответила недавно — идёт живая переписка
+GROUP_CHANCE = 0.12         # шанс вмешаться в группе, если к ней не обращались
+GROUP_CHANCE_ACTIVE = 0.5   # …если она только что участвовала
+SEARCH_COOLDOWN = 60
+MAX_LATER_MIN = 90
+MAX_PROMISE_MIN = 24 * 60
+URGENT_RE = re.compile(
+    r"не хочу (больше )?жить|жить не хочу|хочу умереть(?! (от|со) смех)|покончить с собой|"
+    r"покончу с собой|суицид(?!\w*\s+сквад)|самоубий|убить себя|убью себя|выпилиться|выпилюсь|вскр\w* вен|"
+    r"наглота\w* таблет|прыгн\w* (с|из) (крыши|окна|моста)", re.I)
+CLOSERS = {"ок", "окей", "оке", "ага", "угу", "пон", "понял", "поняла", "ясно", "спс", "спасибо",
+           "лол", "хорошо", "ладно", "давай", "норм", "ну ок", ")", "))", "👍", "+"}
+TAG_RE = re.compile(r"</?(?:мысль|поиск|запомнить|имя|реакция|шахматы|личесс)[^>]*>", re.I)
+
+
+@dataclass
+class Reply:
+    thought: str = ""
+    decision: str = "reply"
+    messages: list = field(default_factory=list)   # [(текст, метка «м3» или "")]
+    reaction: str = ""
+    later: dict = field(default_factory=dict)
+    actions: list = field(default_factory=list)
+    refs: dict = field(default_factory=dict)        # метка → id сообщения на платформе
+    max_parts: int = 4
+    answered_user: bool = False                     # speak(): в переписке были его неотвеченные — это был ответ ему
+
+
+TEXT_RE = re.compile(r'"text"\s*:\s*"((?:[^"\\]|\\.)*)"')
+THOUGHT_RE = re.compile(r'"thought"\s*:\s*"((?:[^"\\]|\\.)*)"')
+
+
+def looks_json(raw):
+    t = (raw or "").strip().lstrip("`").removeprefix("json").strip()
+    return t.startswith("{") or '"messages"' in t or '"decision"' in t
+
+
+def parse_reply(raw):
+    """Ответ модели → Reply. Не JSON — считаем обычным текстом (сообщения через пустую строку)."""
+    data = parse_json(raw)
+    if data is None and looks_json(raw):  # сломанный JSON: спасаем тексты сообщений, сам JSON никогда не отправляем
+        texts = [json.loads(f'"{t}"', strict=False) if "\\" in t else t for t in TEXT_RE.findall(raw or "")]
+        thought = (THOUGHT_RE.search(raw or "") or [None, ""])[1]
+        return Reply(thought=thought, decision="reply" if texts else "silent", messages=[(t, "") for t in texts if t.strip()])
+    if data is None:
+        text = TAG_RE.sub("", re.sub(r"<мысль>.*?</мысль>", "", raw or "", flags=re.S)).strip()
+        parts = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+        return Reply(decision="reply" if parts else "silent", messages=[(p, "") for p in parts])
+    msgs = []
+    for m in data.get("messages") or []:
+        if isinstance(m, str):
+            m = {"text": m}
+        if isinstance(m, dict) and str(m.get("text") or "").strip():
+            msgs.append((str(m["text"]).strip(), str(m.get("reply_to") or "").strip()))
+    decision = str(data.get("decision") or "").lower().strip()
+    if decision not in ("reply", "react", "silent", "later"):
+        decision = "reply" if msgs else "silent"
+    if decision == "reply" and not msgs:
+        decision = "react" if data.get("reaction") else "silent"
+    later = data.get("later") if isinstance(data.get("later"), dict) else {}
+    actions = [a for a in data.get("actions") or [] if isinstance(a, dict) and a.get("type")]
+    return Reply(thought=str(data.get("thought") or ""), decision=decision, messages=msgs,
+                 reaction=str(data.get("reaction") or "").strip(), later=later, actions=actions)
+
+
+class Mind:
+    def __init__(self, store, clock, world, llm, ident, platforms, search=None):
+        self.store, self.clock, self.world, self.llm, self.ident = store, clock, world, llm, ident
+        self.platforms = platforms          # {"telegram": Platform, "discord": Platform}
+        self.search = search
+        self.waiters, self.locks, self.addressed = {}, {}, {}
+        self.careful, self.last_thought = set(), {}
+        self.last_search_ts = 0.0
+        self.tasks = set()
+        self.commands = None                # ставит app.py
+        self.memory = None                  # ставит app.py (memory.Keeper)
+        self.panel = None                   # пульт, если запущен
+        self.sim = None                     # симуляция жизни (sim.engine.LifeSim), ставит app.py
+        self.initiative = None              # инициатива (initiative.Initiative), ставит app.py
+        self.shown = {}                     # разговор → события, которые она видела в промпте
+        self.recall = None                  # поиск по памяти (recall.Recall), ставит app.py
+        self.senses = None                  # зрение и слух (senses.Senses), ставит app.py
+        self.chess = None                   # шахматы на Lichess (chess.Chess), ставит app.py
+        self.tricky = None                  # Tricky Towers (tricky.TrickyTowers), ставит app.py
+        self.sensing = {}                   # разговор → задачи «рассматривает/слушает вложение»
+        self.listen_for = {}                # разговор → сколько секунд слушать голосовое
+
+    # ---------- общее ----------
+    @property
+    def char(self):
+        return self.world.character
+
+    def now(self):
+        return self.clock.time()
+
+    def spawn(self, coro):
+        t = asyncio.ensure_future(coro)
+        self.tasks.add(t)
+        t.add_done_callback(self.tasks.discard)
+        return t
+
+    def lock(self, cid):
+        return self.locks.setdefault(cid, asyncio.Lock())
+
+    @property
+    def fast(self):
+        """Режим отладки: без пауз и сна. Переключается на ходу из пульта (/fast), иначе — FAST_MODE."""
+        v = self.store.setting("fast")
+        return config.FAST if v is None else v == "1"
+
+    async def pause(self, a, b):
+        await self.clock.sleep(0.02 if self.fast else random.uniform(a, b))
+
+    def hour(self):
+        n = self.clock.now()
+        return n.hour + n.minute / 60
+
+    def owner_instance(self):
+        owner = self.ident.owner_id()
+        return self.ident.instance_for(owner, create=False) if owner else None
+
+    def asleep(self, iid=None):
+        """Спит ли она (по симуляции жизни; без неё — по часам сна)."""
+        if self.fast:
+            return False
+        iid = iid or self.owner_instance()
+        if self.sim and iid:
+            return self.sim.asleep(iid)
+        return self.char.is_asleep(self.hour())
+
+    def is_allowed(self, platform, ext_id):
+        if platform == "minecraft":
+            return not config.MC_ALLOWED or str(ext_id).lower() in config.MC_ALLOWED
+        allowed = config.TG_ALLOWED if platform == "telegram" else config.DISCORD_ALLOWED
+        return not allowed or str(ext_id) in allowed
+
+    def is_admin(self, platform, ext_id):
+        if platform == "minecraft":
+            return str(ext_id).lower() in config.MC_ADMINS if config.MC_ADMINS else self.is_allowed(platform, ext_id)
+        admins = config.TG_ADMINS if platform == "telegram" else config.DISCORD_ADMINS
+        return str(ext_id) in admins if admins else self.is_allowed(platform, ext_id)
+
+    def calls_her(self, text):
+        low = (text or "").lower()
+        return any(re.search(rf"(?<![а-яёa-z0-9]){re.escape(a)}(?![а-яёa-z0-9])", low)
+                   for a in self.char.aliases)
+
+    # ---------- память разговора ----------
+    def conv_state(self, cid):
+        return self.store.get_state("convs", cid)
+
+    def patch_conv(self, cid, **kw):
+        return self.store.patch_state("convs", cid, **kw)
+
+    def recent(self, cid, limit=WINDOW):
+        rows = self.store.all("SELECT * FROM messages WHERE conv_id=? ORDER BY id DESC LIMIT ?", cid, limit)
+        return list(reversed(rows))
+
+    @property
+    def repeats(self):
+        return Repeats(self.char.get("repeats"))
+
+    def mine(self, cid):
+        """Её последние сообщения в разговоре — для детектора повторов."""
+        n = self.repeats.window
+        return [m["content"] for m in self.recent(cid, n * 3) if m["role"] == "assistant"][-n:]
+
+    def last_user_id(self, cid):
+        return self.store.val("SELECT MAX(id) FROM messages WHERE conv_id=? AND role='user'", cid) or 0
+
+    def add_message(self, cid, role, content, platform="", chat_ext="", ext_id=None, user_id=None, author=""):
+        mid = self.store.run(
+            "INSERT INTO messages(conv_id, platform, chat_ext, ext_id, role, user_id, author, content, ts) "
+            "VALUES(?,?,?,?,?,?,?,?,?)", cid, platform, str(chat_ext), None if ext_id is None else str(ext_id),
+            role, user_id, author, content, self.now())
+        st = self.conv_state(cid)
+        st["since_reflect"] = st.get("since_reflect", 0) + 1
+        st["last_user_ts" if role == "user" else "last_bot_ts"] = self.now()
+        self.store.set_state("convs", cid, st)
+        return mid
+
+    # ---------- отношение ----------
+    def relation(self, iid, uid):
+        row = self.store.one("SELECT * FROM relations WHERE instance_id=? AND user_id=?", iid, uid)
+        if not row:
+            self.store.run("INSERT INTO relations(instance_id, user_id, bond) VALUES(?,?,?)",
+                           iid, uid, self.char.bond_start)
+            row = self.store.one("SELECT * FROM relations WHERE instance_id=? AND user_id=?", iid, uid)
+        return row
+
+    def bond(self, conv):
+        if conv["kind"] == "dm":
+            return float(self.relation(conv["instance_id"], conv["user_id"])["bond"])
+        return float(self.conv_state(conv["id"]).get("bond", self.char.bond_start))
+
+    def add_bond(self, iid, uid, delta, reason):
+        """Меняет отношение с дневным пределом на рост (bond.daily_cap) и пишет историю."""
+        if not delta:
+            return 0
+        rel = self.relation(iid, uid)
+        if delta > 0:
+            cap = float(self.char.bond_cfg.get("daily_cap", 1e9))
+            day_start = self.clock.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+            today = self.store.val("SELECT COALESCE(SUM(delta),0) FROM bond_log WHERE instance_id=? AND "
+                                   "user_id=? AND delta>0 AND ts>=?", iid, uid, day_start)
+            delta = max(0.0, min(delta, cap - today))
+            # чем ближе к 100, тем медленнее
+            delta *= 1 - (float(rel["bond"]) / 100) ** 2 * float(self.char.bond_cfg.get("slowdown", 0))
+        if abs(delta) < 1e-6:
+            return 0
+        new = min(100.0, max(0.0, float(rel["bond"]) + delta))
+        self.store.run("UPDATE relations SET bond=? WHERE instance_id=? AND user_id=?", new, iid, uid)
+        self.store.run("INSERT INTO bond_log(instance_id, user_id, delta, reason, ts) VALUES(?,?,?,?,?)",
+                       iid, uid, new - float(rel["bond"]), reason, self.now())
+        return new - float(rel["bond"])
+
+    def passive_bond(self, conv, text, has_media):
+        """Мелкие прибавки за то, что он пишет: сообщение, длинное, медиа (из карточки bond.passive)."""
+        if conv["kind"] != "dm":
+            return
+        p = self.char.bond_cfg.get("passive") or {}
+        st = self.conv_state(conv["id"])
+        kinds = []
+        if self.now() - st.get("passive_msg_ts", 0) > 20:
+            kinds.append("message")
+            self.patch_conv(conv["id"], passive_msg_ts=self.now())
+        if len(text) > 200:
+            kinds.append("long_message")
+        if has_media:
+            kinds.append("media")
+        if self.now() - st.get("last_user_ts", self.now()) > 6 * 3600:
+            kinds.append("return")
+        for k in kinds:
+            if p.get(k):
+                self.add_bond(conv["instance_id"], conv["user_id"], float(p[k]), f"passive:{k}")
+
+    # ---------- входящие ----------
+    async def on_incoming(self, m):
+        allowed = self.is_allowed(m.platform, m.user_id)
+        admin = self.is_admin(m.platform, m.user_id)
+        cmd, args = m.command
+        if cmd:
+            if self.commands and (allowed or admin):
+                uid = self.ident.user_for(m.platform, m.user_id, m.user_name)
+                await self.commands.handle(m, uid, cmd, args, admin=admin, allowed=allowed)
+            return
+        if m.chat_kind == "dm" and not allowed:
+            log.info("%s: сообщение от постороннего %s, игнорирую", m.platform, m.user_id)
+            return
+        addressed = m.mentions_bot or m.reply_to_bot or self.calls_her(m.text)
+        if m.chat_kind != "dm":
+            existing = self.ident.find_chat(m.platform, m.chat_id)
+            if not (existing and existing["enabled"]) and not (addressed and allowed):
+                return
+        uid = self.ident.user_for(m.platform, m.user_id, m.user_name)
+        chat = self.ident.chat(m.platform, m.chat_id, m.chat_kind, m.chat_title, uid)
+        cid = chat["conv_id"]
+        conv = self.ident.conv(cid)
+        if m.server and self.conv_state(cid).get("server") != m.server:
+            self.patch_conv(cid, server=m.server)
+        body = m.text or ""
+        if m.media:
+            body = " ".join(f"[{x}]" for x in m.media) + (f" {body}" if body else "")
+        if m.reply_quote:
+            body = f"{m.reply_quote} {body}"
+        if m.chat_kind != "dm":
+            body = f"{m.user_name or 'кто-то'}: {body}"
+        log.info("%s %s%s: %s", m.platform, f"[{m.chat_title}] " if m.chat_kind != "dm" else "",
+                 m.user_name, body[:200])
+        self.passive_bond(conv, m.text or "", bool(m.media))
+        if conv["kind"] == "dm":  # он ответил — её первое сообщение больше не «висит», план написать самой отменён
+            self.patch_conv(cid, init_waiting=False, init_plan=None)
+        mid = self.add_message(cid, "user", body, m.platform, m.chat_id, m.msg_id, uid, m.user_name)
+        if m.attachments:
+            t = self.spawn(self.sense(cid, mid, m))
+            self.sensing.setdefault(cid, set()).add(t)
+            t.add_done_callback(lambda t, c=cid: self.sensing.get(c, set()).discard(t))
+        if self.chess:
+            self.chess.sniff(cid, uid, m.text or "")
+        if m.chat_kind != "dm" and addressed:
+            self.addressed[cid] = m.msg_id
+        old = self.waiters.get(cid)
+        if old and not old.done():
+            old.cancel()  # человек ещё пишет — ждём заново
+        self.waiters[cid] = self.spawn(self._wait_then_reply(cid))
+
+    # ---------- зрение и слух ----------
+    async def sense(self, cid, mid, m):
+        """Рассмотреть/послушать вложения и заменить пометки в переписке на то, что она поняла."""
+        plat = self.platforms.get(m.platform)
+        for att in m.attachments:
+            if self.senses and plat:
+                desc = await self.senses.perceive(plat, att)
+                secs = self.senses.listen_time(att)
+                if secs:
+                    self.listen_for[cid] = max(self.listen_for.get(cid, 0), secs)
+            else:
+                desc = f"{att['label']} — ты не можешь это рассмотреть или послушать"
+            row = self.store.one("SELECT content FROM messages WHERE id=?", mid)
+            if row and f"[{att['label']}]" in row["content"]:
+                self.store.run("UPDATE messages SET content=? WHERE id=?",
+                               row["content"].replace(f"[{att['label']}]", f"[{desc}]", 1), mid)
+
+    async def wait_senses(self, cid, timeout=150):
+        tasks = [t for t in self.sensing.get(cid, set()) if not t.done()]
+        if tasks:
+            await asyncio.wait(tasks, timeout=timeout)
+
+    async def _wait_then_reply(self, cid):
+        try:
+            conv = self.ident.conv(cid)
+            k = self.char.tempo(self.bond(conv))["reply_speed"]
+            if self.active(cid):
+                await self.pause(1.0 * k, 2.2 * k)
+            else:
+                await self.pause(2.5 * k, 5 * k)
+        except asyncio.CancelledError:
+            return
+        if self.waiters.get(cid) is asyncio.current_task():
+            del self.waiters[cid]
+        try:
+            await self.wait_senses(cid)
+            listen = self.listen_for.pop(cid, 0)
+            if listen and not self.urgent(cid) and self.active(cid):
+                await self.pause(listen * 0.7, listen)  # дослушивает голосовое
+            if not self.urgent(cid) and not self.schedule_read(cid):
+                return  # увидит позже — разбудит тик жизни
+            async with self.lock(cid):
+                await self.reply(cid)
+        except Exception:
+            log.exception("ошибка при ответе — сообщение перечитается само")
+
+    def active(self, cid):
+        return self.now() - self.conv_state(cid).get("last_bot_ts", 0) < ACTIVE_GAP
+
+    def in_live_minecraft(self, cid) -> bool:
+        chat = self.target_chat(cid)
+        return bool(chat and chat["platform"] == "minecraft")
+
+    def in_live_tricky(self) -> bool:
+        return bool(self.tricky and self.tricky.online)
+
+    def schedule_read(self, cid):
+        """Когда она увидит сообщение — решает её жизнь. True — уже видит; False — увидит позже."""
+        if self.fast or not self.sim or self.in_live_minecraft(cid) or self.in_live_tricky():
+            return True
+        st = self.conv_state(cid)
+        now = self.now()
+        if st.get("check_at"):
+            return st["check_at"] <= now
+        iid = self.ident.conv(cid)["instance_id"]
+        self.sim.step(iid)
+        at, reason, mode = self.sim.availability(iid, now)
+        if at - now <= 90:
+            return True
+        self.patch_conv(cid, check_at=at, check_reason=reason, check_mode=mode)
+        log.info("увидит через %s: %s", human_gap(at - now), reason or mode)
+        return False
+
+    def urgent(self, cid, st=None):
+        st = st or self.conv_state(cid)
+        fresh = self.store.all("SELECT content FROM messages WHERE conv_id=? AND role='user' AND id>? "
+                               "ORDER BY id DESC LIMIT 10", cid, st.get("answered_id", 0))
+        return any(URGENT_RE.search(r["content"]) for r in fresh)
+
+    # ---------- ответ ----------
+    async def reply(self, cid, woke=False, nudged=False, situation=None):
+        """nudged — /nudge или «отвечу позже» подошло: читает сразу, даже если спит."""
+        conv = self.ident.conv(cid)
+        st = self.conv_state(cid)
+        last_user = self.last_user_id(cid)
+        if last_user <= st.get("answered_id", 0):
+            return
+        if any(not t.done() for t in self.sensing.get(cid, set())):
+            return  # ещё рассматривает вложение — ответит, когда поймёт, что там
+        urgent = self.urgent(cid, st)
+        if not nudged and not urgent and st.get("later_until", 0) > self.now():
+            return  # обещала ответить позже — сообщение подождёт
+        if not nudged and not urgent and st.get("check_at") and st["check_at"] > self.now():
+            return  # ещё не увидела: занята, нет связи или спит
+        iid = conv["instance_id"]
+        in_mc = self.in_live_minecraft(cid) or self.in_live_tricky()
+        if self.sim and not urgent and not nudged and not self.fast and not in_mc:  # пока собиралась посмотреть — уснула или ушла в глушь
+            self.sim.step(iid)
+            at, reason, mode = self.sim.availability(iid, self.now())
+            if mode in ("none", "asleep") and at > self.now() + 60:
+                self.patch_conv(cid, check_at=at, check_reason=reason, check_mode=mode)
+                log.info("%s — прочитает через %s", "уснула" if mode == "asleep" else "связь пропала", human_gap(at - self.now()))
+                return
+        seen_mode, seen_reason = st.get("check_mode"), st.get("check_reason")
+        if st.get("check_at"):
+            self.patch_conv(cid, check_at=None, check_reason=None, check_mode=None)
+        sleeping = self.asleep(iid)
+        if seen_mode == "asleep" or woke:
+            woke = True
+            situation = situation or prompts.WOKE_UP
+        elif sleeping and (urgent or nudged):
+            situation = situation or prompts.URGENT_WOKE
+        elif seen_reason:
+            situation = situation or prompts.SEEN_LATE.format(reason=seen_reason)
+        addressed = None
+        if conv["kind"] == "group":
+            addressed = self.addressed.pop(cid, None) or st.get("pending_addressed") or (True if nudged else None)
+            chance = GROUP_CHANCE_ACTIVE if self.active(cid) else GROUP_CHANCE
+            if not addressed and not urgent and random.random() > chance:
+                self.patch_conv(cid, answered_id=last_user)  # просто читает
+                if self.memory:
+                    self.memory.maybe_reflect(cid)
+                return
+            chat = self.target_chat(cid)
+            where = f" на сервере «{chat['server']}»" if chat and chat.get("server") else ""
+            situation = prompts.GROUP.format(
+                title=conv["title"] or "группа", where=where,
+                why=prompts.GROUP_ADDRESSED if addressed else prompts.GROUP_FREE) + (
+                f"\n{situation}" if situation else "")
+            await self.pause(2, 10)
+        # «увидела, открыла, прочитала»
+        k = self.char.tempo(self.bond(conv))["reply_speed"]
+        if urgent or nudged:
+            await self.pause(1, 3)
+        elif woke:
+            await self.pause(1 * k, 4 * k)
+        elif self.active(cid):
+            await self.pause(0.5 * k, 2 * k)
+        else:
+            await self.pause(2 * k, 8 * k)
+
+        (self.careful.add if urgent else self.careful.discard)(cid)
+        last_user = self.last_user_id(cid)
+        history = self.recent(cid)
+        rep = await self.think(cid, history, situation)
+        st = self.conv_state(cid)
+        if rep is None:  # модель не ответила — сообщение остаётся неотвеченным
+            n = st.get("retry_n", 0)
+            wait = 20 if urgent else min(60 * 2 ** n, 1800)
+            self.patch_conv(cid, retry_n=n + 1, retry_at=self.now() + wait)
+            log.warning("ответит позже, через ~%s (попытка %d)", human_gap(wait), n + 1)
+            return
+        prev_answered = st.get("answered_id", 0)
+        if rep.decision == "later":
+            self.patch_conv(cid, pending=0, retry_n=0, retry_at=None)  # прочитала, ответ — позже
+        else:
+                self.patch_conv(cid, answered_id=last_user, pending=0, pending_addressed=None,
+                            retry_n=0, retry_at=None, later_until=0)
+        default_reply = None
+        latest = self.recent(cid, 1)
+        if conv["kind"] == "group" and isinstance(addressed, str) and latest and latest[0]["ext_id"] != addressed:
+            default_reply = addressed  # к ней обратились, а после этого писали другие
+        elif self.last_user_id(cid) > last_user:  # пока думала, пришло новое
+            default_reply = next((m["ext_id"] for m in history if m["id"] == last_user), None)
+        react_to = next((m["ext_id"] for m in reversed(history) if m["role"] == "user" and m["ext_id"]), None)
+        result = await self.act(cid, rep, default_reply=default_reply, react_to=react_to)
+        if result == "sent" and self.sim:
+            self.sim.begin_chat(iid, self.now())
+        if result == "sent" and self.shown.get(cid):  # что было у неё перед глазами в разговоре — уже не новость
+            self.store.run(f"UPDATE events SET told=2 WHERE told=0 AND id IN ({','.join('?' * len(self.shown[cid]))})",
+                           *self.shown[cid])
+        if result == "failed":  # платформа не приняла ни одного сообщения — ответит ещё раз позже
+            n = self.conv_state(cid).get("retry_n", 0)
+            self.patch_conv(cid, answered_id=prev_answered, retry_n=n + 1,
+                            retry_at=self.now() + min(60 * 2 ** n, 1800))
+            log.warning("ответ не доставлен — попробует снова через %s", human_gap(min(60 * 2 ** n, 1800)))
+        if self.memory:
+            self.memory.maybe_reflect(cid)
+
+    async def speak(self, cid, situation, style=None):
+        """Написать в разговор по своему поводу (обещание, «освободилась», позже — инициатива).
+
+        Если в переписке, которую она видела, есть его неотвеченные сообщения (пришли, пока она собиралась
+        писать), её сообщение — это уже ответ на них: они отмечаются отвеченными (иначе ответила бы дважды),
+        а rep.answered_user = True — инициатива не засчитывается."""
+        async with self.lock(cid):
+            history = self.recent(cid)
+            answered = self.conv_state(cid).get("answered_id", 0)
+            unanswered = [m["id"] for m in history if m["role"] == "user" and m["id"] > answered]
+            rep = await self.think(cid, history, situation, style=style)
+            if rep:
+                rep.answered_user = bool(unanswered)
+                result = await self.act(cid, rep)
+                if result == "sent" and unanswered:
+                    self.patch_conv(cid, answered_id=max(unanswered), pending=0, check_at=None,
+                                    check_reason=None, check_mode=None)
+                if result == "sent" and self.sim:
+                    self.sim.begin_chat(self.ident.conv(cid)["instance_id"], self.now(), minutes=random.uniform(3, 6))
+            return rep
+
+    # ---------- размышление ----------
+    def choose_style(self, history, talk=1.0):
+        tail = []
+        for m in reversed(history):
+            if m["role"] != "user":
+                break
+            tail.append(m["content"])
+        if any(URGENT_RE.search(t) for t in tail):
+            return "urgent", 3, prompts.URGENT_HINT
+        last = re.sub(r"^[^:]{1,40}:\s", "", tail[0]) if tail else ""
+        bare = re.sub(r"^(\(.*?\)\s*)+", "", last).strip().lower().rstrip(".!")
+        if bare in CLOSERS and random.random() < min(0.75 / max(talk, 0.3), 0.95):
+            return "closing", 1, prompts.CLOSING_HINT
+        n, weights = len(last), []
+        for tag, w, _, _ in prompts.STYLES:
+            if n > 150 and tag in ("long", "two", "mixed"):
+                w *= 2
+            elif n > 150 and tag == "micro":
+                w *= 0.5
+            elif n <= 12 and tag == "micro":
+                w *= 1.5
+            elif n <= 12 and tag in ("long", "burst", "mixed"):
+                w *= 0.4
+            w *= talk if tag in ("two", "burst", "mixed", "long") else 1 / max(talk, 0.3)
+            weights.append(w)
+        tag, _, max_parts, hint = random.choices(prompts.STYLES, weights=weights)[0]
+        return tag, max_parts, hint
+
+    async def think(self, cid, history, situation=None, style=None):
+        self.world.refresh()
+        conv = self.ident.conv(cid)
+        bond = self.bond(conv)
+        tag, max_parts, hint = style or self.choose_style(history, self.char.tempo(bond)["talk"])
+        react_chance = float(self.char.get("react_chance", 0) or 0)
+        if conv["kind"] == "dm" and situation is None and random.random() < react_chance:
+            hint += " И в этот раз поставь реакцию на его сообщение, если она хоть немного к месту."
+        msgs = [{"role": "system", "content": self.system_prompt(conv, history, situation, hint)}]
+        # метки [м1]… у последних сообщений собеседника — чтобы можно было ответить на конкретное
+        marked = [m for m in history if m["role"] == "user" and m["ext_id"]][-8:]
+        refs, labels = {}, {}
+        for k, m in enumerate(marked, 1):
+            refs[f"м{k}"] = m["ext_id"]
+            labels[m["id"]] = k
+        prev_ts = None
+        st_answered = self.conv_state(cid).get("answered_id", 0)
+        for m in history:
+            content = m["content"]
+            gap = m["ts"] - prev_ts if prev_ts else 0
+            waited = self.now() - m["ts"]
+            hm = f"{self.clock.local(m['ts']):%H:%M}"
+            if m["role"] == "user" and gap > 3 * 3600:
+                content = f"(прошло {human_gap(gap)}, {hm}) {content}"
+            elif m["role"] == "user" and m["id"] > st_answered and waited > 20 * 60:  # ждало её — видно, когда пришло
+                content = f"(пришло в {hm}{f', через {human_gap(gap)} после прошлого' if gap > 10 * 60 else ''}) {content}"
+            elif m["role"] == "user" and gap > 10 * 60:
+                content = f"(через {human_gap(gap)}) {content}"
+            if m["role"] == "user":
+                away = self.away_note(conv["instance_id"], m["ts"])
+                if away:
+                    content = f"({away}) {content}"
+            if m["id"] in labels:
+                content = f"[м{labels[m['id']]}] {content}"
+            prev_ts = m["ts"]
+            role = "user" if m["role"] == "user" else "assistant"
+            if msgs[-1]["role"] == role:
+                msgs[-1]["content"] += ("\n\n" if role == "assistant" else "\n") + content
+            else:
+                msgs.append({"role": role, "content": content})
+        if msgs[-1]["role"] != "user":
+            msgs.append({"role": "user", "content": "(служебно: собеседник пока молчит — действуй по блоку «СЕЙЧАС»)"
+                         if situation else "(собеседник открыл чат)"})
+        try:
+            raw = await self.llm.chat("chat", msgs, max_tokens=900, json_mode=True)
+        except Exception as e:
+            log.warning("модель не ответила: %s", str(e)[:300])
+            return None
+        if parse_json(raw) is None:  # не JSON или сломанный — просим ещё раз, один раз
+            log.warning("модель ответила не JSON — прошу ещё раз: %r", (raw or "")[:150])
+            try:
+                raw2 = await self.llm.chat("chat", msgs + [{"role": "assistant", "content": (raw or "")[:2000]},
+                                                          {"role": "user", "content": prompts.JSON_AGAIN}], max_tokens=900, json_mode=True)
+                if parse_json(raw2) is not None:
+                    raw = raw2
+            except Exception as e:
+                log.warning("повтор не удался: %s", str(e)[:200])
+            if parse_json(raw) is None:
+                log.warning("так и не JSON — беру тексты как есть")
+        rep = parse_reply(raw)
+        fake = self.fake_links(cid, rep)
+        if fake:  # выдумала ссылку на партию — переписать один раз: ссылку даёт только действие chess
+            log.warning("выдуманная ссылка в черновике (%s) — прошу переписать", ", ".join(fake))
+            retry = [dict(msgs[0], content=msgs[0]["content"] + prompts.FAKE_LINK.format(
+                draft=" / ".join(t for t, _ in rep.messages)[:600]))] + msgs[1:]
+            try:
+                rep2 = parse_reply(await self.llm.chat("chat", retry, max_tokens=900, json_mode=True))
+                if rep2.decision != "reply" or rep2.messages:
+                    rep = rep2
+            except Exception as e:
+                log.warning("переписать не удалось: %s", str(e)[:200])
+        if tag != "urgent":
+            rep = await self.unrepeat(cid, msgs, rep)
+        rep.refs, rep.max_parts = refs, max_parts
+        self.last_thought[cid] = rep.thought
+        log.info("решение (%s → %s)%s", tag, rep.decision, f": {rep.thought}" if rep.thought else "")
+        await self.show_thought(cid, rep)
+        return rep
+
+    def away_note(self, iid, ts):
+        """Пометка у его сообщения, если оно пришло, пока она спала или была без связи: тогда она его не видела.
+        (7 ноября: на «я в три ночи написал» ответила «я всё равно не сплю», хотя в 2:14 спала на зарядке.)"""
+        if not self.sim or not hasattr(self.sim, "doing_at") or self.now() - ts < 5 * 60:
+            return ""
+        d = self.sim.doing_at(iid, ts)
+        if not d:
+            return ""
+        hm = f"{self.clock.local(ts):%H:%M}"
+        if d["id"] == "sleep":
+            return f"пришло в {hm} — ты тогда спала на зарядке"
+        if self.sim.signal(d["place"]) == "none":
+            return f"пришло в {hm} — ты тогда была без связи"
+        return ""
+
+    async def unrepeat(self, cid, msgs, rep):
+        """Детектор повторов: черновик с повторами переписывается один раз; дубли среди частей выбрасываются."""
+        if rep.decision != "reply" or not rep.messages:
+            return rep
+        R, mine = self.repeats, self.mine(cid)
+        found = R.check([t for t, _ in rep.messages], mine)
+        if not found:
+            return rep
+        issues = [x for _, iss in found for x in iss]
+        log.info("повторы в черновике: %s", "; ".join(issues))
+        st = self.conv_state(cid)
+        self.patch_conv(cid, rep_caught=st.get("rep_caught", 0) + 1, rep_last=issues[:4], rep_ts=self.now())
+        retry = [dict(msgs[0], content=msgs[0]["content"] + prompts.REPEAT_RETRY.format(
+            issues="\n".join(f"- {x}" for x in issues[:6]),
+            draft=" / ".join(t for t, _ in rep.messages)[:600]))] + msgs[1:]
+        try:
+            raw = await self.llm.chat("chat", retry, max_tokens=900, json_mode=True)
+        except Exception as e:
+            log.warning("перегенерация не удалась: %s", str(e)[:200])
+            raw = None
+        if raw:
+            rep2 = parse_reply(raw)
+            if rep2.decision == "reply" and rep2.messages:
+                found2 = R.check([t for t, _ in rep2.messages], mine)
+                if sum(len(i) for _, i in found2) <= sum(len(i) for _, i in found):
+                    log.info("переписала%s", f", осталось: {'; '.join(x for _, i in found2 for x in i)}" if found2 else " без повторов")
+                    rep, found = rep2, found2
+        dups = {i for i, iss in found if R.is_dup(iss)}
+        if dups and len(dups) < len(rep.messages):
+            rep.messages = [m for i, m in enumerate(rep.messages) if i not in dups]
+            log.info("выбросила повторяющиеся части: %d", len(dups))
+        return rep
+
+    async def show_thought(self, cid, rep):
+        if not self.conv_state(cid).get("show_thoughts"):
+            return
+        chat = self.target_chat(cid)
+        if not chat:
+            return
+        extra = {"silent": " → молчит", "react": f" → реакция {rep.reaction}",
+                 "later": f" → ответит позже ({rep.later.get('minutes', '?')} мин)"}.get(rep.decision, "")
+        acts = ", ".join(a.get("type", "") for a in rep.actions)
+        try:
+            await self.platforms[chat["platform"]].send(
+                chat["ext_id"], f"💭 {rep.thought or '(без мысли)'}{extra}" + (f" · {acts}" if acts else ""))
+        except Exception:
+            log.exception("мысль не показалась")
+
+    # ---------- контекст ----------
+    def timing(self, conv, history):
+        if not history:
+            return ""
+        now, is_group, lines = self.now(), conv["kind"] == "group", []
+        i = len(history) - 1
+        while i > 0 and history[i]["ts"] - history[i - 1]["ts"] < SESSION_GAP:
+            i -= 1
+        session = history[i:]
+        if len(session) >= 3:
+            lines.append(f"Текущий разговор идёт {human_gap(now - session[0]['ts'])}, в нём {len(session)} "
+                         f"{plural(len(session), 'сообщение', 'сообщения', 'сообщений')}.")
+        if i > 0:
+            lines.append(f"Перед этим разговором была пауза {human_gap(session[0]['ts'] - history[i - 1]['ts'])}.")
+        if not is_group:
+            delays = [b["ts"] - a["ts"] for a, b in zip(session, session[1:])
+                      if a["role"] == "assistant" and b["role"] == "user"]
+            if delays:
+                d = sorted(delays)[len(delays) // 2]
+                pace = ("очень быстро, вы оба в чате" if d < 45 else "быстро" if d < 180
+                        else "с паузами" if d < 900 else "редко, с большими паузами")
+                lines.append(f"Собеседник отвечает {pace} (обычно через {human_gap(d)}).")
+        tail = []
+        for m in reversed(history):
+            if m["role"] != "user":
+                break
+            tail.append(m)
+        if tail:
+            s = f"Последнее сообщение {'в чате' if is_group else 'собеседника'} пришло {ago(now - tail[0]['ts'])}"
+            if len(tail) > 1:
+                s += f"; подряд их {len(tail)} за {human_gap(tail[0]['ts'] - tail[-1]['ts'])}"
+            prev_bot = next((m for m in reversed(history[:len(history) - len(tail)]) if m["role"] == "assistant"), None)
+            if prev_bot and not is_group:
+                s += f"; ответ на твоё сообщение пришёл через {human_gap(tail[-1]['ts'] - prev_bot['ts'])}"
+            lines.append(s + ".")
+        else:
+            last = history[-1]
+            lines.append(f"Последней писала ты, {ago(now - last['ts'])}; тебе пока не ответили.")
+        return prompts.SITUATION_HEAD + "\n" + "\n".join(f"- {x}" for x in lines)
+
+    def day_block(self, iid=None):
+        """Коротко, чем она сейчас занята (для /status и пульта)."""
+        iid = iid or self.owner_instance()
+        if self.sim and iid:
+            s = self.sim.snapshot(iid)
+            if s["chatting"] and s["act"] != "chat":
+                return f"переписывается (отложила: {s['act_name']}) · {s['place_name']}"
+            return f"{s['act_name']} · {s['place_name']}"
+        return self.day_sketch()
+
+    def day_sketch(self):
+        """Каркас дня из day.yaml — запасной вариант без симуляции."""
+        now = self.clock.now()
+        days = (self.world["world"].get("calendar") or {}).get("day_types") or {}
+        wd = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][now.weekday()]
+        day_type = next((k for k, v in days.items() if wd in v), "studio_on")
+        h = now.hour + now.minute / 60
+        if h < 5:
+            h += 24
+        names = {a["id"]: a.get("name", a["id"]) for a in self.world["activities"].get("activities", [])}
+        for b in (self.world["day"].get("blocks") or {}).get(day_type, []):
+            lo, hi = b.get("hours", [0, 0])
+            if lo <= h < hi:
+                top = sorted((b.get("boost") or {}).items(), key=lambda kv: -kv[1])[:4]
+                acts = ", ".join(names.get(a, a) for a, _ in top)
+                return f"сейчас {b.get('name', '')}; в это время ты обычно: {acts}"
+        return ""
+
+    def life_lines(self, conv):
+        iid = conv["instance_id"]
+        if self.sim:
+            self.sim.step(iid)
+            lines = self.sim.describe(iid)
+        else:
+            lines = ["ты спишь на ночной зарядке"] if self.asleep() else [self.day_sketch()]
+        ev = self.store.all("SELECT id, ts, text, data, source, significance, told FROM events WHERE instance_id=? "
+                            "AND ts>? AND (significance>=2 OR source!='sim') ORDER BY ts DESC LIMIT 14",
+                            iid, self.now() - 2 * 86400)
+        self.shown[conv["id"]] = [e["id"] for e in ev if e["source"] == "sim" and not e["told"]]
+        if ev:
+            rows = []
+            for e in reversed(ev):
+                low = '"tell": "low"' in (e["data"] or "")
+                rows.append(f"  [{self.clock.local(e['ts']):%d.%m %H:%M}] {e['text']}" + (" (об этом — неохотно)" if low else ""))
+            lines.append("журнал — что с тобой было (это правда, не противоречь):\n" + "\n".join(rows))
+        return [x for x in lines if x]
+
+    @staticmethod
+    def recent_query(history):
+        """О чём сейчас разговор: последние реплики собеседника (для поиска по памяти)."""
+        texts = [m["content"] for m in history if m["role"] == "user"][-3:]
+        texts += [m["content"] for m in history if m["role"] == "assistant"][-1:]
+        return " ".join(texts)[-600:]
+
+    def memory_blocks(self, iid, cid, uid, query, history):
+        """Память о нём для промпта: важное + по теме + свежее; его дела; общее; что ты о себе говорила; вспомнилось."""
+        out = []
+        now = self.now()
+        if self.recall:
+            facts = self.recall.facts(iid, uid, query, limit=30)
+            selfs = self.recall.facts(iid, None, query, limit=12, kinds=["self"], core_min=6)
+        else:
+            facts = self.store.all("SELECT * FROM facts WHERE instance_id=? AND about=? AND replaced_by IS NULL "
+                                   "ORDER BY id DESC LIMIT 40", iid, uid)
+            selfs = []
+        about = [f for f in facts if f.get("kind") not in ("shared", "self")]
+        shared = [f for f in facts if f.get("kind") == "shared"]
+        if about:
+            out.append("Что ты знаешь о собеседнике:\n" + "\n".join(
+                f"- {f['text']}" + (" (важно)" if (f.get("importance") or 0) >= 4 else "") for f in about))
+        if shared:
+            out.append("Ваше общее — свои шутки, словечки, что делали вместе:\n" + "\n".join(f"- {f['text']}" for f in shared))
+        if selfs:
+            out.append("Что ты уже говорила ему о себе (держись этого, не противоречь):\n" + "\n".join(f"- {f['text']}" for f in selfs))
+        used = [f["id"] for f in facts + selfs]
+        if used:
+            self.store.run(f"UPDATE facts SET used=? WHERE id IN ({','.join('?' * len(used))})", now, *used)
+        loops = self.store.all("SELECT * FROM loops WHERE instance_id=? AND user_id=? AND status IN ('open','asked') "
+                               "AND due < ? ORDER BY due LIMIT 8", iid, uid, now + 7 * 86400)
+        if loops:
+            rows = []
+            for x in loops:
+                when = self.clock.local(x["due"])
+                if x["status"] == "asked":
+                    state = "ты уже спрашивала — если он ответил, не переспрашивай"
+                elif x["due"] <= now:
+                    state = f"пора спросить: {x['ask']}"
+                else:
+                    state = f"спросить потом ({when:%d.%m}, после {when:%H:%M}): {x['ask']}"
+                rows.append(f"- {x['text']} — {state}")
+            out.append("Его дела, о которых ты помнишь:\n" + "\n".join(rows))
+        if self.recall and query:
+            first = min((m["ts"] for m in history), default=now)
+            old = self.recall.old_messages(cid, query, first, limit=3)
+            if old:
+                out.append("Вспомнилось из ваших прошлых разговоров (к теме):\n" + "\n".join(
+                    f"- [{self.clock.local(m['ts']):%d.%m}] {'ты' if m['role'] == 'assistant' else 'он'}: {m['content'][:200]}"
+                    for m in sorted(old, key=lambda m: m["id"])))
+            evs = self.recall.old_events(iid, query, now - 2 * 86400, limit=3)
+            if evs:
+                out.append("Вспомнилось из твоей жизни (к теме, это было):\n" + "\n".join(
+                    f"- [{self.clock.local(e['ts']):%d.%m}] {e['text']}" for e in sorted(evs, key=lambda e: e["ts"])))
+        return out
+
+    def system_prompt(self, conv, history, situation, hint):
+        cid, iid = conv["id"], conv["instance_id"]
+        st = self.conv_state(cid)
+        bond = self.bond(conv)
+        parts = [self.char.describe(), prompts.RULES.format(name=self.char.name)]
+        stage = self.char.stage(bond)
+        if stage:
+            block = prompts.STAGE.format(name=stage.get("name", ""), prompt=stage.get("prompt", "").strip())
+            if stage.get("examples"):
+                block += "\nКак ты пишешь сейчас (стиль, не копируй дословно):\n" + "\n".join(
+                    f"— {e}" for e in stage["examples"])
+            parts.append(block)
+        if conv["kind"] == "dm":
+            rel = self.relation(iid, conv["user_id"])
+            people = [p["text"] for p in self.store.all(
+                "SELECT text FROM people WHERE instance_id=? AND user_id=? AND text!=''", iid, conv["user_id"])]
+            if people:
+                parts.append("Твоё впечатление о собеседнике: " + " ".join(people))
+            query = self.recent_query(history)
+            parts += self.memory_blocks(iid, cid, conv["user_id"], query, history)
+            if rel.get("nickname"):
+                parts.append(f"Он дал тебе имя: «{rel['nickname']}». Тебе оно нравится — это твоё имя для него; "
+                             "иногда откликаешься на него.")
+            told = (self.store.get_state("instances", iid).get("story_told") or {}).get(str(conv["user_id"]), [])
+            beats = {b["id"]: b for b in self.char.story_beats}
+            if told:
+                parts.append("Что ты уже рассказала ему о себе (он это знает):\n" + "\n".join(
+                    f"- {beats[t].get('summary', '')}" for t in told if t in beats))
+            if situation is None and self.initiative:
+                beat = self.initiative.ripe_beat(iid, conv, self.now())
+                if beat:
+                    parts.append(prompts.STORY_RIPE.format(id=beat["id"], text=beat.get("text") or beat.get("summary", "")))
+        else:
+            speakers = {m["user_id"] for m in history if m["role"] == "user" and m["user_id"]}
+            lines = []
+            for uid in speakers:
+                p = self.store.one("SELECT text FROM people WHERE instance_id=? AND user_id=? AND scope='public'",
+                                   iid, uid)
+                if p and p["text"]:
+                    lines.append(f"- {self.ident.name(uid)}: {p['text']}")
+            if lines:
+                parts.append("Кто есть кто в этом чате (твоё впечатление):\n" + "\n".join(lines))
+            query = self.recent_query(history)
+            facts = []
+            for uid in speakers:
+                facts += [(self.ident.name(uid), f) for f in self.recall.facts(iid, uid, query, limit=8)] if self.recall else []
+            facts += [("", f) for f in self.store.all(
+                "SELECT text FROM facts WHERE instance_id=? AND source=? AND about IS NULL AND kind!='self' AND "
+                "replaced_by IS NULL ORDER BY id DESC LIMIT 15", iid, f"conv:{cid}")]
+            if facts:
+                parts.append("Что ты знаешь об участниках:\n" + "\n".join(
+                    f"- {who + ': ' if who else ''}{f['text']}" for who, f in facts))
+        if self.chess and self.chess.ready:
+            parts.append(prompts.CHESS_RULES)
+            chess_now = self.chess.status_text(cid)
+            if chess_now:
+                parts.append(chess_now)
+        mc_plat = self.platforms.get("minecraft")
+        if mc_plat and getattr(mc_plat, "in_world", False):
+            mc_block = mc_plat.prompt_block()
+            if mc_block:
+                parts.append(mc_block)
+        if self.tricky and self.tricky.online:
+            tr_txt = self.tricky.status_text()
+            if tr_txt:
+                parts.append(prompts.TRICKY_RULES.format(state=tr_txt))
+        if st.get("summary"):
+            parts.append("Что было раньше в ваших разговорах:\n" + st["summary"])
+        notes = self.store.all("SELECT day, text FROM diary WHERE instance_id=? AND conv_id=? AND kind='note' "
+                               "ORDER BY id DESC LIMIT 12", iid, cid)
+        if notes:
+            parts.append("Твои заметки «не забыть»:\n" + "\n".join(f"[{n['day']}] {n['text']}" for n in reversed(notes)))
+        days = self.store.all("SELECT day, text FROM diary WHERE instance_id=? AND kind='day' ORDER BY id DESC LIMIT 3", iid)
+        if days:
+            parts.append("Твой дневник, последние записи:\n" + "\n".join(f"[{d['day']}] {d['text']}" for d in reversed(days)))
+        parts.append(prompts.NOW.format(date=date_line(self.clock.now())))
+        life = self.life_lines(conv)
+        if life:
+            parts.append(prompts.LIFE.format(lines="\n".join(f"- {x}" for x in life)))
+        chat = self.target_chat(cid)
+        if chat:
+            parts.append(prompts.PLATFORM.get(chat["platform"], ""))
+        dc_plat = self.platforms.get("discord")
+        if dc_plat and hasattr(dc_plat, "get_voice_context"):
+            vc_ctx = dc_plat.get_voice_context(chat["ext_id"] if chat and chat["platform"] == "discord" else None)
+            if vc_ctx:
+                parts.append("Голосовой канал Discord (недавние реплики):\n" + vc_ctx)
+        block = self.timing(conv, history)
+        if block:
+            parts.append(block)
+        emoji = self.char.react_emoji_at(bond)
+        plat = self.platforms.get(chat["platform"]) if chat else None
+        if plat:
+            emoji = [e for e in emoji if plat.can_react(e)]
+        if emoji and conv["kind"] == "dm":
+            parts.append(prompts.REACTIONS.format(emoji=" ".join(emoji)))
+        avoid = self.repeats.avoid(self.mine(cid))
+        if avoid:
+            parts.append(prompts.REPEAT_AVOID.format(items="; ".join(avoid)))
+        if situation:
+            parts.append("СЕЙЧАС: " + situation)
+        rules = [r for r in self.char.get("rules", []) or [] if isinstance(r, str)]
+        if rules:
+            parts.append("Особые указания (важнее всего остального):\n" + "\n".join(f"- {r}" for r in rules))
+        if stage and stage.get("prompt"):  # длинный промпт — модель забывает этап; напоминание рядом с ответом
+            first = re.split(r"(?<=[.!?])\s", stage["prompt"].strip(), maxsplit=2)
+            parts.append(prompts.STAGE_REMINDER.format(name=stage.get("name", ""), line=" ".join(first[:2])[:300]))
+        parts.append(hint)
+        return "\n\n".join(p for p in parts if p)
+
+    # ---------- куда писать ----------
+    def target_chat(self, cid):
+        """Чат, куда отвечать: где он писал последним (личка общая для всех платформ)."""
+        last = self.store.one("SELECT platform, chat_ext FROM messages WHERE conv_id=? AND role='user' AND platform!='' "
+                              "ORDER BY id DESC LIMIT 1", cid)
+        chats = self.ident.chats_of(cid)
+        live = [c for c in chats if c["platform"] in self.platforms and self.platforms[c["platform"]].can_deliver(c["ext_id"])]
+        if last:
+            for c in live:
+                if c["platform"] == last["platform"] and c["ext_id"] == last["chat_ext"]:
+                    return dict(c, server=self.conv_state(cid).get("server", ""))
+        return dict(live[0], server="") if live else None
+
+    # ---------- действия ----------
+    def fake_links(self, cid, rep):
+        """Ссылки на Lichess в её сообщениях, которых не существует (выдуманные моделью)."""
+        from .chess import LINK_RE
+        return [u for t, _ in rep.messages for u in LINK_RE.findall(t)
+                if self.chess is None or not self.chess.link_ok(u, cid)]
+
+    def scrub_links(self, cid, rep):
+        """Выдуманные ссылки на Lichess вырезаются из её сообщений. True — были такие.
+        Настоящую ссылку на вызов отправляет только код (действие chess), отдельным сообщением."""
+        from .chess import LINK_RE  # без python-chess модуль тоже импортируется
+        fake = False
+        out = []
+        for text, ref in rep.messages:
+            for url in LINK_RE.findall(text):
+                if self.chess is not None and self.chess.link_ok(url, cid):
+                    continue
+                fake = True
+                log.warning("выдуманная ссылка вырезана: %s", url)
+                text = text.replace(url, "")
+            text = re.sub(r"[ \t]{2,}", " ", re.sub(r"\n{3,}", "\n\n", text)).strip()
+            if text:
+                out.append((text, ref))
+        rep.messages = out
+        if fake and not out and rep.decision == "reply":
+            rep.decision = "react" if rep.reaction else "silent"
+        return fake
+
+    async def act(self, cid, rep, default_reply=None, react_to=None):
+        conv = self.ident.conv(cid)
+        iid = conv["instance_id"]
+        day = f"{self.clock.now():%d.%m}"
+        search_q = None
+        if self.scrub_links(cid, rep) and self.chess and self.chess.ready \
+                and not any(str(a.get("type", "")).lower() == "chess" for a in rep.actions):
+            # дала «ссылку на партию» словами — значит, собралась бросить вызов: бросаем по-настоящему
+            log.info("обещала вызов ссылкой, но без действия — бросаю вызов сама")
+            rep.actions = list(rep.actions) + [{"type": "chess"}]
+        for a in rep.actions:
+            kind = str(a.get("type", "")).lower()
+            text = str(a.get("text") or "").strip()[:400]
+            if kind == "remember" and text:
+                self.store.run("INSERT INTO diary(instance_id, conv_id, kind, day, text, ts) VALUES(?,?,?,?,?,?)",
+                               iid, cid, "note", day, text, self.now())
+                log.info("заметка: %s", text)
+            elif kind == "name" and text and conv["kind"] == "dm":
+                nick = text.strip("«»\"' ")[:40]
+                self.relation(iid, conv["user_id"])
+                self.store.run("UPDATE relations SET nickname=? WHERE instance_id=? AND user_id=?",
+                               nick, iid, conv["user_id"])
+                log.info("он дал ей имя: %s", nick)
+            elif kind == "event" and text:
+                sig = int(a.get("significance") or 1)
+                self.store.run("INSERT INTO events(instance_id, ts, kind, text, significance, source, told) "
+                               "VALUES(?,?,?,?,?,?,1)", iid, self.now(), "mention", text, max(1, min(sig, 5)), "chat")
+                log.info("в журнал: %s", text)
+            elif kind == "promise" and text:
+                minutes = min(max(float(a.get("minutes") or 5), 0.5), MAX_PROMISE_MIN)
+                self.store.run("INSERT INTO tasks(instance_id, conv_id, due, kind, text, created) VALUES(?,?,?,?,?,?)",
+                               iid, cid, self.now() + minutes * 60, "promise", text, self.now())
+                log.info("обещание через %.0f мин: %s", minutes, text)
+            elif kind == "story" and conv["kind"] == "dm" and self.initiative:
+                bid = str(a.get("id") or text).strip()
+                beat = self.initiative.ripe_beat(iid, conv, self.now())
+                if beat and beat["id"] == bid:
+                    self.initiative.tell_beat(iid, conv, bid, self.now())
+            elif kind == "chess" and self.chess and self.chess.ready:
+                self.spawn(self.chess.challenge(cid, str(a.get("tc") or text)))
+                self.patch_conv(cid, chess_offer=self.now())
+            elif kind == "lichess" and self.chess and self.chess.ready:
+                nick = str(a.get("nick") or text).strip()
+                if nick:
+                    self.spawn(self.chess.link(cid, nick))
+            elif kind == "search":
+                search_q = str(a.get("query") or text).strip()[:120] or None
+            elif kind == "mc" and "minecraft" in self.platforms:
+                self.spawn(self.platforms["minecraft"].exec_action(a))
+            elif kind == "tricky" and self.tricky and self.tricky.online:
+                self.spawn(self.tricky.exec_action(a))
+        if rep.reaction and rep.decision in ("reply", "react") and react_to:
+            self.spawn(self.send_reaction(cid, conv, react_to, rep.reaction))
+        if rep.decision == "later":
+            minutes = min(max(float(rep.later.get("minutes") or 10), 1), MAX_LATER_MIN)
+            why = str(rep.later.get("why") or "")[:200]
+            self.patch_conv(cid, later_until=self.now() + minutes * 60, later_why=why)  # сообщения ждут
+            self.store.run("INSERT INTO tasks(instance_id, conv_id, due, kind, text, created) VALUES(?,?,?,?,?,?)",
+                           iid, cid, self.now() + minutes * 60, "later", why, self.now())
+            log.info("ответит позже, через %.0f мин: %s", minutes, why)
+            return "later"
+        result = "none"
+        if rep.decision == "reply" and rep.messages:
+            result = "sent" if await self.deliver(cid, rep, default_reply) else "failed"
+        else:
+            log.info("решила %s", "поставить только реакцию" if rep.decision == "react" else "промолчать")
+        if search_q and self.search and self.now() - self.last_search_ts > SEARCH_COOLDOWN:
+            await self.do_search(cid, search_q)
+        return result
+
+    async def send_reaction(self, cid, conv, msg_ext, emoji):
+        emoji = emoji.replace("️", "").strip()
+        chat = self.target_chat(cid)
+        if not chat:
+            return
+        plat = self.platforms.get(chat["platform"])
+        allowed = self.char.react_emoji_at(self.bond(conv))
+        if not plat or emoji not in allowed or not plat.can_react(emoji):
+            log.info("реакция %r не подходит, пропускаю", emoji)
+            return
+        if self.conv_state(cid).get("reacted_id") == msg_ext:
+            return
+        await self.pause(0.5, 2)
+        if await plat.react(chat["ext_id"], msg_ext, emoji):
+            self.patch_conv(cid, reacted_id=msg_ext)
+            log.info("реакция %s", emoji)
+
+    async def do_search(self, cid, query):
+        self.last_search_ts = self.now()
+        log.info("ищет: %s", query)
+        t0 = self.now()
+        results = await self.search.find(query)
+        wait = random.uniform(10, 30) - (self.now() - t0)  # «ушла гуглить и читать»
+        if wait > 0:
+            await self.pause(wait, wait)
+        situation = (prompts.SEARCH_DONE.format(query=query, results=results) if results
+                     else prompts.SEARCH_EMPTY.format(query=query))
+        rep = await self.think(cid, self.recent(cid), situation)
+        if rep:
+            rep.actions = [a for a in rep.actions if a.get("type") != "search"]
+            await self.act(cid, rep)
+
+    # ---------- доставка ----------
+    def limit_rare(self, cid, part):
+        """Словечки из карточки (rare: {"=)": 10}) — не чаще раза в N её сообщений."""
+        for token, n in self.char.rare.items():
+            if token not in part:
+                continue
+            mine = [m["content"] for m in self.recent(cid, int(n) * 3) if m["role"] == "assistant"][-int(n):]
+            if any(token in t for t in mine):
+                part = re.sub(r"\s*" + re.escape(token), "", part).strip()
+        return part
+
+    async def deliver(self, cid, rep, default_reply=None):
+        chat = self.target_chat(cid)
+        if not chat:
+            log.warning("разговор %s: некуда отправить (платформа не подключена)", cid)
+            return False
+        plat = self.platforms[chat["platform"]]
+        conv = self.ident.conv(cid)
+        bond = self.bond(conv)
+        style = dict(self.char.typing_at(bond))
+        if self.sim:  # перегрелась от эмоций — глючит (это и есть Пур 01)
+            g = (self.char.get("sim") or {}).get("mood", {}).get("glitch") or {}
+            a = self.sim.get(conv["instance_id"])["mood"]["a"]
+            lo = float(g.get("from_arousal", 0.7))
+            if a > lo:
+                style["glitch"] = max(float(style.get("glitch", 0) or 0), float(g.get("max_chance", 0.25)) * (a - lo) / (1 - lo))
+        parts = [(TAG_RE.sub("", t).strip(), r) for t, r in rep.messages]
+        parts = [(re.sub(rf"^\s*{re.escape(self.char.name)}\s*:\s*", "", t), r) for t, r in parts if t]
+        multi_reply = sum(1 for _, r in parts if r) > 1
+        max_parts = max(rep.max_parts, 3) if multi_reply else rep.max_parts
+        if len(parts) > max_parts:  # лишнее склеиваем в последнее
+            parts = parts[:max_parts - 1] + [("\n".join(t for t, _ in parts[max_parts - 1:]), parts[max_parts - 1][1])]
+        sent = False
+        for i, (text, ref) in enumerate(parts):
+            reply_to = rep.refs.get(ref.lstrip("↩[").rstrip("]")) if ref else None
+            reply_to = reply_to or (default_reply if i == 0 else None)
+            if sent:
+                await (self.pause(4, 12) if random.random() < 0.15 else self.pause(0.4, 2))
+            elif random.random() < 0.1:
+                await self.pause(2, 6)
+            text = self.limit_rare(cid, text)
+            if not text:
+                continue
+            text = humanize(text, style)
+            shown, fix = (text, None) if cid in self.careful else add_typo(text, style)
+            if cid not in self.careful:
+                shown = add_glitch(shown, style)
+            await self.type_for(plat, chat["ext_id"], shown)
+            try:
+                ext = await plat.send(chat["ext_id"], shown, reply_to=reply_to)
+            except Exception:
+                log.exception("не удалось отправить")
+                return sent
+            self.add_message(cid, "assistant", text, chat["platform"], chat["ext_id"], ext)  # в памяти — без опечатки
+            log.info("ответила в %s: %s", chat["platform"], text[:200])
+            if not sent and self.tricky and self.tricky.online and chat["platform"] != "minecraft":
+                self.spawn(self.tricky.toast(shown))
+            if not sent and chat["platform"] == "discord" and hasattr(plat, "has_voice") and plat.has_voice(chat["ext_id"]):
+                self.spawn(plat.voice_say(chat["ext_id"], " ".join(t for t, _ in parts)))
+            sent = True
+            if fix:
+                await self.pause(1, 4)
+                await plat.typing(chat["ext_id"])
+                await self.pause(0.8, 1.5)
+                try:
+                    await plat.send(chat["ext_id"], "*" + fix)
+                except Exception:
+                    pass
+        return sent
+
+    async def type_for(self, plat, chat_ext, text):
+        if self.fast:
+            return
+        if getattr(plat, "fast_typing", False):
+            await self.clock.sleep(min(max(len(text) / random.uniform(14, 22), 0.4), 2.5))
+            return
+        secs = min(max(len(text) / random.uniform(5, 10), 1.2), 15)
+        r = random.random()
+        if len(text) > 25 and r < 0.2:  # начала, задумалась, продолжила
+            first = random.uniform(2, min(5, secs))
+            await self._typing_for(plat, chat_ext, first)
+            secs = max(secs - first, 1.2)
+            await self.clock.sleep(random.uniform(6, 15))
+        elif r < 0.25:  # долго печатала, стёрла, написала заново
+            await self._typing_for(plat, chat_ext, random.uniform(3, 9))
+            await self.clock.sleep(random.uniform(8, 20))
+        await self._typing_for(plat, chat_ext, secs)
+
+    async def _typing_for(self, plat, chat_ext, secs):
+        end = self.now() + secs
+        while True:
+            await plat.typing(chat_ext)
+            left = end - self.now()
+            if left <= 0:
+                break
+            await self.clock.sleep(min(4, left))

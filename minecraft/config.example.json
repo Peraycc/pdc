@@ -1,0 +1,10 @@
+{
+  "username": "Pur",
+  "owner": "ТВОЙ_НИК",
+  "host": "localhost",
+  "port": 0,
+  "version": "1.21.1",
+  "reconnectSeconds": 5,
+  "dev": { "inbox": false },
+  "core": { "url": "ws://127.0.0.1:8788/ws" }
+}

@@ -1,0 +1,16 @@
+.env
+.venv/
+data/*.db*
+data/import/
+logs/
+reports/
+tools/*.exe
+tools/*.zip
+tools/*_tmp/
+__pycache__/
+*.pyc
+minecraft/node_modules/
+minecraft/logs/
+minecraft/data/
+minecraft/config.json
+tricky_towers/dist/

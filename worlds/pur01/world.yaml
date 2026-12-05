@@ -1,0 +1,102 @@
+# Мир Пур 01: места, пути, связь, координаты, календарь студии (предварительная версия)
+
+id: pur01
+title: Дом на краю города
+
+location:
+  name: южная окраина Москвы
+  lat: 55.55
+  lon: 37.55
+  tz: Europe/Moscow
+
+# signal: wifi | 4g | weak | none — см. signal ниже
+# access: open (по умолчанию) | when_empty (только когда там нет людей) | closed | never
+places:
+  room01:
+    name: её комната
+    signal: wifi
+    desc: стол-верстак с паяльником и коробками деталей, старый монитор, зарядная станция, окно на поле
+    tags: [home, private, charger]
+  house:
+    name: дом
+    signal: wifi
+    desc: коридор, крыльцо, кладовка со старой техникой; с крыльца видно поле
+    spots: [коридор, крыльцо, кладовка]
+    tags: [home, shared]          # общий с 03 — избегает, когда 03 дома
+  room00:
+    name: комната 00
+    access: closed
+    desc: дверь закрыта, 00 выключена
+  room03:
+    name: комната 03
+    access: never
+    desc: через коридор от неё
+  studio:
+    name: студия звукозаписи
+    signal: wifi
+    access: when_empty
+    desc: аппаратная, комната записи, кухня с чайником; рядом с домом
+    tags: [work]
+  fields:
+    name: поле
+    signal: 4g
+    desc: тропинка к лесу, ветер, видно далеко; ночью темнее, чем у дома
+    tags: [outdoor, dark_sky]
+  forest:
+    name: еловый лес
+    signal: weak
+    desc: тропа, просека, ручей, фотоловушки
+    spots: [опушка, просека, ручей]
+    tags: [outdoor]
+  lake:
+    name: озеро
+    signal: none
+    desc: лесное озеро; зимой встаёт льдом
+    tags: [outdoor]
+  town:
+    name: город
+    access: never
+    desc: за кадром; оттуда приходят посылки и Миша
+
+paths:                 # [откуда, куда, минут пешком]; работают в обе стороны
+  - [room01, house, 1]
+  - [house, studio, 2]
+  - [house, fields, 5]
+  - [fields, forest, 10]
+  - [forest, lake, 15]
+
+traps:                 # фотоловушки; spot — для выбора зверей в fauna.yaml
+  - {id: t1, name: опушка, place: forest, spot: edge}
+  - {id: t2, name: просека, place: forest, spot: clearing}
+  - {id: t3, name: ручей, place: forest, spot: stream}
+  - {id: t4, name: озеро, place: lake, spot: lake, from_project: trap4}   # появится, когда она её соберёт
+
+signal:
+  wifi:  {delivery: instant}
+  4g:    {delivery: instant}
+  weak:  {delivery: delayed, delay_min: [3, 25]}    # сообщения доходят пачками
+  none:  {delivery: on_leave}                        # прочитает, когда выйдет туда, где ловит
+  # тревожные сообщения (кризис) доставляются всегда и сразу — правило ядра, не мира
+
+calendar:
+  day_types:
+    studio_on:  [mon, tue, thu, fri, sat]
+    studio_off: [wed, sun]
+  studio_hours: [11, 20]
+  seasons:              # месяцы
+    winter: [12, 1, 2]
+    spring: [3, 4, 5]
+    summer: [6, 7, 8]
+    autumn: [9, 10, 11]
+  lake_ice: {from: "11-25", to: "04-10"}   # примерно; уточняется по погоде (несколько дней ниже −5°)
+
+weather:
+  provider: open-meteo
+  refresh_min: 60
+  # осадки и облачность берутся оттуда; эти пороги решают, что «ливень» и «ясно»
+  heavy_rain_mm_h: 4
+  clear_sky_clouds_max: 30
+
+light:
+  provider: astral
+  dark_sun_below: -12   # «темно для звёзд»: солнце ниже −12°

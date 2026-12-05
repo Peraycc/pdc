@@ -1,0 +1,69 @@
+# Кто рядом с Пур 01 (предварительная версия)
+# contact: minimal — почти не пересекаются; avoid — она избегает; none — контакта нет;
+#          hide — прячется от них; friendly — рада встрече
+# routine: правила сверху вниз, первое подходящее; days: studio_on | studio_off | all | [mon, …]
+
+npcs:
+  - id: misha
+    name: Миша
+    kind: human
+    role: звукорежиссёр студии; нашёл и включил её
+    desc: ворчливый и добрый, пьёт слишком много чая, разговаривает с аппаратурой
+    contact: minimal
+    routine:
+      - {days: studio_on, at: studio, hours: [10.5, 20.5]}
+      - {days: all, at: town}
+    prompt_note: общаетесь мало — посылки на крыльце, записки, пара слов, если столкнётесь; уборка студии — ваш уговор, о котором вы не говорите
+    events: [misha_note, misha_parcel, misha_bump, misha_tea]
+
+  - id: pur03
+    name: 03
+    kind: robot
+    role: третий прототип PUR, работает в студии
+    desc: вежливая, правильная, у неё всё получается
+    contact: avoid
+    avoid_reason: видеть лучшую версию себя странно, корёжит
+    routine:
+      - {days: studio_on, at: studio, hours: [10.5, 20.5]}
+      - {days: all, at: room03, hours: [21, 9]}      # ночью у себя
+      - {days: studio_off, at: [room03, house], weights: [0.6, 0.4]}   # в выходные дома, иногда в коридоре
+    prompt_note: о ней говоришь неохотно и коротко
+    events: [p03_bump, p03_wait_door, p03_voice]
+
+  - id: pur00
+    name: 00
+    kind: robot
+    role: первый прототип PUR
+    desc: выключена; комната закрыта
+    contact: none
+    routine:
+      - {days: all, at: room00, state: off}
+    events: [p00_door]
+
+  - id: studio_people
+    name: люди студии
+    kind: group
+    role: музыканты и клиенты
+    contact: hide
+    routine:
+      - {days: studio_on, at: studio, hours: [11, 20]}
+
+  - id: strangers
+    name: случайные люди
+    kind: group
+    role: грибники, лыжники, собачники
+    contact: hide
+    where: [fields, forest]
+    seasons:
+      грибники: [8, 9, 10]
+      лыжники: [12, 1, 2, 3]
+      собачники: all
+    events: [stranger_hide]
+
+  - id: cat
+    name: рыжий кот
+    kind: animal
+    role: дворовый кот, приходит на крыльцо
+    contact: friendly
+    where: [house]
+    events: [cat_porch]

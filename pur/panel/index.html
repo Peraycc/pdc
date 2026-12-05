@@ -1,0 +1,566 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Пульт PUR</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{
+  --bg: var(--tg-theme-bg-color, #17191d);
+  --bg2: var(--tg-theme-secondary-bg-color, #0f1114);
+  --card: var(--tg-theme-section-bg-color, #1e2127);
+  --text: var(--tg-theme-text-color, #eceef1);
+  --hint: var(--tg-theme-hint-color, #8b919b);
+  --accent: var(--tg-theme-button-color, #f2b84b);
+  --accent-text: var(--tg-theme-button-text-color, #1a1405);
+  --link: var(--tg-theme-accent-text-color, #f2b84b);
+  --danger: var(--tg-theme-destructive-text-color, #ef6b5b);
+  --line: color-mix(in srgb, var(--hint) 22%, transparent);
+  --soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --ok: #4cc38a;
+  --r: 14px;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg2);color:var(--text);font:15px/1.4 -apple-system,"Segoe UI",Roboto,system-ui,sans-serif}
+body{padding-bottom:calc(72px + env(safe-area-inset-bottom))}
+button{font:inherit;color:inherit;border:0;background:none;cursor:pointer}
+input,textarea,select{font:inherit;color:var(--text);background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:9px 11px;width:100%;outline:none}
+input:focus,textarea:focus{border-color:var(--accent)}
+textarea{resize:vertical;min-height:64px}
+header{position:sticky;top:0;z-index:5;background:var(--bg);padding:12px 16px 10px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+header h1{font-size:17px;margin:0;font-weight:650;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.face{width:30px;height:30px;border-radius:8px;background:#111;display:grid;place-items:center;flex:none;box-shadow:inset 0 0 0 2px #2a2d33}
+.face i{display:block;width:16px;height:6px;border:2px solid #f6c445;border-top:0;border-radius:0 0 10px 10px;margin-top:6px;position:relative}
+.face i:before,.face i:after{content:"";position:absolute;top:-9px;width:4px;height:4px;background:#f6c445;border-radius:50%}
+.face i:before{left:1px}.face i:after{right:1px}
+.face.sleep i{height:2px;border:0;background:#f6c445;border-radius:2px;margin-top:4px}
+.face.sleep i:before,.face.sleep i:after{height:2px;width:5px;border-radius:2px;top:-7px}
+.iconbtn{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;color:var(--hint)}
+.iconbtn:active{background:var(--soft)}
+main{padding:12px 12px 0;max-width:720px;margin:0 auto}
+.card{background:var(--card);border-radius:var(--r);padding:14px;margin-bottom:12px}
+.card h2{font-size:13px;font-weight:600;color:var(--hint);text-transform:uppercase;letter-spacing:.04em;margin:0 0 10px}
+.row{display:flex;align-items:center;gap:10px}
+.between{justify-content:space-between}
+.wrap{flex-wrap:wrap}
+.muted{color:var(--hint)}
+.small{font-size:13px}
+.big{font-size:22px;font-weight:700}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:13px;background:var(--bg2);white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--hint);flex:none}
+.dot.ok{background:var(--ok)}.dot.bad{background:var(--danger)}.dot.warn{background:var(--accent)}
+.btn{background:var(--accent);color:var(--accent-text);border-radius:10px;padding:9px 14px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.btn.sec{background:var(--soft);color:var(--link)}
+.btn.ghost{background:var(--bg2);color:var(--text)}
+.btn.danger{background:color-mix(in srgb,var(--danger) 15%,transparent);color:var(--danger)}
+.btn:disabled{opacity:.5}
+.btn.sm{padding:6px 10px;font-size:13px;border-radius:8px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.stat{background:var(--bg2);border-radius:10px;padding:10px}
+.stat b{display:block;font-size:20px}
+.meter{height:8px;border-radius:99px;background:var(--bg2);overflow:hidden;margin:8px 0 4px}
+.meter i{display:block;height:100%;background:var(--accent);border-radius:99px;transition:width .3s}
+.switch{position:relative;width:46px;height:28px;border-radius:99px;background:var(--line);flex:none;transition:.2s}
+.switch:after{content:"";position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;transition:.2s;box-shadow:0 1px 3px #0004}
+.switch.on{background:var(--accent)}.switch.on:after{left:21px}
+.list{list-style:none;margin:0;padding:0}
+.list li{padding:11px 0;border-top:1px solid var(--line);display:flex;gap:10px;align-items:flex-start}
+.list li:first-child{border-top:0;padding-top:2px}
+.list .grow{flex:1;min-width:0}
+.x{color:var(--hint);padding:2px 6px;border-radius:6px;flex:none}
+.x:active{color:var(--danger)}
+.conv{display:flex;gap:12px;align-items:center;padding:12px;border-radius:var(--r);background:var(--card);margin-bottom:8px;width:100%;text-align:left}
+.conv:active{opacity:.8}
+.ava{width:42px;height:42px;border-radius:12px;background:var(--soft);color:var(--link);display:grid;place-items:center;font-weight:700;flex:none}
+.conv .t{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.conv .l{color:var(--hint);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{width:10px;height:10px;border-radius:50%;background:var(--accent)}
+.tag{font-size:11px;padding:2px 7px;border-radius:6px;background:var(--bg2);color:var(--hint);white-space:nowrap}
+.msgs{display:flex;flex-direction:column;gap:6px;max-height:52vh;overflow:auto;padding:4px 2px}
+.msg{max-width:84%;padding:8px 11px;border-radius:14px;background:var(--bg2);white-space:pre-wrap;word-wrap:break-word;font-size:14px}
+.msg.me{align-self:flex-end;background:var(--soft)}
+.msg .m{display:block;font-size:11px;color:var(--hint);margin-top:3px}
+.seg{display:flex;background:var(--bg2);border-radius:10px;padding:3px;gap:2px;margin-bottom:12px;overflow-x:auto}
+.seg button{flex:1;padding:7px 10px;border-radius:8px;font-size:13px;color:var(--hint);white-space:nowrap}
+.seg button.on{background:var(--card);color:var(--text);font-weight:600}
+nav{position:fixed;left:0;right:0;bottom:0;z-index:6;background:var(--bg);border-top:1px solid var(--line);display:flex;padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
+nav button{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:11px;color:var(--hint);padding:4px 0}
+nav button svg{width:22px;height:22px}
+nav button.on{color:var(--link)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{padding:7px 4px;border-top:1px solid var(--line);text-align:left;vertical-align:top}
+th{color:var(--hint);font-weight:500;border-top:0}
+td.n{text-align:right;white-space:nowrap}
+.log{font:12px/1.45 var(--mono);white-space:pre-wrap;word-break:break-word;background:var(--bg2);border-radius:10px;padding:10px;max-height:65vh;overflow:auto}
+.log .w{color:var(--accent)}.log .e{color:var(--danger)}
+.chain{font-family:var(--mono);font-size:13px}
+.empty{color:var(--hint);text-align:center;padding:18px 8px;font-size:14px}
+.toast{position:fixed;left:50%;bottom:calc(84px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);background:var(--text);color:var(--bg);padding:9px 14px;border-radius:10px;font-size:14px;opacity:0;transition:.25s;pointer-events:none;z-index:20;max-width:90vw}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.sheet-bg{position:fixed;inset:0;background:#0008;z-index:30;display:none;align-items:flex-end;justify-content:center}
+.sheet-bg.show{display:flex}
+.sheet{background:var(--card);width:100%;max-width:520px;border-radius:18px 18px 0 0;padding:18px 16px calc(18px + env(safe-area-inset-bottom))}
+.sheet p{margin:0 0 14px}
+.stack>*+*{margin-top:8px}
+.thought{background:var(--bg2);border-left:3px solid var(--accent);padding:8px 10px;border-radius:0 10px 10px 0;font-size:14px}
+.err{color:var(--danger)}
+a{color:var(--link)}
+.pi{display:inline-flex;align-items:center;gap:4px;vertical-align:-2px}
+.pi svg{width:14px;height:14px;flex:none}
+.tag .pi svg{width:13px;height:13px}
+/* Чаты на широком экране: список слева, переписка посередине, функции справа (8 ноября) */
+main.wide{max-width:1500px}
+.three{display:grid;grid-template-columns:minmax(220px,300px) minmax(0,1fr) minmax(260px,340px);gap:12px;align-items:start}
+.three>aside,.three>section{min-width:0}
+.three .clist{position:sticky;top:64px;max-height:calc(100vh - 150px);overflow:auto;padding-right:2px}
+.three .clist .conv{padding:10px}
+.three .clist .conv.on{outline:2px solid var(--accent);outline-offset:-2px}
+.three .cmid .card{margin-bottom:0;display:flex;flex-direction:column}
+.three .cmid .msgs{max-height:none;height:calc(100vh - 175px)}
+.three .cside{position:sticky;top:64px;max-height:calc(100vh - 150px);overflow:auto}
+.chathead{display:flex;align-items:center;gap:8px;padding:0 2px 10px;border-bottom:1px solid var(--line);margin-bottom:8px;font-weight:600}
+</style>
+</head>
+<body>
+<header>
+  <div class="face" id="face"><i></i></div>
+  <h1 id="title">Пульт</h1>
+  <button class="iconbtn" id="refresh" aria-label="Обновить">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+  </button>
+</header>
+<main id="view"></main>
+
+<nav id="nav">
+  <button data-tab="she" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="5" width="16" height="13" rx="3"/><path d="M9 15c1.7 1.2 4.3 1.2 6 0M9 10h.01M15 10h.01" stroke-linecap="round"/></svg>Она</button>
+  <button data-tab="chats"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 18l-1 3 4-2h9a3 3 0 0 0 3-3V7a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v8" stroke-linejoin="round"/></svg>Чаты</button>
+  <button data-tab="memory"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 4h10l3 3v13H6z" stroke-linejoin="round"/><path d="M9 10h7M9 14h7" stroke-linecap="round"/></svg>Память</button>
+  <button data-tab="life"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 18l5-6 4 3 6-8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="19" cy="7" r="1.5"/></svg>Жизнь</button>
+  <button data-tab="models"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4" stroke-linecap="round"/></svg>Модели</button>
+  <button data-tab="log"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 6h14M5 10h14M5 14h9M5 18h6" stroke-linecap="round"/></svg>Лог</button>
+</nav>
+
+<div class="toast" id="toast"></div>
+<div class="sheet-bg" id="sheetbg"><div class="sheet" id="sheet"></div></div>
+
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); try { tg.setHeaderColor("bg_color"); tg.setBackgroundColor("secondary_bg_color"); } catch (e) {} }
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const haptic = t => { try { tg && tg.HapticFeedback.impactOccurred(t || "light"); } catch (e) {} };
+const view = $("#view");
+let tab = "she", state = {}, timer = null, convOpen = null, memSeg = "facts";
+
+async function api(name, body) {
+  const opt = { headers: { "X-Init-Data": tg ? tg.initData : "", "X-Pur-Panel": "1" } };
+  if (body !== undefined) { opt.method = "POST"; opt.body = JSON.stringify(body); opt.headers["Content-Type"] = "application/json"; }
+  const r = await fetch("api/" + name, opt);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok || data.error) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+function toast(text) { const t = $("#toast"); t.textContent = text; t.classList.add("show"); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2200); }
+function confirmSheet(text, okText = "Да") {
+  return new Promise(res => {
+    const bg = $("#sheetbg"), sh = $("#sheet");
+    sh.innerHTML = `<p>${esc(text)}</p><div class="grid2"><button class="btn ghost" id="no">Отмена</button><button class="btn danger" id="yes">${esc(okText)}</button></div>`;
+    bg.classList.add("show");
+    const done = v => { bg.classList.remove("show"); res(v); };
+    $("#no", sh).onclick = () => done(false); $("#yes", sh).onclick = () => done(true);
+    bg.onclick = e => { if (e.target === bg) done(false); };
+  });
+}
+async function act(name, body, okText) {
+  try { haptic(); const r = await api(name, body); if (okText) toast(okText); return r; }
+  catch (e) { toast("Ошибка: " + e.message); throw e; }
+}
+function fail(e) { view.innerHTML = `<div class="card"><h2>Нет связи с ядром</h2><p class="err">${esc(e.message)}</p><p class="muted small">Ядро на ПК запущено? Если пульт открыт давно — закрой и открой заново из меню бота.</p></div>`; }
+
+// ---------- Она ----------
+async function renderShe() {
+  const s = state = await api("state");
+  $("#title").textContent = s.name;
+  $("#face").classList.toggle("sleep", s.asleep && !s.fast);
+  const status = s.fast ? ["warn", "отладка: без пауз и сна"] : s.asleep ? ["", "спит · " + s.sleep_hours] : ["ok", "не спит"];
+  const bondPct = s.bond == null ? 0 : s.bond;
+  view.innerHTML = `
+  <div class="card">
+    <div class="row between"><span class="pill"><span class="dot ${status[0]}"></span>${esc(status[1])}</span><span class="muted small">${esc(s.now)}</span></div>
+    <p style="margin:12px 0 4px">${esc(s.day || "—")}</p>
+    ${s.charge != null ? `<p class="muted small" style="margin:0">заряд ${s.charge}% · ${esc(s.mood_now)}</p>` : (s.mood ? `<p class="muted small" style="margin:0">настроение: ${esc(s.mood)}</p>` : "")}
+  </div>
+  ${s.bond == null ? "" : `<div class="card">
+    <h2>Отношение к тебе</h2>
+    <div class="row between"><span class="big">${s.bond.toFixed(1)}</span><span class="pill">${esc(s.stage)}</span></div>
+    <div class="meter"><i style="width:${bondPct}%"></i></div>
+    <div class="row between small muted"><span>${s.nickname ? "имя от тебя: «" + esc(s.nickname) + "»" : ""}</span><span>из 100</span></div>
+    <div class="row" style="margin-top:12px;gap:6px">
+      ${[-5, -1, 1, 5].map(d => `<button class="btn ghost sm" style="flex:1" data-bond="${d}">${d > 0 ? "+" : ""}${d}</button>`).join("")}
+    </div>
+  </div>`}
+  <div class="card">
+    <h2>Сегодня</h2>
+    <div class="grid2">
+      <div class="stat"><b>${s.today.in}</b><span class="muted small">сообщений тебе</span></div>
+      <div class="stat"><b>${s.today.out}</b><span class="muted small">её ответов</span></div>
+      <div class="stat"><b>${s.today.llm}</b><span class="muted small">запросов к моделям</span></div>
+      <div class="stat"><b class="${s.today.llm_fail ? "err" : ""}">${s.today.llm_fail}</b><span class="muted small">сбоев моделей</span></div>
+    </div>
+    <p class="muted small" style="margin:10px 0 0">последний ответ: ${s.last_reply ? esc(s.last_reply) + " (" + esc(s.last_reply_ago) + " назад)" : "—"}
+    ${s.unanswered ? ` · <span style="color:var(--link)">без ответа: ${s.unanswered}</span>` : ""}${s.open_tasks ? ` · задач: ${s.open_tasks}` : ""}</p>
+  </div>
+  <div class="card">
+    <h2>Платформы</h2>
+    <div class="row wrap" style="gap:8px">${s.platforms.map(p => `<span class="pill"><span class="dot ${p.ready ? "ok" : "bad"}"></span>${platIcon(p.name)}${esc(p.name)}${p.who ? " · " + esc(p.who) : ""}</span>`).join("") || '<span class="muted">нет</span>'}</div>
+    <p class="muted small" style="margin:10px 0 0">ядро работает ${esc(s.uptime)} · мир ${esc(s.world)} · этап ${esc(s.stage_core)}</p>
+  </div>
+  ${s.startup ? `<div class="card">
+    <h2>Запуск</h2>
+    <p style="margin:0 0 8px">${esc(s.startup.head)}</p>
+    <ul class="list">${s.startup.items.map(x => `<li><span class="dot ${x.status === "ok" ? "ok" : x.status === "warn" ? "warn" : "bad"}" style="margin-top:6px"></span><div class="grow"><b>${esc(x.name)}</b> <span class="muted small">${esc(x.text)}</span></div></li>`).join("")}</ul>
+  </div>` : ""}
+  <div class="card">
+    <div class="row between">
+      <div><div style="font-weight:600">Режим отладки</div><div class="muted small">без человеческих пауз и ночного сна</div></div>
+      <button class="switch ${s.fast ? "on" : ""}" id="fast" aria-label="Режим отладки"></button>
+    </div>
+  </div>`;
+  view.querySelectorAll("[data-bond]").forEach(b => b.onclick = async () => { await act("bond", { delta: +b.dataset.bond }); renderShe(); });
+  $("#fast").onclick = async () => { await act("fast", { on: !s.fast }, !s.fast ? "Отладка включена" : "Обычный режим"); renderShe(); };
+}
+
+// ---------- Чаты ----------
+// значки платформ: Telegram — бумажный самолётик в круге, Discord — «геймпад-лицо»; без платформы — чат партии на Lichess
+const PLAT_SVG = {
+  telegram: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#2AABEE"/><path d="M5.6 11.6l10.9-4.3c.5-.2 1 .1.8.9l-1.9 8.8c-.1.6-.5.8-1 .5l-2.9-2.1-1.4 1.3c-.2.2-.3.3-.6.3l.2-2.9 5.3-4.8c.2-.2 0-.3-.3-.1l-6.5 4.1-2.8-.9c-.6-.2-.6-.6.2-.9z" fill="#fff"/></svg>',
+  discord: '<svg viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="#5865F2"/><path d="M17.3 7.4a12 12 0 0 0-3-.9l-.4.8a11 11 0 0 0-3.8 0l-.4-.8a12 12 0 0 0-3 .9C4.8 10.2 4.3 13 4.6 15.7a12 12 0 0 0 3.6 1.8l.8-1.2a8 8 0 0 1-1.2-.6l.3-.2a8.6 8.6 0 0 0 7.8 0l.3.2-1.2.6.8 1.2a12 12 0 0 0 3.6-1.8c.4-3.1-.6-5.9-2.1-8.3zM9.6 14.1c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5zm4.8 0c-.7 0-1.3-.7-1.3-1.5s.6-1.5 1.3-1.5 1.3.7 1.3 1.5-.6 1.5-1.3 1.5z" fill="#fff"/></svg>',
+  minecraft: '<svg viewBox="0 0 24 24"><rect width="24" height="24" rx="5" fill="#5B8731"/><rect y="8" width="24" height="16" rx="0" fill="#79553A"/><rect y="8" width="24" height="3" fill="#466924"/></svg>',
+  lichess: '<svg viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="#4a4a4a"/><text x="12" y="18.5" font-size="17" text-anchor="middle" fill="#fff">♞</text></svg>'
+};
+const PLAT_NAME = { telegram: "Telegram", discord: "Discord", minecraft: "Minecraft", lichess: "Lichess" };
+const platIcon = (p, label) => PLAT_SVG[p] ? `<span class="pi" title="${PLAT_NAME[p]}">${PLAT_SVG[p]}${label ? PLAT_NAME[p] : ""}</span>` : "";
+const msgPlat = m => m.platform || (String(m.text || "").startsWith("[в чате партии") ? "lichess" : "");
+const isWide = () => window.matchMedia("(min-width: 1000px)").matches;
+function convItem(c) {
+  return `<button class="conv ${c.id === convOpen ? "on" : ""}" data-id="${c.id}">
+      <div class="ava">${esc((c.title || "?").replace("#", "").slice(0, 1).toUpperCase())}</div>
+      <div style="flex:1;min-width:0">
+        <div class="row" style="gap:6px"><span class="t">${esc(c.title)}</span>${c.chats.map(x => `<span class="tag">${platIcon(x.platform)}</span>`).join("")}${c.kind === "group" && c.server ? `<span class="tag">${esc(c.server)}</span>` : ""}</div>
+        <div class="l">${c.last_role === "assistant" ? "она: " : ""}${esc(c.last)}</div>
+      </div>
+      <div style="text-align:right;flex:none"><div class="muted small">${esc(c.last_ts)}</div>${c.unanswered ? '<div class="badge" style="margin:6px 0 0 auto"></div>' : ""}</div>
+    </button>`;
+}
+async function renderChats() {
+  if (isWide()) return renderChatsWide();
+  view.classList.remove("wide");
+  if (convOpen) return renderConv(convOpen);
+  const list = await api("convs");
+  view.innerHTML = list.length ? list.map(convItem).join("") : `<div class="empty">Разговоров пока нет</div>`;
+  view.querySelectorAll(".conv").forEach(b => b.onclick = () => { convOpen = +b.dataset.id; renderConv(convOpen); });
+}
+// широкий экран: три колонки — чаты | переписка | функции
+async function renderChatsWide() {
+  view.classList.add("wide");
+  const list = await api("convs");
+  if (!list.length) { view.innerHTML = `<div class="empty">Разговоров пока нет</div>`; return; }
+  if (!convOpen || !list.find(x => x.id === convOpen)) convOpen = list[0].id;
+  const id = convOpen, c = await api("conv?id=" + id), meta = list.find(x => x.id === id);
+  $("#title").textContent = "Разговоры";
+  view.innerHTML = `<div class="three">
+    <aside class="clist">${list.map(convItem).join("")}</aside>
+    <section class="cmid"><div class="card">
+      <div class="chathead"><span>${esc(meta.title || "Разговор")}</span>${meta.chats.map(x => `<span class="tag">${platIcon(x.platform, true)}</span>`).join("")}</div>
+      ${msgsHtml(c)}</div></section>
+    <aside class="cside">${sideHtml(c, meta)}</aside></div>`;
+  view.querySelectorAll(".clist .conv").forEach(b => b.onclick = () => { convOpen = +b.dataset.id; renderChatsWide(); });
+  bindConv(id, c, renderChatsWide);
+}
+function msgsHtml(c) {
+  return `<div class="msgs" id="msgs">${c.messages.map(m => `<div class="msg ${m.role === "assistant" ? "me" : ""}">${esc(String(m.text || "").replace(/^\[в чате партии на Lichess\] /, ""))}<span class="m">${esc(m.ts)} ${platIcon(msgPlat(m), msgPlat(m) === "lichess")}</span></div>`).join("") || '<div class="empty">пусто</div>'}</div>`;
+}
+function sideHtml(c, meta) {
+  return `
+  ${c.last_thought ? `<div class="card"><h2>Последняя мысль</h2><div class="thought">${esc(c.last_thought)}</div></div>` : ""}
+  <div class="card stack">
+    <button class="btn" id="nudge" style="width:100%">Пусть прочитает и ответит сейчас</button>
+    <div class="row between"><div><div style="font-weight:600">Показывать её мысли в чате</div><div class="muted small">💭 перед каждым ответом</div></div><button class="switch ${c.thoughts ? "on" : ""}" id="th"></button></div>
+    ${meta.kind === "group" ? meta.chats.map(x => `<div class="row between"><div><div style="font-weight:600">Живёт в ${esc(x.title || "канале")} <span class="tag">${platIcon(x.platform)}</span></div><div class="muted small">вмешивается сама, а не только по обращению</div></div><button class="switch ${x.enabled ? "on" : ""}" data-chat='${esc(JSON.stringify({platform: x.platform, ext_id: x.ext_id}))}' data-on="${x.enabled ? 1 : 0}"></button></div>`).join("") : ""}
+  </div>
+  <div class="card stack">
+    <h2>Написать самой</h2>
+    <textarea id="why" placeholder="Повод: например, «вспомнила, что он хотел показать новую игру»"></textarea>
+    <button class="btn sec" id="say" style="width:100%">Пусть напишет</button>
+  </div>
+  ${c.repeats && (c.repeats.avoid.length || c.repeats.caught) ? `<div class="card"><h2>Повторы</h2>
+    ${c.repeats.avoid.length ? `<div class="muted small">сейчас не повторяет:</div><div style="margin:4px 0 8px">${c.repeats.avoid.map(x => `<span class="tag">${esc(x)}</span>`).join(" ")}</div>` : ""}
+    <div class="muted small">переписала из-за повторов: ${c.repeats.caught}${c.repeats.ts ? ` · последний раз ${esc(c.repeats.ts)}` : ""}</div>
+    ${c.repeats.last.length ? `<div class="small" style="margin-top:4px">${c.repeats.last.map(esc).join("<br>")}</div>` : ""}
+  </div>` : ""}
+  <div class="card">
+    <div class="row between"><h2 style="margin:0">Что она помнит об этом разговоре</h2><button class="btn sec sm" id="refl">Обновить</button></div>
+    <p class="${c.summary ? "" : "muted"}" style="margin:10px 0 0;white-space:pre-wrap">${esc(c.summary || "сводки пока нет")}</p>
+    <p class="muted small" style="margin:8px 0 0">новых сообщений с прошлой рефлексии: ${c.since_reflect}</p>
+  </div>`;
+}
+function bindConv(id, c, again) {
+  const box = $("#msgs"); if (box) box.scrollTop = box.scrollHeight;
+  const still = () => tab === "chats" && convOpen === id;
+  $("#nudge").onclick = async () => { await act("nudge", { id }, "Читает…"); setTimeout(() => still() && again(id), 4000); };
+  $("#th").onclick = async () => { await act("thoughts", { id, on: !c.thoughts }); again(id); };
+  view.querySelectorAll("[data-chat]").forEach(b => b.onclick = async () => { const x = JSON.parse(b.dataset.chat); await act("chat_enabled", { ...x, on: b.dataset.on !== "1" }); again(id); });
+  $("#say").onclick = async () => { const text = $("#why").value.trim(); if (!text) return toast("Напиши повод"); await act("say", { id, text }, "Пишет…"); $("#why").value = ""; };
+  $("#refl").onclick = async e => { e.target.disabled = true; e.target.textContent = "Думает…"; try { await act("reflect", { id }, "Память обновлена"); } finally { again(id); } };
+}
+async function renderConv(id) {
+  if (isWide()) return renderChatsWide();
+  view.classList.remove("wide");
+  if (tg) { tg.BackButton.show(); }
+  const [c, list] = await Promise.all([api("conv?id=" + id), api("convs")]);
+  const meta = list.find(x => x.id === id) || { chats: [], title: "" };
+  $("#title").textContent = meta.title || "Разговор";
+  view.innerHTML = `<div class="card">${msgsHtml(c)}</div>` + sideHtml(c, meta);
+  bindConv(id, c, renderConv);
+}
+
+// ---------- Память ----------
+const FKIND = { fact: "о нём", like: "любит", dislike: "не любит", person: "люди", work: "работа, учёба", plan: "планы", health: "здоровье", shared: "ваше общее", self: "она о себе" };
+const LSTATUS = { open: "помнит", asked: "спросила", closed: "закрыто", expired: "забылось" };
+let showOld = false, recallQ = "";
+const dots = n => `<span style="letter-spacing:1px;color:var(--link)">${"●".repeat(n)}</span><span style="letter-spacing:1px;color:var(--line)">${"●".repeat(5 - n)}</span>`;
+async function renderMemory() {
+  const m = await api("memory");
+  const segs = [["facts", "Факты"], ["loops", "Его дела"], ["search", "Поиск"], ["notes", "Заметки"], ["diary", "Дневник"], ["people", "Люди"], ["bond", "Отношение"]];
+  let body = "";
+  if (memSeg === "facts") {
+    const cur = m.facts.filter(f => !f.old), old = m.facts.filter(f => f.old);
+    const groups = {};
+    cur.forEach(f => (groups[f.kind || "fact"] = groups[f.kind || "fact"] || []).push(f));
+    body = `<div class="card stack"><div class="row"><input id="newfact" placeholder="Добавить факт о тебе"><button class="btn sm" id="addfact">+</button></div>
+      <div class="row"><select id="fkind" style="flex:1">${Object.entries(FKIND).map(([k, t]) => `<option value="${k}">${t}</option>`).join("")}</select>
+      <select id="fimp" style="width:auto">${[1,2,3,4,5].map(n => `<option value="${n}" ${n === 3 ? "selected" : ""}>важность ${n}</option>`).join("")}</select></div></div>` +
+      (Object.keys(groups).length ? Object.entries(groups).map(([k, list]) => `<div class="card"><h2>${esc(FKIND[k] || k)}</h2><ul class="list">${list.map(f => `<li><div class="grow">${esc(f.text)}
+        <div class="muted small"><button class="x" style="padding:0" data-imp="${f.id}" data-v="${f.importance}">${dots(f.importance || 2)}</button> · ${esc(f.about)} · ${esc(f.ts)}${f.used ? " · вспоминала " + esc(f.used) : ""}</div></div>
+        <button class="x" data-del="fact_delete" data-id="${f.id}">✕</button></li>`).join("")}</ul></div>`).join("") : '<div class="empty">фактов пока нет</div>') +
+      (old.length ? `<div class="card"><div class="row between"><h2 style="margin:0">Устаревшее (${old.length})</h2><button class="btn ghost sm" id="toggleold">${showOld ? "скрыть" : "показать"}</button></div>
+        ${showOld ? `<ul class="list" style="margin-top:8px">${old.map(f => `<li><div class="grow muted"><s>${esc(f.text)}</s>${f.new_text ? `<div class="small">→ ${esc(f.new_text)}</div>` : '<div class="small">забыто как неверное</div>'}</div></li>`).join("")}</ul>` : ""}</div>` : "");
+  }
+  if (memSeg === "loops") body = `<div class="card stack"><h2>Добавить дело</h2><input id="lt" placeholder="Что у тебя: «в пятницу экзамен по физике»">
+      <div class="row"><input id="lw" placeholder="ГГГГ-ММ-ДД ЧЧ:ММ" style="flex:1"><button class="btn" id="addloop">Запомнить</button></div>
+      <p class="muted small" style="margin:0">Она спросит, как прошло, через пару часов после этого времени (если указана только дата — вечером).</p></div>
+    <div class="card"><ul class="list">${m.loops.map(x => `<li><div class="grow">${esc(x.text)}<div class="muted small">${esc(LSTATUS[x.status] || x.status)} · ${x.status === "open" ? (x.in ? "спросит через " + esc(x.in) : "пора спросить") : esc(x.when)} · «${esc(x.ask)}»</div></div>
+      ${x.status === "open" || x.status === "asked" ? `<button class="btn ghost sm" data-loop="${x.id}" data-st="closed">Закрыть</button>` : ""}<button class="x" data-ldel="${x.id}">✕</button></li>`).join("") || '<li class="empty">пока ничего не помнит про твои дела — запомнит из разговора</li>'}</ul></div>`;
+  if (memSeg === "search") body = `<div class="card stack"><div class="row"><input id="rq" placeholder="Что она помнит про… (лось, работа, игры)" value="${esc(recallQ)}"><button class="btn sm" id="rgo">Найти</button></div>
+    <p class="muted small" style="margin:0">${m.fts ? "полнотекстовый поиск: так она сама вспоминает к теме разговора" : "поиск упрощённый (SQLite без FTS5)"}</p></div><div id="rres"></div>`;
+  if (memSeg === "notes") body = `<div class="card"><ul class="list">${m.notes.map(n => `<li><div class="grow">${esc(n.text)}<div class="muted small">${esc(n.day)}</div></div><button class="x" data-del="diary_delete" data-id="${n.id}">✕</button></li>`).join("") || '<li class="empty">заметок нет</li>'}</ul></div>`;
+  if (memSeg === "diary") body = m.diary.map(d => `<div class="card"><div class="row between"><h2 style="margin:0">${esc(d.day)}</h2><button class="x" data-del="diary_delete" data-id="${d.id}">✕</button></div><p style="margin:8px 0 0">${esc(d.text)}</p></div>`).join("") || '<div class="empty">записей пока нет — дневник пишется ночью</div>';
+  if (memSeg === "people") body = m.people.map(p => `<div class="card"><div class="row between"><b>${esc(p.name)}</b><span class="tag">${p.scope === "private" ? "личка" : "группы"}</span></div><p style="margin:8px 0 0">${esc(p.text)}</p><p class="muted small" style="margin:6px 0 0">${esc(p.ts)}</p></div>`).join("") || '<div class="empty">портретов нет</div>';
+  if (memSeg === "bond") body = `<div class="card"><table><tr><th>когда</th><th>почему</th><th class="n">изм.</th></tr>${m.bond_log.map(r => `<tr><td class="muted">${esc(r.ts)}</td><td>${esc(r.reason)}</td><td class="n" style="color:${r.delta >= 0 ? "var(--ok)" : "var(--danger)"}">${r.delta > 0 ? "+" : ""}${r.delta}</td></tr>`).join("") || '<tr><td colspan="3" class="empty">истории нет</td></tr>'}</table></div>`;
+  view.innerHTML = `<div class="seg">${segs.map(([k, t]) => `<button data-seg="${k}" class="${memSeg === k ? "on" : ""}">${t}</button>`).join("")}</div>${body}`;
+  view.querySelectorAll("[data-seg]").forEach(b => b.onclick = () => { memSeg = b.dataset.seg; renderMemory(); });
+  bindDeletes(renderMemory);
+  const add = $("#addfact");
+  if (add) add.onclick = async () => { const v = $("#newfact").value.trim(); if (!v) return; await act("fact_add", { text: v, kind: $("#fkind").value, importance: +$("#fimp").value }, "Добавлено"); renderMemory(); };
+  view.querySelectorAll("[data-imp]").forEach(b => b.onclick = async () => { const v = (+b.dataset.v % 5) + 1; await act("fact_importance", { id: +b.dataset.imp, importance: v }); renderMemory(); });
+  const tog = $("#toggleold"); if (tog) tog.onclick = () => { showOld = !showOld; renderMemory(); };
+  view.querySelectorAll("[data-loop]").forEach(b => b.onclick = async () => { await act("loop_set", { id: +b.dataset.loop, status: b.dataset.st }, "Закрыто"); renderMemory(); });
+  view.querySelectorAll("[data-ldel]").forEach(b => b.onclick = async () => { if (!(await confirmSheet("Удалить это дело из её памяти?", "Удалить"))) return; await act("loop_delete", { id: +b.dataset.ldel }, "Удалено"); renderMemory(); });
+  const al = $("#addloop"); if (al) al.onclick = async () => { const t = $("#lt").value.trim(), w = $("#lw").value.trim(); if (!t || !w) return toast("Нужно дело и дата"); await act("loop_add", { text: t, when: w }, "Запомнила"); renderMemory(); };
+  const rg = $("#rgo");
+  if (rg) {
+    const go = async () => {
+      recallQ = $("#rq").value.trim(); if (!recallQ) return;
+      const r = await api("recall?q=" + encodeURIComponent(recallQ));
+      $("#rres").innerHTML = `<div class="card"><h2>Факты</h2><ul class="list">${r.facts.map(f => `<li><span class="tag">${esc(FKIND[f.kind] || f.kind || "")}</span><span class="grow">${esc(f.text)}</span></li>`).join("") || '<li class="empty">—</li>'}</ul></div>
+        <div class="card"><h2>Из разговоров</h2><ul class="list">${r.messages.map(x => `<li><div class="grow">${x.role === "assistant" ? "она" : "ты"}: ${esc(x.text)}<div class="muted small">${esc(x.ts)}</div></div></li>`).join("") || '<li class="empty">—</li>'}</ul></div>
+        <div class="card"><h2>Из её жизни</h2><ul class="list">${r.events.map(x => `<li><div class="grow">${esc(x.text)}<div class="muted small">${esc(x.ts)}</div></div></li>`).join("") || '<li class="empty">—</li>'}</ul></div>`;
+    };
+    rg.onclick = go; $("#rq").onkeydown = e => { if (e.key === "Enter") go(); };
+    if (recallQ) go();
+  }
+}
+function bindDeletes(after) {
+  view.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
+    if (!(await confirmSheet("Удалить из её памяти? Это нельзя отменить.", "Удалить"))) return;
+    await act(b.dataset.del, { id: +b.dataset.id }, "Удалено"); after();
+  });
+}
+
+// ---------- Жизнь ----------
+const MOODC = { "восторг": "#f2b84b", "радость": "#4cc38a", "спокойствие": "#5aa9e6", "интерес": "#b48cf2", "тревога": "#ef6b5b", "грусть": "#8b919b", "меланхолия": "#7d8fb3", "ровно": "#8b919b" };
+const KINDRU = { series: "смотрит", book: "читает", game: "играет", film: "смотрит фильм" };
+function meter(v, max, color) { return `<div class="meter"><i style="width:${Math.max(0, Math.min(100, v / max * 100))}%;${color ? "background:" + color : ""}"></i></div>`; }
+async function renderLife() {
+  const l = await api("life");
+  const m = l.sim;
+  let html = "";
+  if (m) {
+    const chColor = m.charge < m.body.critical ? "var(--danger)" : m.charge < m.body.low ? "var(--accent)" : "var(--ok)";
+    html += `
+  <div class="card">
+    <div class="row between"><span class="pill"><span class="dot ${m.signal === "none" ? "bad" : m.signal === "weak" ? "warn" : "ok"}"></span>${esc(m.place)}</span><span class="muted small">связь: ${esc({wifi: "wifi", "4g": "4G", weak: "слабая", none: "нет"}[m.signal] || m.signal)}</span></div>
+    ${m.cur ? `<p style="margin:12px 0 2px;font-size:18px;font-weight:650">${esc(m.chatting && m.cur.id !== "chat" ? "переписывается с тобой" : m.cur.name)}</p>
+    <p class="muted small" style="margin:0">${m.chatting && m.cur.id !== "chat" ? "отложила: " + esc(m.cur.name) + " · " : ""}${esc(m.cur.from)}–${esc(m.cur.to)}${m.cur.left ? " · ещё " + esc(m.cur.left) : ""}</p>
+    ${meter(m.cur.pct, 100)}` : ""}
+    <p class="muted small" style="margin:8px 0 0">новое сообщение увидит: <b style="color:var(--text)">${esc(m.sees_in)}</b>${m.sees_why ? " — " + esc(m.sees_why) : ""}</p>
+  </div>
+  <div class="grid2" style="margin-bottom:12px">
+    <div class="card" style="margin:0"><h2>Заряд</h2><span class="big" style="color:${chColor}">${Math.round(m.charge)}%</span>${meter(m.charge, 100, chColor)}</div>
+    <div class="card" style="margin:0"><h2>Настроение</h2><span class="big" style="font-size:18px;color:${MOODC[m.mood] || "var(--text)"}">${esc(m.mood)}</span>
+      <div class="muted small" style="margin-top:6px">приятность ${m.mood_v > 0 ? "+" : ""}${m.mood_v} · возбуждение ${m.mood_a}</div></div>
+  </div>
+  <div class="card">
+    <h2>За окном</h2>
+    <p style="margin:0">${esc(m.weather)}${m.weather_real ? "" : ' <span class="tag">климат, нет сети</span>'}</p>
+    <p class="muted small" style="margin:6px 0 0">${esc(m.light)} · восход ${esc(m.sunrise)}, закат ${esc(m.sunset)} · ${esc(m.moon)}${m.shower ? " · звездопад " + esc(m.shower) : ""}</p>
+    <p class="muted small" style="margin:6px 0 0">${m.studio_day ? "рабочий день студии" : "в студии выходной"} · 03 ${m.p03_home ? "дома" : "в студии"} · Миша ${m.misha ? "в студии" : "не здесь"}${m.traps_next ? " · к ловушкам — " + esc(m.traps_next) : ""}</p>
+  </div>
+  <div class="card"><h2>Её день</h2><ul class="list">${m.timeline.map(x => `<li><span class="muted small" style="width:92px;flex:none">${esc(x.from)}–${esc(x.to)}</span><span class="grow">${esc(x.text)}</span></li>`).join("")}
+    ${m.cur ? `<li><span class="small" style="width:92px;flex:none;color:var(--link)">${esc(m.cur.from)}–…</span><span class="grow" style="color:var(--link)">${esc(m.cur.name)}</span></li>` : ""}</ul></div>
+  <div class="card"><h2>Дела</h2><ul class="list">${m.projects.map(p => `<li><div class="grow"><b>${esc(p.name)}</b><div class="muted small">${esc(p.state)}${p.fails ? " · неудач: " + p.fails : ""}</div></div></li>`).join("") || '<li class="empty">сейчас без проектов</li>'}</ul>
+    ${m.done_projects.length ? `<p class="muted small" style="margin:8px 0 0">закончено: ${m.done_projects.map(esc).join(", ")}</p>` : ""}</div>
+  ${m.media.length ? `<div class="card"><h2>Смотрит, читает, играет</h2><ul class="list">${m.media.map(x => `<li><div class="grow">${esc(KINDRU[x.kind] || x.kind)}: <b>${esc(x.title)}</b>${x.total ? `<div class="muted small">${x.ep} из ${x.total}</div>` : ""}</div></li>`).join("")}</ul></div>` : ""}
+  <div class="card"><h2>Потребности</h2>${Object.entries(m.needs).map(([k, v]) => `<div class="row between small" style="margin-top:6px"><span>${esc({social: "общение", rest: "отдых", curiosity: "любопытство", novelty: "новизна"}[k] || k)}</span><span class="muted">${Math.round(v * 100)}%</span></div>${meter(v, 1, v > 0.75 ? "var(--accent)" : "var(--hint)")}`).join("")}
+    <p class="muted small" style="margin:8px 0 0">чем выше, тем сильнее хочется; общение растёт, пока вы не переписываетесь</p></div>`;
+  } else {
+    html += `<div class="card"><h2>Сейчас</h2><p style="margin:0">${l.asleep ? "спит на ночной зарядке" : esc(l.day || "—")}</p></div>`;
+  }
+  const ini = l.initiative;
+  if (ini) {
+    const KIND = { event: "случилось", beat: "откровение", miss: "соскучилась", morning: "утро", loop: "его дела", chess: "шахматы" };
+    html += `<div class="card"><h2>Напишет первой?</h2>
+      ${ini.plan ? `<p style="margin:0"><b style="color:var(--link)">собирается через ${esc(ini.plan.in)}</b> — ${esc(KIND[ini.plan.kind] || ini.plan.kind)}</p><p class="muted small" style="margin:4px 0 0">${esc(ini.plan.reason)}</p>`
+        : `<p style="margin:0">${ini.blocked ? "нет: " + esc(ini.blocked) : (ini.candidates.length ? "скоро может" : "пока не о чем")}</p>`}
+      ${ini.candidates.length && !ini.plan ? `<ul class="list" style="margin-top:8px">${ini.candidates.map(c => `<li><span class="tag">${esc(KIND[c.kind] || c.kind)}</span><span class="grow small">${esc(c.reason)}</span></li>`).join("")}</ul>` : ""}
+      <p class="muted small" style="margin:8px 0 0">сама писала: ${esc(ini.last)} · сегодня ${ini.today} из ${ini.cap}${ini.waiting ? " · ждёт твоего ответа" : ""}</p>
+      ${ini.next_beat ? `<p class="muted small" style="margin:6px 0 0">созрело откровение: ${esc(ini.next_beat)}</p>` : ""}
+    </div>`;
+  }
+  const ch = l.chess;
+  if (ch) {
+    html += `<div class="card"><h2>Шахматы на Lichess</h2>
+      ${ch.ready ? `<p class="muted small" style="margin:0">аккаунт: <b style="color:var(--text)">${esc(ch.me)}</b></p>` : `<p class="muted small" style="margin:0">выключены: ${esc(ch.why)}</p>`}
+      ${ch.games.map(g => `<p style="margin:8px 0 0"><b style="color:var(--link)">играет с ${esc(g.opp)}</b> ${esc(g.color)}, ${g.move}-й ход${g.eval ? " · " + esc(g.eval.toLowerCase()) : ""} · <a href="${esc(g.url)}" target="_blank">смотреть</a></p>`).join("")}
+      ${ch.players.length ? `<ul class="list" style="margin-top:8px">${ch.players.map(p => `<li><div class="grow"><div style="font-weight:600">${esc(p.name)} <span class="muted small">${p.games ? `счёт ${p.her}–${p.his}${p.draws ? `, ничьих ${p.draws}` : ""} · ~${p.est}` : "ещё не играли"}${p.linked ? "" : " · не знает, кто это"}</span></div>${p.portrait ? `<div class="muted small">${esc(p.portrait)}</div>` : ""}</div></li>`).join("")}</ul>` : ""}
+    </div>`;
+  }
+  const tr = l.tricky;
+  if (tr) {
+    const sc = tr.score || { her: 0, his: 0 };
+    html += `<div class="card"><h2>Tricky Towers (PurBridge ${esc(tr.version || "")})</h2>
+      ${tr.online
+        ? `<p class="muted small" style="margin:0">${tr.in_match ? `матч: <b style="color:var(--text)">${esc(tr.mode || "партия")}</b>` : `на связи (${esc(tr.scene || "меню")})`} · бот ${tr.bot_enabled ? "играет" : "на паузе"} (${tr.skill}%)${tr.pur_height != null ? ` · башня ${tr.pur_height} м` : ""}${tr.opp_height != null ? ` vs ${tr.opp_height} м` : ""}</p>`
+        : `<p class="muted small" style="margin:0">игра сейчас не запущена</p>`}
+      <p class="muted small" style="margin:6px 0 0">общий счёт: Пур ${sc.her || 0}–${sc.his || 0} ты${tr.note ? " · " + esc(tr.note) : ""}</p>
+    </div>`;
+  }
+  if (l.senses) {
+    html += `<div class="card"><h2>Зрение и слух</h2><p class="muted small" style="margin:0">видит через <b style="color:var(--text)">${esc(l.senses.vision)}</b> · слышит через <b style="color:var(--text)">${esc(l.senses.audio)}</b> · ffmpeg ${l.senses.ffmpeg ? "есть" : "нет — у видео только превью"}</p></div>`;
+  }
+  html += `<div class="card stack"><h2>Проверка на противоречия</h2>
+    <p class="muted small" style="margin:0">Сверяет её жизнь и переписку: спит ли ночью, не пишет ли во сне и из глуши, события там ли, где она была, обещания, ответы, дневник, повторы.</p>
+    <div class="row"><button class="btn sec" id="audit" style="flex:1">Проверить неделю</button><button class="btn sec" id="judge" style="flex:1">Проверить моделью</button></div>
+    <div id="auditOut"></div></div>`;
+  html += `
+  <div class="card"><h2>Обещания и «отвечу позже»</h2><ul class="list">${l.tasks.map(t => `<li><div class="grow">${esc(t.text || (t.kind === "later" ? "ответить позже" : t.kind))}<div class="muted small">${t.kind === "promise" ? "обещание" : t.kind === "later" ? "ответит позже" : esc(t.kind)} · через ${esc(t.in)} (${esc(t.due)})</div></div><button class="btn danger sm" data-cancel="${t.id}">Отменить</button></li>`).join("") || '<li class="empty">сейчас ничего не обещала</li>'}</ul></div>
+  <div class="card stack"><h2>Добавить событие в её жизнь</h2>
+    <textarea id="ev" placeholder="В прошедшем времени, от её лица: «нашла в кладовке старый осциллограф»"></textarea>
+    <div class="row"><select id="sig" style="width:auto">${[1,2,3,4,5].map(n => `<option value="${n}" ${n === 2 ? "selected" : ""}>значимость ${n}</option>`).join("")}</select><button class="btn" id="addev" style="flex:1">Записать в журнал</button></div>
+  </div>
+  <div class="card"><h2>Журнал жизни</h2><ul class="list">${l.events.map(e => `<li><div class="grow">${esc(e.text)}<div class="muted small">${esc(e.ts)} · ${esc(e.source_ru || e.source)} · ${"●".repeat(e.significance)}</div></div><button class="x" data-del="event_delete" data-id="${e.id}">✕</button></li>`).join("") || '<li class="empty">журнал пуст</li>'}</ul></div>`;
+  view.innerHTML = html;
+  const LV = { "ошибка": "var(--danger)", "противоречие": "var(--danger)", "странно": "var(--accent)", "заметка": "var(--hint)" };
+  const showFindings = (f, head) => {
+    $("#auditOut").innerHTML = (head || "") + (f.length ? `<ul class="list">${f.map(x => `<li><div class="grow"><span class="tag" style="color:${LV[x.level] || "inherit"}">${esc(x.level)}</span> ${esc(x.text)}<div class="muted small">${esc(x.ts)}</div></div></li>`).join("")}</ul>` : '<p class="muted small" style="margin:6px 0 0">противоречий не найдено</p>');
+  };
+  $("#audit").onclick = async e => {
+    e.target.disabled = true; e.target.textContent = "Проверяет…";
+    try {
+      const r = await api("audit?days=7"); const s = r.stats || {};
+      showFindings(r.findings, `<p class="muted small" style="margin:6px 0">за ${s.days || 0} дн: её сообщений ${s.her_messages || 0}, его ${s.his_messages || 0}, первой писала ${s.first_messages || 0}, ответ обычно через ${esc(s.reply_median || "—")}, ночей ${s.nights || 0}</p>`);
+    } finally { e.target.disabled = false; e.target.textContent = "Проверить неделю"; }
+  };
+  $("#judge").onclick = async e => {
+    e.target.disabled = true; e.target.textContent = "Модель читает…";
+    try { const r = await act("judge", {}); showFindings(r.findings || [], '<p class="muted small" style="margin:6px 0">её сообщения за 3 дня против журнала:</p>'); }
+    finally { e.target.disabled = false; e.target.textContent = "Проверить моделью"; }
+  };
+  view.querySelectorAll("[data-cancel]").forEach(b => b.onclick = async () => { await act("task_cancel", { id: +b.dataset.cancel }, "Отменено"); renderLife(); });
+  $("#addev").onclick = async () => { const t = $("#ev").value.trim(); if (!t) return toast("Опиши событие"); await act("event_add", { text: t, significance: +$("#sig").value }, "Записано"); renderLife(); };
+  bindDeletes(renderLife);
+}
+
+// ---------- Модели ----------
+const ROLE = { chat: "Реплики", smart: "Память и дневник", vision: "Зрение (M6)", audio: "Слух (M6)", tts: "Речь TTS (M7)" };
+async function renderModels(data) {
+  const m = data || await api("models");
+  view.innerHTML = Object.keys(m.roles).map(r => `
+  <div class="card stack">
+    <div class="row between"><h2 style="margin:0">${ROLE[r]} · ${r}</h2>${m.overrides[r] ? '<span class="tag">из пульта</span>' : '<span class="tag">из .env</span>'}</div>
+    <input class="chain" data-role="${r}" value="${esc(m.roles[r].map(x => x.model + (x.provider !== "main" ? "@" + x.provider : "")).join(", "))}">
+    <div class="row" style="gap:6px">
+      <button class="btn sm" data-save="${r}">Сохранить</button>
+      ${m.overrides[r] ? `<button class="btn ghost sm" data-reset="${r}">Вернуть из .env</button>` : ""}
+      ${r === "chat" || r === "smart" ? `<button class="btn sec sm" data-test="${r}" style="margin-left:auto">Проверить</button>` : ""}
+    </div>
+    <div class="muted small" id="t-${r}">${m.timeouts[r] ? "ждёт ответа до " + m.timeouts[r] + " с, потом следующая модель" : "первая модель в списке, через запятую — запасные"}</div>
+  </div>`).join("") + `
+  <div class="card"><h2>За сутки</h2>${m.stats.length ? `<table><tr><th>модель</th><th class="n">ок</th><th class="n">время</th><th class="n">токены</th></tr>${m.stats.map(s => `<tr><td><span class="chain">${esc(s.model)}</span><div class="muted small">${esc(s.role)}</div></td><td class="n ${s.ok < s.calls ? "err" : ""}">${s.ok || 0}/${s.calls}</td><td class="n">${s.lat != null ? s.lat + " с" : "—"}</td><td class="n muted">${s.ptok}→${s.ctok}</td></tr>`).join("")}</table>` : '<div class="empty">запросов не было</div>'}</div>
+  ${m.errors.length ? `<div class="card"><h2>Последние сбои</h2><ul class="list">${m.errors.map(e => `<li><div class="grow"><span class="chain">${esc(e.model)}</span> <span class="muted small">${esc(e.role)} · ${esc(e.ts)}</span><div class="small err">${esc(e.err)}</div></div></li>`).join("")}</ul></div>` : ""}
+  <p class="muted small" style="padding:0 4px">Провайдеры: ${m.providers.map(esc).join(", ")}. Модель у другого провайдера — <span class="chain">имя@провайдер</span>.</p>`;
+  view.querySelectorAll("[data-save]").forEach(b => b.onclick = async () => { const r = b.dataset.save; renderModels(await act("model", { role: r, chain: $(`[data-role="${r}"]`).value }, "Сохранено")); });
+  view.querySelectorAll("[data-reset]").forEach(b => b.onclick = async () => renderModels(await act("model", { role: b.dataset.reset, chain: "" }, "Как в .env")));
+  view.querySelectorAll("[data-test]").forEach(b => b.onclick = async () => {
+    const r = b.dataset.test, out = $("#t-" + r); b.disabled = true; out.textContent = "спрашиваю…";
+    try { const t = await api("model_test", { role: r }); out.innerHTML = t.ok ? `<span style="color:var(--ok)">ответила за ${t.secs} с:</span> ${esc(t.text)}` : `<span class="err">не ответила (${t.secs} с): ${esc(t.text)}</span>`; }
+    catch (e) { out.innerHTML = `<span class="err">${esc(e.message)}</span>`; } finally { b.disabled = false; }
+  });
+}
+
+// ---------- Лог ----------
+let logFilter = "", logAuto = false;
+async function renderLog() {
+  const d = await api("log?n=300");
+  const lines = d.lines.filter(l => !logFilter || l.toLowerCase().includes(logFilter.toLowerCase()));
+  const cls = l => /Traceback|Error|ошибка|не удалось|не подключ|не запуст/i.test(l) ? "e" : /повтор|таймаут|warning|не JSON|позже/i.test(l) ? "w" : "";
+  view.innerHTML = `
+  <div class="card stack">
+    <div class="row"><input id="lf" placeholder="Фильтр: discord, ответила, ошибка…" value="${esc(logFilter)}"></div>
+    <div class="row between"><span class="muted small">последние ${lines.length} строк</span><div class="row" style="gap:8px"><span class="muted small">авто</span><button class="switch ${logAuto ? "on" : ""}" id="la"></button></div></div>
+  </div>
+  <div class="log" id="logbox">${lines.map(l => `<div class="${cls(l)}">${esc(l)}</div>`).join("") || '<span class="muted">пусто</span>'}</div>`;
+  const box = $("#logbox"); box.scrollTop = box.scrollHeight;
+  const lf = $("#lf"); lf.oninput = () => { logFilter = lf.value; clearTimeout(lf._h); lf._h = setTimeout(renderLog, 350); };
+  $("#la").onclick = () => { logAuto = !logAuto; renderLog(); };
+  if (document.activeElement !== lf && logFilter) lf.focus();
+}
+
+// ---------- навигация ----------
+const RENDER = { she: renderShe, chats: renderChats, memory: renderMemory, life: renderLife, models: renderModels, log: renderLog };
+const TITLES = { chats: "Разговоры", memory: "Память", life: "Жизнь", models: "Модели", log: "Лог" };
+async function show(t, quiet) {
+  tab = t;
+  document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
+  if (t !== "chats") { convOpen = null; view.classList.remove("wide"); }
+  if (tg && !(t === "chats" && convOpen)) tg.BackButton.hide();
+  if (t !== "she") $("#title").textContent = TITLES[t];
+  if (!quiet) view.innerHTML = '<div class="empty">загрузка…</div>';
+  try { await RENDER[t](); } catch (e) { fail(e); }
+  clearInterval(timer);
+  if (t === "she") timer = setInterval(() => tab === "she" && renderShe().catch(() => {}), 15000);
+  if (t === "life") timer = setInterval(() => tab === "life" && renderLife().catch(() => {}), 30000);
+  if (t === "log") timer = setInterval(() => tab === "log" && logAuto && renderLog().catch(() => {}), 4000);
+}
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => { haptic("soft"); if (b.dataset.tab === "chats" && !isWide()) convOpen = null; show(b.dataset.tab); });
+let wasWide = isWide();
+window.addEventListener("resize", () => { if (isWide() !== wasWide) { wasWide = isWide(); if (tab === "chats") show("chats", true); } });
+$("#refresh").onclick = () => { haptic(); show(tab, true); };
+if (tg) tg.BackButton.onClick(() => { convOpen = null; show("chats"); });
+show("she");
+</script>
+</body>
+</html>

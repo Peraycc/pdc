@@ -1,0 +1,61 @@
+# Каркас дня Пур 01 — правила, без модели (предварительная версия)
+# Часы дробные (10.5 = 10:30); больше 24 — после полуночи.
+# Внутри блоков планировщик выбирает занятия по очкам; boost — множители к весу занятий в этом блоке.
+
+fixed:
+  - activity: sleep
+    hours: [1, 9]
+    may_shift_h: 1          # звёзды в меланхолии или живая переписка сдвигают сон до часа
+
+duties:
+  - activity: clean
+    days: studio_on
+    hours: [21, 22]
+    every: 2                # через рабочий день студии
+    missed: {mood: {valence: -0.15, arousal: 0.2}, note: пропустить уборку для неё тревожно}
+
+  - activity: clean_big
+    days: studio_off
+    per_week: 1
+    prefer: sun             # если в воскресенье не вышло — в среду
+    hours: [11, 16]
+
+  - activity: traps
+    every_days: [2, 3]
+    hours: [10.5, 16]
+    postpone_max_days: 2    # плохая погода или низкий заряд — переносит, но не больше чем на 2 дня
+    prefer_days: studio_off # в выходные студии 03 дома — повод уйти из дома
+
+blocks:
+  studio_on:
+    - name: утро
+      hours: [9, 10.5]
+      stay: room01
+      note: ждёт, пока 03 уйдёт в студию
+      boost: {news: 2, study_el: 1.2, study_ph: 1.2, book: 1.2}
+    - name: день
+      hours: [10.5, 16]
+      boost: {walk: 1.3, solder: 1.2, study_el: 1.2, study_ph: 1.2}
+    - name: вечер
+      hours: [16, 22]
+      boost: {series: 1.5, film: 1.3, solder: 1.1}
+    - name: ночь
+      hours: [22, 25]
+      boost: {game: 1.5, book: 1.3, idle: 1.3, stars: 1.0}
+
+  studio_off:
+    - name: утро
+      hours: [9, 11]
+      stay: room01
+      note: 03 дома — лишний раз из комнаты не выходит
+      boost: {news: 2, book: 1.3}
+    - name: день
+      hours: [11, 16]
+      note: 03 дома — уходит из дома
+      boost: {traps: 1.5, walk: 1.8, solder: 0.8}
+    - name: вечер
+      hours: [16, 22]
+      boost: {film: 1.5, series: 1.3, game: 1.3}
+    - name: ночь
+      hours: [22, 25]
+      boost: {game: 1.5, book: 1.3, idle: 1.2, stars: 1.0}
