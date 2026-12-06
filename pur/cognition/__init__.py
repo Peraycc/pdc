@@ -1,0 +1,36 @@
+"""Когнитивная архитектура PUR («Разум Пур»)."""
+from .contracts import (
+    AGI_TOGGLES,
+    COGNITION_BIAS_KEY,
+    MIND_CONFIG_BOUNDS,
+    BeliefStoreProto,
+    CognitionBias,
+    CognitiveEngineProto,
+    GlobalWorkspaceProto,
+    GoalBiasEntry,
+    GoalManagerProto,
+    McGoalExecutorProto,
+    MetacognitionProto,
+    RecallProto,
+    clamp_mind_config,
+    get_mind_config,
+    is_agi_enabled,
+)
+
+__all__ = [
+    "AGI_TOGGLES",
+    "COGNITION_BIAS_KEY",
+    "MIND_CONFIG_BOUNDS",
+    "BeliefStoreProto",
+    "CognitionBias",
+    "CognitiveEngineProto",
+    "GlobalWorkspaceProto",
+    "GoalBiasEntry",
+    "GoalManagerProto",
+    "McGoalExecutorProto",
+    "MetacognitionProto",
+    "RecallProto",
+    "clamp_mind_config",
+    "get_mind_config",
+    "is_agi_enabled",
+]

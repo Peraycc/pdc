@@ -6,6 +6,7 @@
   vision — картинки (M6)
   audio  — распознавание речи (M6)
   tts    — синтез речи (M7)
+  embed  — векторные эмбеддинги для гибридной памяти (опционально)
 
 Провайдеры — любые OpenAI-совместимые точки. Основной задают LLM_BASE_URL и LLM_API_KEY
 (имя «main»), дополнительные — PROVIDER_<ИМЯ>_URL и PROVIDER_<ИМЯ>_KEY.
@@ -16,6 +17,7 @@
 import asyncio
 import json
 import logging
+import math
 import os
 from dataclasses import dataclass
 
@@ -24,8 +26,8 @@ import httpx
 from . import config
 
 log = logging.getLogger("llm")
-ROLES = ("chat", "smart", "vision", "audio", "tts")
-DEFAULT_TIMEOUT = {"chat": 25, "smart": 90, "vision": 60, "audio": 120, "tts": 30}
+ROLES = ("chat", "smart", "vision", "audio", "tts", "embed")
+DEFAULT_TIMEOUT = {"chat": 25, "smart": 90, "vision": 60, "audio": 120, "tts": 30, "embed": 20}
 ATTEMPTS = 2  # попыток на одну модель, прежде чем перейти к следующей
 RETRY_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.ConnectError,
                 httpx.ConnectTimeout, httpx.PoolTimeout)
@@ -96,6 +98,8 @@ class Gateway:
         self.providers = providers or load_providers()
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(120, connect=15))
         self.no_json_mode = set()   # (провайдер, модель), которые не понимают response_format — без него
+        self.no_embed = set()       # (провайдер, модель), которые не поддерживают /embeddings
+        self.no_embed_dim = set()   # (провайдер, модель), которые не принимают параметр dimensions
 
     # --- какие модели у роли ---
     def chain(self, role):
@@ -103,7 +107,10 @@ class Gateway:
         raw = self.store.setting(f"model.{role}") or config.env(f"MODEL_{role.upper()}")
         if not raw:
             raw = {"chat": config.LLM_MODEL, "smart": config.LLM_MODEL,
-                   "vision": config.LLM_MODEL, "audio": "whisper-1", "tts": "tts-1"}[role]
+                   "vision": config.LLM_MODEL, "audio": "whisper-1", "tts": "tts-1",
+                   "embed": config.MODEL_EMBED}[role]
+        if not raw:
+            return []
         out = []
         for item in raw.split(","):
             item = item.strip()
@@ -184,10 +191,14 @@ class Gateway:
         return text
 
     async def _post(self, url, prov, **kw):
+        headers = dict(kw.pop("headers", None) or {})
+        key = (prov.key or "").strip()
+        if key:
+            headers.setdefault("Authorization", f"Bearer {key}")
         for attempt in range(1, ATTEMPTS + 2):
             last = attempt > ATTEMPTS
             try:
-                r = await self.client.post(url, headers={"Authorization": f"Bearer {prov.key}"}, **kw)
+                r = await self.client.post(url, headers=headers, **kw)
             except RETRY_ERRORS as e:
                 if last:
                     raise
@@ -262,9 +273,100 @@ class Gateway:
                 log.warning("%s (tts): %s", model, err)
         raise RuntimeError("TTS синтез не удался: " + "; ".join(errors))
 
+    async def embed(self, texts: list[str], role: str = "embed") -> tuple[str, list[list[float]]] | None:
+        """Получить эмбеддинги через OpenAI-совместимый POST /embeddings.
+
+        Возвращает (model_id, vectors) в порядке исходных texts или None, если роль не настроена/недоступна.
+        """
+        if not texts:
+            return None
+        chain = self.chain(role)
+        if not chain:
+            return None
+        dim = config.EMBED_DIM or config.env_int("EMBED_DIM", 0)
+        payload_texts = list(texts)
+        for model, prov in chain:
+            if (prov.name, model) in self.no_embed:
+                continue
+            body = {"model": model, "input": payload_texts}
+            use_dim = dim > 0 and (prov.name, model) not in self.no_embed_dim
+            if use_dim:
+                body["dimensions"] = dim
+            t0 = self.clock.time()
+            try:
+                r = await asyncio.wait_for(
+                    self._post(f"{prov.url}/embeddings", prov, json=body),
+                    timeout=self.timeout(role),
+                )
+                if use_dim and r.status_code in (400, 422):
+                    self.no_embed_dim.add((prov.name, model))
+                    log.info("%s: не поддерживает dimensions=%d — повторяю без него", model, dim)
+                    body.pop("dimensions", None)
+                    r = await asyncio.wait_for(
+                        self._post(f"{prov.url}/embeddings", prov, json=body),
+                        timeout=self.timeout(role),
+                    )
+                if r.status_code in (400, 404, 422):
+                    self.no_embed.add((prov.name, model))
+                    err = f"HTTP {r.status_code}: {(r.text or '')[:200]}"
+                    self._stat(role, model, prov, False, self.clock.time() - t0, err=err)
+                    log.warning("%s (%s): не поддерживает /embeddings (%s) — отключена", model, role, err)
+                    continue
+                if r.status_code >= 400:
+                    err = f"HTTP {r.status_code}: {(r.text or '')[:200]}"
+                    self._stat(role, model, prov, False, self.clock.time() - t0, err=err)
+                    log.warning("%s (%s): %s", model, role, err)
+                    continue
+                try:
+                    data = r.json()
+                except ValueError:
+                    raise BadReply(f"не JSON от /embeddings (HTTP {r.status_code})") from None
+                if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                    raise BadReply("в ответе /embeddings нет списка data")
+                raw_items = data["data"]
+                if len(raw_items) != len(payload_texts):
+                    raise BadReply(f"в ответе /embeddings {len(raw_items)} векторов вместо {len(payload_texts)}")
+                indexed = []
+                for pos, item in enumerate(raw_items):
+                    if not isinstance(item, dict):
+                        raise BadReply("элемент data в /embeddings не объект")
+                    vec = item.get("embedding")
+                    if not isinstance(vec, list) or not vec:
+                        raise BadReply("пустой вектор в /embeddings")
+                    try:
+                        floats = [float(x) for x in vec]
+                    except (TypeError, ValueError):
+                        raise BadReply("нечисловой вектор в /embeddings") from None
+                    if not all(math.isfinite(x) for x in floats):
+                        raise BadReply("NaN/Inf в векторе /embeddings")
+                    idx = item.get("index", pos)
+                    if not isinstance(idx, int) or isinstance(idx, bool):
+                        idx = pos
+                    indexed.append((idx, pos, floats))
+                indexed.sort(key=lambda item: (item[0], item[1]))
+                vectors = [item[2] for item in indexed]
+                if len({len(v) for v in vectors}) != 1:
+                    raise BadReply("разная размерность векторов в ответе /embeddings")
+                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                ptok = usage.get("prompt_tokens") or usage.get("total_tokens") or 0
+                self._stat(role, model, prov, True, self.clock.time() - t0, ptok, 0)
+                model_id = f"{model}@{prov.name}" if prov.name != "main" else model
+                return model_id, vectors
+            except asyncio.TimeoutError:
+                err = f"таймаут {self.timeout(role):.0f} с"
+                self._stat(role, model, prov, False, err=err)
+                log.warning("%s (%s): %s", model, role, err)
+            except Exception as e:
+                err = str(e)[:200]
+                self._stat(role, model, prov, False, self.clock.time() - t0, err=err)
+                log.warning("%s (%s): %s", model, role, err)
+        return None
+
     async def list_models(self, provider="main"):
         prov = self.providers.get(provider) or self.providers["main"]
-        r = await self.client.get(f"{prov.url}/models", headers={"Authorization": f"Bearer {prov.key}"})
+        key = (prov.key or "").strip()
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        r = await self.client.get(f"{prov.url}/models", headers=headers)
         if r.status_code >= 400:
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
         return sorted(m.get("id", "") for m in r.json().get("data", []))

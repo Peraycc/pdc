@@ -1,0 +1,254 @@
+"""Общий контракт когнитивной архитектуры PUR (ключи настроек, кламп лимитов, Protocol-интерфейсы).
+
+Задаёт единые сигнатуры для всех слоёв когниции (GlobalWorkspace, BeliefStore, GoalManager,
+Metacognition, CognitiveEngine, McGoalExecutor, Recall) и общие хелперы конфигурации.
+"""
+from __future__ import annotations
+
+from array import array
+from collections.abc import Sequence
+from typing import Any, Protocol, TypedDict, runtime_checkable
+
+from .. import config
+
+AGI_TOGGLES: tuple[str, ...] = (
+    "agi.bg_thoughts",
+    "agi.goals",
+    "agi.embeddings",
+    "agi.metacog",
+    "agi.mc_autonomy",
+)
+
+MIND_CONFIG_BOUNDS: dict[str, tuple[int, int]] = {
+    "agi.thought_min": (5, 360),
+    "agi.goal_min": (30, 1440),
+    "agi.max_thoughts_hour": (0, 12),
+    "agi.max_search_day": (0, 10),
+    "agi.mc_max_steps": (1, 15),
+}
+
+_MIND_CONFIG_ATTRS: dict[str, str] = {
+    "agi.thought_min": "AGI_THOUGHT_MIN",
+    "agi.goal_min": "AGI_GOAL_MIN",
+    "agi.max_thoughts_hour": "AGI_MAX_THOUGHTS_HOUR",
+    "agi.max_search_day": "AGI_MAX_SEARCH_DAY",
+    "agi.mc_max_steps": "AGI_MC_MAX_STEPS",
+}
+
+COGNITION_BIAS_KEY: str = "cognition_bias"
+GOAL_BIAS_BOUNDS: tuple[float, float] = (0.5, 2.5)
+
+_FALSY_STRINGS = frozenset({"0", "false", "no", "off", ""})
+
+
+class GoalBiasEntry(TypedDict):
+    mult: float
+    until: float
+
+
+class CognitionBias(TypedDict, total=False):
+    goal_bias: dict[str, GoalBiasEntry]
+    goal_project: str
+
+
+def clamp_mind_config(key: str, val: Any) -> int:
+    """Привести числовой параметр разума к int и жёстко ограничить его по MIND_CONFIG_BOUNDS."""
+    if key not in MIND_CONFIG_BOUNDS:
+        raise KeyError(f"unknown mind config key: {key!r}")
+    lo, hi = MIND_CONFIG_BOUNDS[key]
+    try:
+        if isinstance(val, bool) or val is None:
+            raise ValueError("invalid numeric value")
+        n = int(float(val))
+    except (TypeError, ValueError, OverflowError):
+        n = int(getattr(config, _MIND_CONFIG_ATTRS[key]))
+    return max(lo, min(hi, n))
+
+
+def get_mind_config(store: Any = None) -> dict[str, int]:
+    """Вернуть словарь активных int-параметров разума из store.setting с фоллбеком на config и клампом."""
+    out: dict[str, int] = {}
+    for key, attr in _MIND_CONFIG_ATTRS.items():
+        raw = store.setting(key) if store is not None else None
+        if raw is None:
+            raw = getattr(config, attr)
+        out[key] = clamp_mind_config(key, raw)
+    return out
+
+
+def is_agi_enabled(store: Any = None, toggle: str | None = None) -> bool:
+    """Проверить глобальный рубильник config.AGI_ENABLED и опциональный тумблер agi.* в settings."""
+    master = getattr(config, "AGI_ENABLED", True)
+    if isinstance(master, str):
+        if master.strip().lower() in _FALSY_STRINGS:
+            return False
+    elif not master:
+        return False
+
+    if store is not None:
+        master_setting = store.setting("agi.enabled")
+        if master_setting is not None and str(master_setting).strip().lower() in _FALSY_STRINGS:
+            return False
+
+    if toggle:
+        key = toggle if toggle.startswith("agi.") else (
+            f"agi.{toggle}" if f"agi.{toggle}" in AGI_TOGGLES else toggle
+        )
+        if store is not None:
+            raw = store.setting(key)
+            if raw is not None:
+                return str(raw).strip().lower() not in _FALSY_STRINGS
+    return True
+
+
+@runtime_checkable
+class GlobalWorkspaceProto(Protocol):
+    def put(
+        self,
+        iid: int,
+        slot: str,
+        key: str,
+        content: str,
+        salience: float,
+        ttl_sec: float | None = None,
+        now: float | None = None,
+    ) -> Any: ...
+
+    def decay_and_prune(self, iid: int, now: float | None = None) -> Any: ...
+
+    def top(
+        self,
+        iid: int,
+        limit: int = 6,
+        max_chars: int = 700,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def render_prompt(self, iid: int, now: float | None = None) -> str: ...
+
+    def snapshot(self, iid: int, now: float | None = None) -> list[dict[str, Any]]: ...
+
+
+@runtime_checkable
+class BeliefStoreProto(Protocol):
+    def add_or_reinforce(
+        self,
+        iid: int,
+        domain: str,
+        rule: str,
+        confidence: float = 0.6,
+        about_user_id: int | None = None,
+        now: float | None = None,
+    ) -> int: ...
+
+    def contradict(
+        self,
+        iid: int,
+        belief_id: int,
+        delta: float = 0.15,
+        replacement_rule: str | None = None,
+        now: float | None = None,
+    ) -> Any: ...
+
+    def top_for(
+        self,
+        iid: int,
+        domains: Sequence[str] | None = None,
+        limit: int = 6,
+    ) -> list[dict[str, Any]]: ...
+
+
+@runtime_checkable
+class GoalManagerProto(Protocol):
+    def add(
+        self,
+        iid: int,
+        title: str,
+        domain: str = "life",
+        why: str = "",
+        priority: int = 2,
+        bias_act: str = "",
+        bias_project: str = "",
+        parent_id: int | None = None,
+        steps: list[dict[str, Any]] | None = None,
+        due: float | None = None,
+        now: float | None = None,
+    ) -> int: ...
+
+    def set_status(
+        self,
+        iid: int,
+        goal_id: int,
+        status: str,
+        progress: float | None = None,
+        now: float | None = None,
+    ) -> bool: ...
+
+    def sync_sim_bias(self, iid: int, now: float | None = None) -> Any: ...
+
+    async def review(self, iid: int, now: float | None = None) -> Any: ...
+
+
+@runtime_checkable
+class MetacognitionProto(Protocol):
+    def record_dialogue_thought(self, iid: int, cid: int, rep: Any, now: float) -> Any: ...
+
+    def evaluate_turn_outcome(
+        self,
+        iid: int,
+        cid: int,
+        user_texts: Sequence[str],
+        now: float,
+    ) -> Any: ...
+
+    def record_error(
+        self,
+        iid: int,
+        domain: str,
+        expected: str,
+        actual: str,
+        surprise: float = 0.6,
+        lesson_text: str | None = None,
+        about_user_id: int | None = None,
+        now: float | None = None,
+    ) -> int: ...
+
+
+@runtime_checkable
+class RecallProto(Protocol):
+    async def embed_query(self, text: str) -> tuple[str, array] | None: ...
+
+    async def backfill(self, iid: int, limit: int = 25) -> int: ...
+
+    def beliefs(
+        self,
+        iid: int,
+        query: str,
+        domain: str | None = None,
+        limit: int = 8,
+        q_vec: tuple[str, array] | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+
+@runtime_checkable
+class McGoalExecutorProto(Protocol):
+    async def run_goal(self, cid: int, iid: int, goal_text: str) -> dict[str, Any]: ...
+
+    def abort(self, reason: str = "owner_stop") -> Any: ...
+
+
+@runtime_checkable
+class CognitiveEngineProto(Protocol):
+    workspace: GlobalWorkspaceProto
+    beliefs: BeliefStoreProto
+    goals: GoalManagerProto
+    metacog: MetacognitionProto
+    mc_planner: McGoalExecutorProto | None
+
+    def tick(self, now: float | None = None) -> Any: ...
+
+    def on_sim_event(self, iid: int, ev: dict[str, Any]) -> Any: ...
+
+    def on_activity_done(self, iid: int, act: str, st: dict[str, Any]) -> Any: ...
+
+    def snapshot(self, iid: int) -> dict[str, Any]: ...

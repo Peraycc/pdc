@@ -34,6 +34,14 @@ def env_float(name, default):
         return float(default)
 
 
+def env_int(name, default):
+    try:
+        raw = env(name)
+        return int(raw) if raw != "" else int(default)
+    except ValueError:
+        return int(default)
+
+
 # --- персонаж и мир ---
 WORLD = env("WORLD", "pur01")
 WORLD_DIR = ROOT / "worlds" / WORLD
@@ -63,6 +71,17 @@ OWNER_DISCORD = env("OWNER_DISCORD") or (sorted(DISCORD_ADMINS)[0] if DISCORD_AD
 LLM_BASE_URL = env("LLM_BASE_URL", "https://api.deepseek.com").rstrip("/")
 LLM_API_KEY = env("LLM_API_KEY")
 LLM_MODEL = env("LLM_MODEL", "deepseek-chat")
+MODEL_EMBED = env("MODEL_EMBED", "")
+TIMEOUT_EMBED = env_int("TIMEOUT_EMBED", 20)
+EMBED_DIM = env_int("EMBED_DIM", 0)
+
+# --- когнитивная архитектура («Разум Пур») ---
+AGI_ENABLED = env("AGI_ENABLED", "1") == "1"
+AGI_THOUGHT_MIN = env_int("AGI_THOUGHT_MIN", 30)
+AGI_GOAL_MIN = env_int("AGI_GOAL_MIN", 180)
+AGI_MAX_THOUGHTS_HOUR = env_int("AGI_MAX_THOUGHTS_HOUR", 3)
+AGI_MAX_SEARCH_DAY = env_int("AGI_MAX_SEARCH_DAY", 2)
+AGI_MC_MAX_STEPS = env_int("AGI_MC_MAX_STEPS", 6)
 
 # --- пульт (мини-приложение в Telegram) ---
 PANEL = env("PANEL", "1") == "1"

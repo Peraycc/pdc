@@ -133,9 +133,11 @@ class Identity:
             self.store.run("DELETE FROM convs WHERE id=?", old_dm)
         self.store.run("UPDATE accounts SET user_id=? WHERE user_id=?", target, user_id)
         self.store.run("UPDATE messages SET user_id=? WHERE user_id=?", target, user_id)
+        self.store.run("UPDATE beliefs SET about_user_id=? WHERE about_user_id=?", target, user_id)
         old_inst = self.store.val("SELECT id FROM instances WHERE owner_id=?", user_id)
         if old_inst:
-            for table in ("relations", "facts", "people", "diary", "events", "tasks"):
+            for table in ("relations", "facts", "people", "diary", "events", "tasks", "loops",
+                          "prediction_errors", "thoughts", "workspace_items", "goals", "beliefs", "embeddings"):
                 self.store.run(f"DELETE FROM {table} WHERE instance_id=?", old_inst)
             self.store.run("DELETE FROM instances WHERE id=?", old_inst)
         self.store.run("DELETE FROM users WHERE id=?", user_id)
