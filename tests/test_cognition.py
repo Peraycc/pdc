@@ -1,0 +1,736 @@
+"""Автотесты когнитивного ядра PUR (Слой 3: GlobalWorkspace, BeliefStore, GoalManager, Metacognition, CognitiveEngine).
+
+    python tests/test_cognition.py
+"""
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import os
+import random
+import sys
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+os.environ.update(
+    OWNER_TG="111", OWNER_DISCORD="222",
+    TG_ALLOWED_IDS="111", DISCORD_ALLOWED_IDS="222",
+    TG_ADMIN_IDS="111", DISCORD_ADMIN_IDS="222",
+    FAST_MODE="0", LLM_API_KEY="x",
+)
+
+from pur.app import build  # noqa: E402
+from pur.clock import FakeClock  # noqa: E402
+from pur.cognition import (  # noqa: E402
+    AGI_TOGGLES,
+    COGNITION_BIAS_KEY,
+    MIND_CONFIG_BOUNDS,
+    BeliefStore,
+    BeliefStoreProto,
+    CognitiveEngine,
+    CognitiveEngineProto,
+    GlobalWorkspace,
+    GlobalWorkspaceProto,
+    GoalManager,
+    GoalManagerProto,
+    Metacognition,
+    MetacognitionProto,
+    clamp_mind_config,
+    get_mind_config,
+    is_agi_enabled,
+)
+from pur.cognition.workspace import PROMPT_HEADER  # noqa: E402
+from pur.store import Store  # noqa: E402
+
+TZ = ZoneInfo("Europe/Moscow")
+
+
+class StubLLM:
+    def __init__(self):
+        self.calls: list[tuple[str, list[dict]]] = []
+        self.bg_calls: list[list[dict]] = []
+        self.goal_calls: list[list[dict]] = []
+        self.bg_queue: list[object] = []
+        self.goal_queue: list[object] = []
+
+    def chain(self, role):
+        class P:
+            name = "stub"
+        return [("stub-smart", P())]
+
+    async def chat(self, role, messages, **kw):
+        self.calls.append((role, messages))
+        sys_txt = messages[0]["content"] if messages else ""
+        if "[BG_THOUGHT]" in sys_txt:
+            self.bg_calls.append(messages)
+            queue = self.bg_queue
+        elif "[GOAL_REVIEW]" in sys_txt:
+            self.goal_calls.append(messages)
+            queue = self.goal_queue
+        else:
+            return "{}"
+        if queue:
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+        return "{}"
+
+    async def close(self):
+        pass
+
+
+class StubSearch:
+    def __init__(self):
+        self.queries: list[str] = []
+        self.result = "- Википедия: найден полезный технический справочник по датчикам"
+
+    async def find(self, query):
+        self.queries.append(query)
+        return self.result
+
+
+async def drain(mind, steps=200):
+    for _ in range(steps):
+        await asyncio.sleep(0)
+        if not any(not t.done() for t in mind.tasks):
+            break
+
+
+def make_env(start_dt=None):
+    start_dt = start_dt or datetime(2026, 11, 7, 14, 0, tzinfo=TZ)
+    clock = FakeClock(start_dt)
+    store = Store(":memory:")
+    llm = StubLLM()
+    search = StubSearch()
+    mind, life = build(
+        platforms={}, clock=clock, store=store, llm=llm, search=search, rng=random.Random(42)
+    )
+    uid = mind.ident.user_for("telegram", "111", "Алекс")
+    cid = mind.ident.dm_conv(uid)
+    iid = mind.ident.instance_for(uid)
+    mind.sim.step(iid)
+    engine = CognitiveEngine(mind)
+    mind.cognition = engine
+    return mind, life, engine, store, clock, llm, search, uid, cid, iid
+
+
+async def main() -> bool:
+    ok: list[bool] = []
+
+    def check(cond: bool, what: str):
+        ok.append(bool(cond))
+        print(("✓ " if cond else "✗ ") + what)
+
+    # ------------------------------------------------------------------
+    # 1. Контракты, Protocol-совместимость и кламп конфигурации
+    # ------------------------------------------------------------------
+    mind, life, engine, store, clock, llm, search, uid, cid, iid = make_env()
+    check(isinstance(engine, CognitiveEngineProto), "CognitiveEngine соответствует CognitiveEngineProto")
+    check(isinstance(engine.workspace, GlobalWorkspaceProto), "GlobalWorkspace соответствует GlobalWorkspaceProto")
+    check(isinstance(engine.beliefs, BeliefStoreProto), "BeliefStore соответствует BeliefStoreProto")
+    check(isinstance(engine.goals, GoalManagerProto), "GoalManager соответствует GoalManagerProto")
+    check(isinstance(engine.metacog, MetacognitionProto), "Metacognition соответствует MetacognitionProto")
+    check(
+        clamp_mind_config("agi.max_thoughts_hour", 999) == MIND_CONFIG_BOUNDS["agi.max_thoughts_hour"][1]
+        and clamp_mind_config("agi.thought_min", 1) == MIND_CONFIG_BOUNDS["agi.thought_min"][0],
+        "clamp_mind_config жёстко ограничивает числовые лимиты",
+    )
+
+    # ------------------------------------------------------------------
+    # 2. GlobalWorkspace: салиентность, затухание, 700 символов, изоляция
+    # ------------------------------------------------------------------
+    ws = engine.workspace
+    t0 = clock.time()
+    check(ws.render_prompt(iid, t0) == "", "пустая рабочая память рендерится в пустую строку")
+
+    id_a = ws.put(iid, "thought", "k1", "думаю проверить новую схему фильтра на плате", 0.9, ttl_sec=3600, now=t0)
+    id_a2 = ws.put(iid, "thought", "k1", "думаю проверить конденсаторы для фотоловушки", 0.85, ttl_sec=7200, now=t0)
+    check(id_a == id_a2 and id_a > 0, "GlobalWorkspace.put делает upsert по (instance_id, slot, key)")
+    ws.put(iid, "goal", "g1", "дособирать фотоловушку к выходным", 0.6, ttl_sec=7200, now=t0)
+    ws.put(iid, "error", "e1", "ожидала дождь, а небо ясное", 0.95, ttl_sec=1200, now=t0)
+
+    top_items = ws.top(iid, limit=6, max_chars=700, now=t0)
+    check(
+        len(top_items) == 3 and top_items[0]["key"] == "e1" and top_items[1]["key"] == "k1",
+        "GlobalWorkspace.top сортирует по салиентности",
+    )
+
+    # Изоляция инстансов
+    uid2 = mind.ident.user_for("telegram", "555", "Другой")
+    iid2 = mind.ident.instance_for(uid2)
+    ws.put(iid2, "thought", "secret", "чужая мысль второго инстанса", 0.99, ttl_sec=7200, now=t0)
+    check(
+        all("чужая мысль" not in it["content"] for it in ws.top(iid, now=t0))
+        and len(ws.top(iid2, now=t0)) == 1,
+        "GlobalWorkspace строго изолирует инстансы",
+    )
+
+    # Затухание и удаление просроченных
+    clock.advance(1800)  # +30 мин: e1 (ttl=1200) истёк, k1 и g1 затухли
+    pruned = ws.decay_and_prune(iid, clock.time())
+    after = ws.top(iid, now=clock.time())
+    check(
+        pruned >= 1 and all(it["key"] != "e1" for it in after) and after[0]["salience"] < 0.85,
+        "GlobalWorkspace.decay_and_prune удаляет просроченные и ослабляет салиентность",
+    )
+
+    # Жёсткий бюджет <= 700 символов и рамка «НЕ свершившиеся события»
+    for idx in range(10):
+        ws.put(
+            iid, "thought", f"long_{idx}",
+            f"подробный план номер {idx}: " + "очень длинная мысль про радиодетали и датчики " * 5,
+            0.9 - idx * 0.02, ttl_sec=7200, now=clock.time(),
+        )
+    rendered = ws.render_prompt(iid, clock.time())
+    check(
+        len(rendered) <= 700 and rendered.startswith(PROMPT_HEADER),
+        f"GlobalWorkspace.render_prompt укладывается в <=700 символов ({len(rendered)}) и содержит рамку планов",
+    )
+
+    # ------------------------------------------------------------------
+    # 3. Background Thought Stream: таймеры, сон, активный чат, бюджет, Repeats, устойчивость
+    # ------------------------------------------------------------------
+    mind, life, engine, store, clock, llm, search, uid, cid, iid = make_env(
+        datetime(2026, 11, 7, 14, 0, tzinfo=TZ)
+    )
+    # Таймеры инициализируются clock.time(), НЕ 0 — короткий тик НЕ шлёт smart-запросы
+    clock.advance(60)
+    res0 = engine.tick(clock.time())
+    await drain(mind)
+    check(
+        len(llm.calls) == 0 and res0["spawned"] == [],
+        "инициализация таймеров от clock.time(): короткий тик не вызывает smart-запросов",
+    )
+
+    # Ворота активного чата (1: mind.active, 2: waiters, 3: lock)
+    clock.advance(35 * 60)  # прошло > 30 мин (agi.thought_min)
+    mind.patch_conv(cid, last_bot_ts=clock.time() - 30)  # активный чат (< 150с)
+    engine.tick(clock.time())
+    await drain(mind)
+    check(len(llm.calls) == 0, "активный чат (mind.active) блокирует фоновую мысль")
+
+    mind.patch_conv(cid, last_bot_ts=clock.time() - 600)
+    mind.waiters[cid] = object()
+    engine.tick(clock.time())
+    await drain(mind)
+    mind.waiters.pop(cid, None)
+    check(len(llm.calls) == 0, "активный debounce (mind.waiters) блокирует фоновую мысль")
+
+    async with mind.lock(cid):
+        engine.tick(clock.time())
+        await drain(mind)
+    check(len(llm.calls) == 0, "занятый mind.lock(cid) блокирует фоновую мысль")
+
+    # Теперь чат неактивен -> фоновая мысль запускается и проверяет shared=0 для share_worthy & salience>=0.75
+    llm.bg_queue.append({
+        "thought": "Подумала про старые конденсаторы и шум кулеров в тихой комнате вечером.",
+        "salience": 0.84,
+        "share_worthy": True,
+        "workspace_note": "проверить конденсаторы и тихий кулер",
+        "goal_hint": "доделать блок питания",
+    })
+    engine.tick(clock.time())
+    await drain(mind)
+    bg_rows = store.all("SELECT * FROM thoughts WHERE instance_id=? AND kind='bg' ORDER BY id", iid)
+    check(
+        len(bg_rows) == 1
+        and bg_rows[0]["shared"] == 0
+        and "кулеров" in bg_rows[0]["text"],
+        "фоновая мысль проходит после куллдауна, ставит shared=0 и НЕ режется чат-гиммиками («кулеры»)",
+    )
+
+    # mark_thoughts_seen переводит shared=0 -> 2
+    marked = engine.mark_thoughts_seen(iid, [bg_rows[0]["id"]])
+    check(
+        marked == 1 and store.val("SELECT shared FROM thoughts WHERE id=?", bg_rows[0]["id"]) == 2,
+        "mark_thoughts_seen переводит shared=0 в shared=2",
+    )
+
+    # Анти-руминация через Repeats: дословный и почти-повтор (Jaccard >= 0.5) отклоняются без записи в БД
+    attempt_before = engine._last_attempt.get(iid, 0)
+    clock.advance(35 * 60)
+    llm.bg_queue.append({
+        "thought": "Снова подумала про старые конденсаторы и тихий шум кулеров в комнате вечером.",
+        "salience": 0.7,
+        "share_worthy": False,
+        "workspace_note": "",
+        "goal_hint": "",
+    })
+    dup_res = await engine.think_once(iid, trigger="tick", force=False)
+    check(
+        dup_res is None
+        and store.val("SELECT COUNT(*) FROM thoughts WHERE instance_id=? AND kind='bg'", iid) == 1
+        and engine._last_attempt[iid] > attempt_before
+        and engine._backoff_n[iid] == 1,
+        "Repeats анти-руминация отбрасывает почти-повтор (Jaccard>=0.5) без записи в БД и включает backoff",
+    )
+
+    # Устойчивость к "{}", битому JSON и исключению LLM + экспоненциальный backoff
+    llm.bg_queue.append("{}")
+    r_empty = await engine.think_once(iid, force=True)
+    llm.bg_queue.append("не валидный json вообще")
+    r_bad = await engine.think_once(iid, force=True)
+    llm.bg_queue.append(RuntimeError("timeout 504"))
+    r_err = await engine.think_once(iid, force=True)
+    check(
+        r_empty is None and r_bad is None and r_err is None and engine._backoff_n[iid] == 4,
+        "think_once безопасно переносит '{}', битый JSON и исключение модели с ростом backoff",
+    )
+
+    # Во время backoff tick() не спамит запросами
+    calls_before = len(llm.bg_calls)
+    clock.advance(60)  # меньше backoff
+    engine.tick(clock.time())
+    await drain(mind)
+    check(len(llm.bg_calls) == calls_before, "экспоненциальный backoff не даёт tick() спамить запросами")
+
+    # Почасовой бюджет по БД (agi.max_thoughts_hour = 2)
+    store.set_setting("agi.max_thoughts_hour", "2")
+    engine._backoff_n[iid] = 0
+    llm.bg_queue.append({
+        "thought": "Любопытно, успеет ли озеро схватиться льдом к концу этой недели.",
+        "salience": 0.6,
+        "share_worthy": False,
+    })
+    th2 = await engine.think_once(iid, force=False)
+    check(th2 is not None and th2["shared"] == 2, "вторая уникальная мысль за час принята (shared=2 при salience<0.75)")
+
+    # Теперь за последний час уже 2 bg-мысли -> 3-я заблокирована бюджетом!
+    llm.bg_queue.append({
+        "thought": "Надо бы разобрать коробку с резисторами на полке у стола.",
+        "salience": 0.65,
+        "share_worthy": False,
+    })
+    th3_blocked = await engine.think_once(iid, force=False)
+    check(th3_blocked is None, "почасовой бюджет по SQLite блокирует лишние фоновые мысли")
+
+    # force=True обходит почасовой бюджет (и сон)
+    th3_forced = await engine.think_once(iid, trigger="manual", force=True)
+    check(th3_forced is not None and th3_forced["trigger"] == "manual", "force=True обходит бюджет и куллдаун")
+
+    # Ворота сна: ночью (02:30) sim.asleep(iid) == True -> tick() и think_once(force=False) молчат
+    clock.t = datetime(2026, 11, 8, 2, 30, tzinfo=TZ).timestamp()
+    mind.sim.step(iid)
+    await drain(mind)  # сбрасываем фоновые задачи Colorist от скачка времени
+    check(mind.sim.asleep(iid), "в 02:30 симуляция действительно во сне")
+    store.set_setting("agi.max_thoughts_hour", "5")
+    engine._last_thought[iid] = clock.time() - 7200
+    bg_night_before = len(llm.bg_calls)
+    goal_night_before = len(llm.goal_calls)
+    res_night = engine.tick(clock.time())
+    await drain(mind)
+    th_night = await engine.think_once(iid, force=False)
+    check(
+        res_night["spawned"] == []
+        and len(llm.bg_calls) == bg_night_before
+        and len(llm.goal_calls) == goal_night_before
+        and th_night is None,
+        "ворота сна полностью блокируют фоновые мысли и пересмотр целей во время sleep",
+    )
+
+    # O(1) on_sim_event (significance >= 3) выставляет флаг без прямого спавна, а tick() днём запускает мысль
+    clock.t = datetime(2026, 11, 8, 12, 0, tzinfo=TZ).timestamp()
+    mind.sim.step(iid)
+    await drain(mind)
+    engine._last_thought[iid] = clock.time()  # обычный куллдаун НЕ вышел
+    engine._last_real_thought[iid] = clock.time() - 600
+    engine._last_goal_review[iid] = clock.time()
+    tasks_before = len(mind.tasks)
+    engine.on_sim_event(iid, {"id": 99, "kind": "forest_moose_live", "significance": 4, "text": "лось на опушке"})
+    check(
+        len(mind.tasks) == tasks_before and engine._urgent_thought.get(iid) is True,
+        "on_sim_event работает строго O(1) и не спавнит задачи напрямую",
+    )
+    llm.bg_queue.append({
+        "thought": "Лось так близко к опушке — редкость, хочется проверить запись с фотоловушки.",
+        "salience": 0.88,
+        "share_worthy": True,
+    })
+    engine.tick(clock.time())
+    await drain(mind)
+    ev_thought = store.one("SELECT * FROM thoughts WHERE instance_id=? AND kind='bg' ORDER BY id DESC LIMIT 1", iid)
+    check(
+        ev_thought is not None and ev_thought["trigger"] == "event" and ev_thought["shared"] == 0,
+        "tick() подхватывает флаг _urgent_thought и рождает мысль с trigger='event'",
+    )
+
+    # Защита _busy_inst от двойного спавна и спавн recall.backfill
+    engine._busy_inst.add(iid)
+    engine._last_thought[iid] = clock.time() - 7200
+    res_busy = engine.tick(clock.time())
+    engine._busy_inst.discard(iid)
+    check(("think", iid) not in res_busy["spawned"], "in-flight блокировка _busy_inst не допускает двойной спавн think")
+
+    bf_calls = []
+    async def fake_backfill(inst_id, limit=25):
+        bf_calls.append((inst_id, limit))
+        return 3
+    mind.recall.backfill = fake_backfill
+    engine._last_backfill[iid] = clock.time() - 700
+    res_bf = engine.tick(clock.time())
+    await drain(mind)
+    check(
+        ("backfill", iid) in res_bf["spawned"] and bf_calls == [(iid, 25)],
+        "tick() запускает recall.backfill(iid, limit=25) по расписанию через mind.spawn",
+    )
+
+    # Тумблеры agi.bg_thoughts=0 и agi.enabled=0
+    store.set_setting("agi.bg_thoughts", "0")
+    engine._last_thought[iid] = clock.time() - 7200
+    bg_off_before = len(llm.bg_calls)
+    engine.tick(clock.time())
+    await drain(mind)
+    check(len(llm.bg_calls) == bg_off_before, "тумблер agi.bg_thoughts=0 отключает фоновые мысли")
+    store.set_setting("agi.bg_thoughts", "1")
+    store.set_setting("agi.enabled", "0")
+    res_off = engine.tick(clock.time())
+    check(res_off["enabled"] is False and res_off["spawned"] == [], "рубильник agi.enabled=0 полностью останавливает тик когниции")
+    store.set_setting("agi.enabled", "1")
+
+    # ------------------------------------------------------------------
+    # 4. GoalManager: жизненный цикл, лимит 5 целей, авто-пауза 72ч, shared, cognition_bias, review & search
+    # ------------------------------------------------------------------
+    mind, life, engine, store, clock, llm, search, uid, cid, iid = make_env(
+        datetime(2026, 11, 7, 13, 0, tzinfo=TZ)
+    )
+    gm = engine.goals
+    t0 = clock.time()
+
+    # Сохраняем исходное состояние life, чтобы проверить отсутствие гонки / мутации
+    life_before = copy.deepcopy(store.get_state("instances", iid).get("life"))
+
+    g1 = gm.add(iid, "Собрать четвёртую фотоловушку", domain="project", priority=4,
+                bias_act="solder", bias_project="trap4", now=t0)
+    row_g1 = store.one("SELECT * FROM goals WHERE id=?", g1)
+    check(
+        row_g1["status"] == "active" and row_g1["shared"] == 1 and row_g1["notified_progress"] == 0.0,
+        "новая активная цель создаётся с shared=1 и notified_progress=0.0 (без спама)",
+    )
+
+    # Проверка cognition_bias без касания instances.state["life"]
+    st_inst = store.get_state("instances", iid)
+    cb = st_inst.get(COGNITION_BIAS_KEY) or {}
+    check(
+        st_inst.get("life") == life_before
+        and cb.get("goal_project") == "trap4"
+        and "solder" in (cb.get("goal_bias") or {})
+        and 0.5 <= cb["goal_bias"]["solder"]["mult"] <= 2.5
+        and abs(cb["goal_bias"]["solder"]["until"] - (t0 + 6 * 3600)) < 1.0,
+        "sync_sim_bias пишет только в instances.state['cognition_bias'] ([0.5..2.5], +6ч) и не трогает life",
+    )
+
+    # Запрещённое обязательное занятие (sleep/clean) не попадает в bias_act
+    g_forb = gm.add(iid, "Выспаться", domain="life", priority=2, bias_act="sleep", now=t0 + 1)
+    check(
+        "sleep" not in ((store.get_state("instances", iid).get(COGNITION_BIAS_KEY) or {}).get("goal_bias") or {}),
+        "обязательные занятия (sleep/clean) не попадают в goal_bias",
+    )
+
+    # Прогресс < 0.35 не сбрасывает shared; >= 0.35 сбрасывает shared=0
+    gm.set_status(iid, g1, "active", progress=0.2, now=t0 + 10)
+    check(store.val("SELECT shared FROM goals WHERE id=?", g1) == 1, "прогресс +0.20 (<0.35) оставляет shared=1")
+    gm.set_status(iid, g1, "active", progress=0.4, now=t0 + 20)
+    check(store.val("SELECT shared FROM goals WHERE id=?", g1) == 0, "прогресс +0.40 (>=0.35) ставит shared=0")
+    # Имитируем отправку инициативы (shared=1, notified_progress=0.4) и дальнейший прогресс
+    store.run("UPDATE goals SET shared=1, notified_progress=0.4 WHERE id=?", g1)
+    gm.set_status(iid, g1, "active", progress=0.6, now=t0 + 30)
+    check(store.val("SELECT shared FROM goals WHERE id=?", g1) == 1, "сдвиг +0.20 от notified_progress оставляет shared=1")
+    gm.set_status(iid, g1, "done", now=t0 + 40)
+    check(
+        store.val("SELECT shared FROM goals WHERE id=?", g1) == 0
+        and store.val("SELECT status FROM goals WHERE id=?", g1) == "done"
+        and store.val("SELECT progress FROM goals WHERE id=?", g1) == 1.0,
+        "завершение цели (status='done') ставит progress=1.0 и shared=0",
+    )
+
+    # on_activity_done двигает цель и по dict, и по str
+    g_act = gm.add(iid, "Дочитать главу по электронике", domain="project", priority=3,
+                   bias_act="study_el", bias_project="book_electronics", now=t0 + 50)
+    engine.on_activity_done(iid, {"id": "study_el", "project": "book_electronics"}, {})
+    p_after_dict = store.val("SELECT progress FROM goals WHERE id=?", g_act)
+    engine.on_activity_done(iid, "study_el", {})
+    p_after_str = store.val("SELECT progress FROM goals WHERE id=?", g_act)
+    check(
+        p_after_dict >= 0.19 and p_after_str > p_after_dict,
+        f"on_activity_done принимает и dict, и str и двигает прогресс ({p_after_dict:.2f} -> {p_after_str:.2f})",
+    )
+
+    # Жёсткий лимит <= 5 одновременно активных целей (добавление 6-й ставит на паузу самую слабую/старую)
+    gm.delete(iid, g_forb)
+    gm.delete(iid, g_act)
+    g_low = gm.add(iid, "Мелкая старая цель", priority=1, now=t0 + 100)
+    g_ids = [g_low]
+    for k in range(4):
+        g_ids.append(gm.add(iid, f"Важная цель {k}", priority=3 + (k % 2), now=t0 + 200 + k * 10))
+    check(len(gm.active(iid, limit=10)) == 5, "ровно 5 активных целей до лимита")
+    g_sixth = gm.add(iid, "Шестая свежая цель", priority=4, now=t0 + 300)
+    actives_after = gm.active(iid, limit=10)
+    check(
+        len(actives_after) == 5
+        and store.val("SELECT status FROM goals WHERE id=?", g_low) == "paused"
+        and any(x["id"] == g_sixth for x in actives_after),
+        "при добавлении 6-й активной цели самая низкоприоритетная старая ставится на паузу",
+    )
+
+    # Авто-пауза зависших целей (> 72ч без обновлений)
+    clock.t = t0 + 73 * 3600
+    gm.set_status(iid, g_sixth, "active", progress=0.1, now=clock.time())  # обновили недавно
+    paused_n = gm.auto_pause_stale(iid, clock.time())
+    actives_stale = gm.active(iid, limit=10)
+    check(
+        paused_n == 4 and len(actives_stale) == 1 and actives_stale[0]["id"] == g_sixth,
+        "auto_pause_stale ставит на паузу активные цели без обновлений > 72 ч",
+    )
+
+    # Удаление родительской цели при PRAGMA foreign_keys=ON не падает
+    g_child = gm.add(iid, "Подцель", parent_id=g_sixth, now=clock.time())
+    check(
+        gm.delete(iid, g_sixth) and store.val("SELECT parent_id FROM goals WHERE id=?", g_child) is None,
+        "GoalManager.delete FK-безопасно обнуляет parent_id дочерней цели",
+    )
+
+    # GoalManager.review() + поисковые шаги любопытства (offline / signal / max_search_day)
+    g_cur = gm.add(
+        iid, "Разобраться с датчиками влажности", domain="curiosity", priority=3,
+        steps=[
+            {"kind": "search", "query": "BME280 vs DHT22 точность на морозе", "done": False},
+            {"kind": "search", "query": "защита датчика температуры от конденсата", "done": False},
+        ],
+        now=clock.time(),
+    )
+    # 1) В офлайне (weather.offline == True) поиск НЕ выполняется
+    mind.sim.weather.offline = True
+    llm.goal_queue.append("{}")
+    rev_off = await gm.review(iid, clock.time())
+    check(
+        rev_off is not None and rev_off["searches"] == 0 and len(search.queries) == 0,
+        "GoalManager.review переносит '{}' и не ищет в офлайне",
+    )
+
+    # 2) В зоне без связи (lake -> signal == 'none') поиск НЕ выполняется
+    mind.sim.weather.offline = False
+    sim_st = mind.sim.get(iid)
+    sim_st["act"] = {"id": "traps", "name": "у озера", "start": clock.time() - 60, "end": clock.time() + 600,
+                     "place": "lake", "route": [["lake", clock.time() - 60, clock.time() + 600]], "ev": []}
+    mind.sim.save(iid, sim_st)
+    llm.goal_queue.append("{}")
+    rev_nosig = await gm.review(iid, clock.time())
+    check(rev_nosig["searches"] == 0 and len(search.queries) == 0, "нет связи (lake) — поиск любопытства не запускается")
+
+    # 3) Дома (room01 -> wifi), онлайн, лимит agi.max_search_day = 1 -> выполняется ровно 1 поиск!
+    store.set_setting("agi.max_search_day", "1")
+    sim_st["act"] = {"id": "idle", "name": "у окна", "start": clock.time() - 60, "end": clock.time() + 600,
+                     "place": "room01", "route": [["room01", clock.time() - 60, clock.time() + 600]], "ev": []}
+    mind.sim.save(iid, sim_st)
+    llm.goal_queue.append({
+        "add": [{"title": "Проверить ночное небо при ясном прогнозе", "domain": "life", "priority": 2, "bias_act": "stars"}],
+        "update": [{"id": g_child, "status": "paused"}],
+        "focus_project": "trap4",
+    })
+    rev_ok = await gm.review(iid, clock.time())
+    check(
+        rev_ok["added"] == 1
+        and rev_ok["updated"] == 1
+        and rev_ok["searches"] == 1
+        and len(search.queries) == 1
+        and any(it["slot"] == "curiosity" for it in engine.workspace.snapshot(iid, clock.time())),
+        "GoalManager.review применяет add/update, уважает agi.max_search_day=1 и пишет находку в GlobalWorkspace",
+    )
+
+    # Устойчивость GoalManager.review к кривым типам полей ("add": "oops", "update": 123)
+    llm.goal_queue.append({"add": "не список", "update": 123, "focus_project": ""})
+    rev_weird = await gm.review(iid, clock.time())
+    check(
+        rev_weird is not None and rev_weird["added"] == 0 and rev_weird["updated"] == 0,
+        "GoalManager.review устойчив к некорректным типам полей в JSON ответа",
+    )
+
+    # ------------------------------------------------------------------
+    # 5. Metacognition и BeliefStore: мысли диалога, post-debounce ошибки, ревизия и дедупликация убеждений
+    # ------------------------------------------------------------------
+    bs = engine.beliefs
+    mc = engine.metacog
+    now = clock.time()
+
+    # BeliefStore: строгий кламп [0.05, 0.98], нормализованная дедупликация, ревизия
+    b1 = bs.add_or_reinforce(iid, "social", "Он не любит длинные объяснения по ночам!", confidence=1.5, about_user_id=uid, now=now)
+    b1_dup = bs.add_or_reinforce(iid, "social", "он не любит длинные объяснения по ночам", confidence=0.6, about_user_id=uid, now=now + 5)
+    row_b1 = store.one("SELECT * FROM beliefs WHERE id=?", b1)
+    check(
+        b1 == b1_dup and row_b1["evidence"] == 2 and 0.05 <= row_b1["confidence"] <= 0.98,
+        "BeliefStore дедуплицирует нормализованные правила и клампит confidence в [0.05, 0.98]",
+    )
+
+    b_low = bs.add_or_reinforce(iid, "chess", "Не отдавать центр в дебюте", confidence=-0.5, now=now)
+    check(
+        store.val("SELECT confidence FROM beliefs WHERE id=?", b_low) == 0.05,
+        "BeliefStore клампит нижнюю границу confidence к 0.05",
+    )
+
+    # contradict с replacement_rule -> старое revised + replaced_by=new_id, новое active + replaced_by IS NULL
+    b1_new = bs.contradict(iid, b1, delta=0.2, replacement_rule="По ночам он предпочитает короткие реплики, кроме серьёзных тем", now=now + 10)
+    old_r = store.one("SELECT * FROM beliefs WHERE id=?", b1)
+    new_r = store.one("SELECT * FROM beliefs WHERE id=?", b1_new)
+    check(
+        b1_new != b1
+        and old_r["status"] == "revised" and old_r["replaced_by"] == b1_new
+        and new_r["status"] == "active" and new_r["replaced_by"] is None,
+        "BeliefStore.contradict(replacement_rule=...) чисто ставит status='revised' и replaced_by=new_id",
+    )
+
+    # set_confidence и top_for
+    check(
+        bs.set_confidence(iid, b_low, 0.77, now=now + 15)
+        and abs(store.val("SELECT confidence FROM beliefs WHERE id=?", b_low) - 0.77) < 1e-6,
+        "BeliefStore.set_confidence обновляет уверенность",
+    )
+    chess_top = bs.top_for(iid, domains=["chess"], limit=5)
+    check(len(chess_top) == 1 and chess_top[0]["id"] == b_low, "BeliefStore.top_for фильтрует по домену")
+
+    # Metacognition: record_dialogue_thought -> thoughts(kind='dialogue') + pending_expectation
+    rep_obj = SimpleNamespace(
+        thought="Думаю, он обрадуется идее сыграть партию.",
+        decision="reply",
+        confidence=0.88,
+        uncertainty="не уверена, свободен ли он сегодня",
+        expectation="он обрадуется и согласится сыграть в шахматы",
+    )
+    dtid = mc.record_dialogue_thought(iid, cid, rep_obj, now=now + 20)
+    t_row = store.one("SELECT * FROM thoughts WHERE id=?", dtid)
+    conv_st = store.get_state("convs", cid)
+    check(
+        t_row is not None and t_row["kind"] == "dialogue" and abs(t_row["confidence"] - 0.88) < 1e-6
+        and conv_st.get("pending_expectation", {}).get("text") == rep_obj.expectation,
+        "record_dialogue_thought сохраняет thoughts(kind='dialogue') и convs.state['pending_expectation']",
+    )
+
+    # evaluate_turn_outcome: высокая неожиданность (>=0.65) -> prediction_error + GlobalWorkspace + очистка pending_expectation
+    ev_high = mc.evaluate_turn_outcome(
+        iid, cid, ["нет, не хочу сегодня", "я вообще устал, отстань с шахматами"], now=now + 60
+    )
+    check(
+        ev_high is not None
+        and ev_high["surprise"] >= 0.65
+        and ev_high["error_id"] is not None
+        and store.get_state("convs", cid).get("pending_expectation") is None
+        and any(it["slot"] == "error" for it in engine.workspace.snapshot(iid, now + 60)),
+        f"evaluate_turn_outcome ловит высокую неожиданность ({ev_high['surprise']:.2f}), чистит ожидание и пишет ошибку в GlobalWorkspace",
+    )
+
+    # evaluate_turn_outcome: совпавшее ожидание -> без ошибки, pending_expectation очищен
+    mc.record_dialogue_thought(iid, cid, rep_obj, now=now + 100)
+    ev_low = mc.evaluate_turn_outcome(iid, cid, ["давай, с радостью сыграем в шахматы!"], now=now + 130)
+    check(
+        ev_low is not None and ev_low["surprise"] < 0.65 and ev_low["error_id"] is None
+        and store.get_state("convs", cid).get("pending_expectation") is None,
+        f"evaluate_turn_outcome не создаёт ложную ошибку при совпавшем ожидании ({ev_low['surprise']:.2f})",
+    )
+
+    # record_error с lesson_text и при повторных ошибках в одном домене
+    err_explicit = mc.record_error(
+        iid, "mc", expected="соберу дерево рядом", actual="крипер сорвал добычу",
+        surprise=0.75, lesson_text="В Minecraft перед рубкой проверять спину на криперов", now=now + 150,
+    )
+    lesson_id = store.val("SELECT lesson_id FROM prediction_errors WHERE id=?", err_explicit)
+    check(
+        lesson_id is not None and store.val("SELECT domain FROM beliefs WHERE id=?", lesson_id) == "mc",
+        "record_error с lesson_text создаёт убеждение и связывает lesson_id",
+    )
+    # Повторные ошибки в домене tricky без lesson_text -> авто-урок со 2-й ошибки
+    e_tr1 = mc.record_error(iid, "tricky", "удержу перевес", "башня упала", surprise=0.7, now=now + 160)
+    e_tr2 = mc.record_error(iid, "tricky", "быстро дострою", "перевернули в финале", surprise=0.8, now=now + 170)
+    check(
+        store.val("SELECT lesson_id FROM prediction_errors WHERE id=?", e_tr1) is None
+        and store.val("SELECT lesson_id FROM prediction_errors WHERE id=?", e_tr2) is not None,
+        "повторные ошибки предсказания в одном домене автоматически создают убеждение в BeliefStore",
+    )
+
+    # FK-безопасное удаление убеждения, на которое ссылаются prediction_errors.lesson_id и beliefs.replaced_by
+    check(
+        bs.delete(iid, lesson_id)
+        and store.val("SELECT lesson_id FROM prediction_errors WHERE id=?", err_explicit) is None,
+        "BeliefStore.delete FK-безопасно обнуляет prediction_errors.lesson_id",
+    )
+
+    # Структурные инварианты Audit для таблицы beliefs
+    bad_conf = store.val("SELECT COUNT(*) FROM beliefs WHERE confidence < 0 OR confidence > 1")
+    bad_active_rep = store.val("SELECT COUNT(*) FROM beliefs WHERE status='active' AND replaced_by IS NOT NULL")
+    bad_fk = store.val(
+        "SELECT COUNT(*) FROM beliefs b WHERE b.replaced_by IS NOT NULL "
+        "AND NOT EXISTS (SELECT 1 FROM beliefs b2 WHERE b2.id=b.replaced_by)"
+    )
+    active_norms = [
+        r["rule"].lower() for r in store.all("SELECT rule FROM beliefs WHERE instance_id=? AND status='active'", iid)
+    ]
+    check(
+        bad_conf == 0 and bad_active_rep == 0 and bad_fk == 0 and len(active_norms) == len(set(active_norms)),
+        "таблица beliefs проходит все структурные инварианты Audit",
+    )
+
+    # ------------------------------------------------------------------
+    # 6. FK-безопасность Identity.redeem() при наличии всех когнитивных таблиц
+    # ------------------------------------------------------------------
+    uid_alt = mind.ident.user_for("discord", "777", "ВторойАкк")
+    cid_alt = mind.ident.dm_conv(uid_alt)
+    iid_alt = mind.ident.instance_for(uid_alt)
+    t_r = clock.time()
+
+    # Заполняем все новые таблицы у второго инстанса + перекрёстную ссылку about_user_id в основном
+    engine.workspace.put(iid_alt, "thought", "t1", "мысль второго инстанса", 0.7, now=t_r)
+    gp = engine.goals.add(iid_alt, "Родительская цель", now=t_r)
+    engine.goals.add(iid_alt, "Дочерняя цель", parent_id=gp, now=t_r)
+    ba1 = engine.beliefs.add_or_reinforce(iid_alt, "social", "Старое правило", about_user_id=uid_alt, now=t_r)
+    engine.beliefs.contradict(iid_alt, ba1, replacement_rule="Новое правило", now=t_r + 1)
+    engine.metacog.record_error(iid_alt, "social", "ожидал А", "вышло Б", lesson_text="Урок второго", about_user_id=uid_alt, now=t_r + 2)
+    store.run(
+        "INSERT INTO thoughts(instance_id, conv_id, kind, trigger, text, salience, shared, ts) VALUES(?,?,?,?,?,?,?,?)",
+        iid_alt, cid_alt, "bg", "tick", "фоновая мысль второго", 0.5, 2, t_r,
+    )
+    store.run(
+        "INSERT INTO embeddings(src_table, src_id, instance_id, model, dim, vec, text_hash, ts) VALUES(?,?,?,?,?,?,?,?)",
+        "beliefs", ba1, iid_alt, "local:ngram256", 4, b"\x00" * 16, "abc", t_r,
+    )
+    # Убеждение в основном инстансе, ссылающееся на uid_alt
+    b_cross = engine.beliefs.add_or_reinforce(iid, "social", "Кросс-убеждение про второго пользователя", about_user_id=uid_alt, now=t_r)
+
+    code = mind.ident.new_link_code(uid)
+    redeemed_target = mind.ident.redeem(code, uid_alt)
+    check(
+        redeemed_target == uid
+        and store.val("SELECT COUNT(*) FROM instances WHERE id=?", iid_alt) == 0
+        and store.val("SELECT COUNT(*) FROM beliefs WHERE instance_id=?", iid_alt) == 0
+        and store.val("SELECT COUNT(*) FROM prediction_errors WHERE instance_id=?", iid_alt) == 0
+        and store.val("SELECT about_user_id FROM beliefs WHERE id=?", b_cross) == uid,
+        "Identity.redeem() FK-безопасно очищает старый инстанс и переносит beliefs.about_user_id на target",
+    )
+
+    # ------------------------------------------------------------------
+    # 7. CognitiveEngine.snapshot(iid)
+    # ------------------------------------------------------------------
+    snap = engine.snapshot(iid)
+    dumped = json.dumps(snap, ensure_ascii=False)
+    required_keys = {
+        "enabled", "workspace", "goals", "thoughts", "beliefs",
+        "prediction_errors", "toggles", "config", "bounds", "counters",
+    }
+    check(
+        required_keys.issubset(snap.keys())
+        and all(k in snap["toggles"] for k in AGI_TOGGLES)
+        and all(k in snap["config"] for k in MIND_CONFIG_BOUNDS)
+        and all(k in snap["bounds"] for k in MIND_CONFIG_BOUNDS)
+        and len(dumped) > 100,
+        "CognitiveEngine.snapshot(iid) возвращает полную JSON-сериализуемую сводку для Пульта и /mind",
+    )
+
+    print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
+    return all(ok)
+
+
+if __name__ == "__main__":
+    sys.exit(0 if asyncio.run(main()) else 1)
