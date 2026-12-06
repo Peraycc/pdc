@@ -82,6 +82,8 @@ AGI_GOAL_MIN = env_int("AGI_GOAL_MIN", 180)
 AGI_MAX_THOUGHTS_HOUR = env_int("AGI_MAX_THOUGHTS_HOUR", 3)
 AGI_MAX_SEARCH_DAY = env_int("AGI_MAX_SEARCH_DAY", 2)
 AGI_MC_MAX_STEPS = env_int("AGI_MC_MAX_STEPS", 6)
+AGI_STUDY_MIN = env_int("AGI_STUDY_MIN", 120)
+AGI_MAX_STUDY_DAY = env_int("AGI_MAX_STUDY_DAY", 3)
 
 # --- пульт (мини-приложение в Telegram) ---
 PANEL = env("PANEL", "1") == "1"

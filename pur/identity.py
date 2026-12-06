@@ -135,9 +135,45 @@ class Identity:
         self.store.run("UPDATE messages SET user_id=? WHERE user_id=?", target, user_id)
         self.store.run("UPDATE beliefs SET about_user_id=? WHERE about_user_id=?", target, user_id)
         old_inst = self.store.val("SELECT id FROM instances WHERE owner_id=?", user_id)
+        target_inst = self.instance_for(target, create=False)
+        for mm in self.store.all("SELECT * FROM mental_models WHERE user_id=?", user_id):
+            dest_inst = target_inst if (old_inst and mm["instance_id"] == old_inst and target_inst) else mm["instance_id"]
+            if old_inst and dest_inst == old_inst:
+                continue
+            existing = self.store.one(
+                "SELECT * FROM mental_models WHERE instance_id=? AND user_id=?",
+                dest_inst, target,
+            )
+            if existing is None:
+                self.store.run(
+                    "INSERT INTO mental_models("
+                    "instance_id, user_id, inferred_mood, mood_confidence, mood_ts, "
+                    "comm_style, current_needs, shared_context, trust_notes, updated"
+                    ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    dest_inst, target, mm["inferred_mood"], mm["mood_confidence"], mm["mood_ts"],
+                    mm["comm_style"], mm["current_needs"], mm["shared_context"], mm["trust_notes"], mm["updated"],
+                )
+            elif float(mm["updated"] or 0) > float(existing["updated"] or 0):
+                self.store.run(
+                    "UPDATE mental_models SET "
+                    "inferred_mood=?, mood_confidence=?, mood_ts=?, "
+                    "current_needs=CASE WHEN ?!='' THEN ? ELSE current_needs END, "
+                    "trust_notes=CASE WHEN ?!='' THEN ? ELSE trust_notes END, "
+                    "updated=? "
+                    "WHERE instance_id=? AND user_id=?",
+                    mm["inferred_mood"], mm["mood_confidence"], mm["mood_ts"],
+                    mm["current_needs"], mm["current_needs"],
+                    mm["trust_notes"], mm["trust_notes"],
+                    mm["updated"], dest_inst, target,
+                )
+            self.store.run(
+                "DELETE FROM mental_models WHERE instance_id=? AND user_id=?",
+                mm["instance_id"], user_id,
+            )
         if old_inst:
             for table in ("relations", "facts", "people", "diary", "events", "tasks", "loops",
-                          "prediction_errors", "thoughts", "workspace_items", "goals", "beliefs", "embeddings"):
+                          "prediction_errors", "thoughts", "workspace_items", "goals", "beliefs", "embeddings",
+                          "hypotheses", "concept_links", "concepts", "skills", "mental_models"):
                 self.store.run(f"DELETE FROM {table} WHERE instance_id=?", old_inst)
             self.store.run("DELETE FROM instances WHERE id=?", old_inst)
         self.store.run("DELETE FROM users WHERE id=?", user_id)

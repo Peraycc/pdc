@@ -17,6 +17,10 @@ AGI_TOGGLES: tuple[str, ...] = (
     "agi.embeddings",
     "agi.metacog",
     "agi.mc_autonomy",
+    "agi.learning",
+    "agi.skills",
+    "agi.tom",
+    "agi.reasoning",
 )
 
 MIND_CONFIG_BOUNDS: dict[str, tuple[int, int]] = {
@@ -25,6 +29,8 @@ MIND_CONFIG_BOUNDS: dict[str, tuple[int, int]] = {
     "agi.max_thoughts_hour": (0, 12),
     "agi.max_search_day": (0, 10),
     "agi.mc_max_steps": (1, 15),
+    "agi.study_min": (15, 720),
+    "agi.max_study_day": (0, 12),
 }
 
 _MIND_CONFIG_ATTRS: dict[str, str] = {
@@ -33,6 +39,8 @@ _MIND_CONFIG_ATTRS: dict[str, str] = {
     "agi.max_thoughts_hour": "AGI_MAX_THOUGHTS_HOUR",
     "agi.max_search_day": "AGI_MAX_SEARCH_DAY",
     "agi.mc_max_steps": "AGI_MC_MAX_STEPS",
+    "agi.study_min": "AGI_STUDY_MIN",
+    "agi.max_study_day": "AGI_MAX_STUDY_DAY",
 }
 
 COGNITION_BIAS_KEY: str = "cognition_bias"
@@ -252,3 +260,182 @@ class CognitiveEngineProto(Protocol):
     def on_activity_done(self, iid: int, act: str, st: dict[str, Any]) -> Any: ...
 
     def snapshot(self, iid: int) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class LearningEngineProto(Protocol):
+    def learn_concept(
+        self,
+        iid: int,
+        name: str,
+        summary: str = "",
+        domain: str = "general",
+        gaps: Sequence[str] | str | None = None,
+        source: str = "chat",
+        quality: int | None = None,
+        delta_mastery: float | None = None,
+        now: float | None = None,
+    ) -> int: ...
+
+    def record_correction(
+        self,
+        iid: int,
+        name: str,
+        misconception: str,
+        correction: str,
+        now: float | None = None,
+    ) -> int: ...
+
+    def link_concepts(
+        self,
+        iid: int,
+        src_name_or_id: str | int,
+        dst_name_or_id: str | int,
+        relation: str = "related",
+        note: str = "",
+        strength: float = 0.6,
+        now: float | None = None,
+    ) -> int | None: ...
+
+    def relevant(
+        self,
+        iid: int,
+        query: str,
+        limit: int = 4,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def render_prompt(
+        self,
+        iid: int,
+        query: str,
+        now: float | None = None,
+        max_chars: int = 420,
+    ) -> str: ...
+
+    async def study_step(
+        self,
+        iid: int,
+        mind: Any,
+        now: float | None = None,
+        topic: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any] | None: ...
+
+
+@runtime_checkable
+class SkillLibraryProto(Protocol):
+    def register(
+        self,
+        iid: int,
+        domain: str,
+        name: str,
+        trigger_text: str,
+        steps: Sequence[Any],
+        success: bool = True,
+        parent_skill_id: int | None = None,
+        now: float | None = None,
+    ) -> int: ...
+
+    def record_outcome(
+        self,
+        iid: int,
+        skill_id: int,
+        ok: bool,
+        improved_steps: Sequence[Any] | None = None,
+        now: float | None = None,
+    ) -> int: ...
+
+    def distill_from_trace(
+        self,
+        iid: int,
+        domain: str,
+        goal_text: str,
+        trace: list[dict[str, Any]],
+        ok: bool,
+        now: float | None = None,
+    ) -> int | None: ...
+
+    def match(
+        self,
+        iid: int,
+        query: str,
+        domain: str | None = None,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]: ...
+
+    def render_for_planner(
+        self,
+        iid: int,
+        query: str,
+        domain: str = "mc",
+        limit: int = 2,
+    ) -> str: ...
+
+
+@runtime_checkable
+class TheoryOfMindProto(Protocol):
+    def observe_user_messages(
+        self,
+        iid: int,
+        user_id: int,
+        texts: Sequence[str],
+        now: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def update_from_reflection(
+        self,
+        iid: int,
+        user_id: int,
+        data: dict[str, Any],
+        now: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def get(self, iid: int, user_id: int, now: float | None = None) -> dict[str, Any]: ...
+
+    def render_prompt(
+        self,
+        iid: int,
+        user_id: int,
+        now: float | None = None,
+        max_chars: int = 280,
+    ) -> str: ...
+
+
+@runtime_checkable
+class ReasoningEngineProto(Protocol):
+    def propose(
+        self,
+        iid: int,
+        domain: str,
+        statement: str,
+        prediction: str = "",
+        confidence: float = 0.5,
+        concept_id: int | None = None,
+        now: float | None = None,
+    ) -> int: ...
+
+    def evaluate(
+        self,
+        iid: int,
+        hyp_id: int,
+        confirmed: bool,
+        actual_note: str = "",
+        beliefs: Any = None,
+        metacog: Any = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    def find_analogies(
+        self,
+        iid: int,
+        query: str,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]: ...
+
+    def render_prompt(
+        self,
+        iid: int,
+        query: str,
+        max_chars: int = 260,
+    ) -> str: ...

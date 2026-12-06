@@ -15,9 +15,13 @@ from .contracts import (
     GlobalWorkspaceProto,
     GoalBiasEntry,
     GoalManagerProto,
+    LearningEngineProto,
     McGoalExecutorProto,
     MetacognitionProto,
+    ReasoningEngineProto,
     RecallProto,
+    SkillLibraryProto,
+    TheoryOfMindProto,
     clamp_mind_config,
     get_mind_config,
     is_agi_enabled,
@@ -27,8 +31,12 @@ if TYPE_CHECKING:
     from .beliefs import BeliefStore
     from .engine import CognitiveEngine
     from .goals import GoalManager
+    from .learning import LearningEngine
     from .mc_planner import McGoalExecutor
     from .metacog import Metacognition
+    from .reasoning import ReasoningEngine
+    from .skills_lib import SkillLibrary
+    from .tom import TheoryOfMind
     from .workspace import GlobalWorkspace
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -36,8 +44,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "CognitiveEngine": (".engine", "CognitiveEngine"),
     "GoalManager": (".goals", "GoalManager"),
     "GlobalWorkspace": (".workspace", "GlobalWorkspace"),
+    "LearningEngine": (".learning", "LearningEngine"),
     "McGoalExecutor": (".mc_planner", "McGoalExecutor"),
     "Metacognition": (".metacog", "Metacognition"),
+    "ReasoningEngine": (".reasoning", "ReasoningEngine"),
+    "SkillLibrary": (".skills_lib", "SkillLibrary"),
+    "TheoryOfMind": (".tom", "TheoryOfMind"),
 }
 
 
@@ -76,11 +88,19 @@ __all__ = [
     "GoalBiasEntry",
     "GoalManager",
     "GoalManagerProto",
+    "LearningEngine",
+    "LearningEngineProto",
     "McGoalExecutor",
     "McGoalExecutorProto",
     "Metacognition",
     "MetacognitionProto",
+    "ReasoningEngine",
+    "ReasoningEngineProto",
     "RecallProto",
+    "SkillLibrary",
+    "SkillLibraryProto",
+    "TheoryOfMind",
+    "TheoryOfMindProto",
     "clamp_mind_config",
     "get_mind_config",
     "is_agi_enabled",
