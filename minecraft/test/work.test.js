@@ -593,7 +593,94 @@ async function run () {
     }
     assert.strictEqual(cancelThrown, true)
     assert.strictEqual(closeCount, openCount, 'container MUST close in finally even on cancellation!')
+
+    // Explicit deposit of iron_pickaxe works when explicitly requested
+    bot.openContainer = origWithdraw
+    const expDep = await storage.depositItems(ctx, makeAct(), 'iron_pickaxe')
+    assert.strictEqual(expDep.ok, true)
+    assert.strictEqual(expDep.total, 1)
+    assert.ok(!bot.inventory.items().some((i) => i.name === 'iron_pickaxe'), 'explicitly named item should be deposited')
+
+    // inspectChest records contents cleanly
+    const insp = await storage.inspectChest(ctx, makeAct(), new Vec3(3, 1, 0))
+    assert.strictEqual(insp.ok, true)
+    assert.ok(insp.items.some((i) => i.name === 'iron_pickaxe' && i.count === 1))
+    assert.strictEqual(closeCount, openCount)
     console.log('ok   storage deposit/withdraw, essential loadout retention, memory sync & finally close')
+  }
+
+  // 11. Shelter (5x5 + door + interior torch), stairs, wall & placeTorchHere
+  {
+    const { fw, bot, ctx, makeAct } = makeTestEnv({ start: [0, 1, 0] })
+    for (let x = -6; x <= 6; x++) {
+      for (let z = -6; z <= 6; z++) fw.put(x, 0, z, 'stone')
+    }
+    bot.entity.yaw = 0 // facing -Z -> doorway at (0, 1, -2)
+    bot.give('cobblestone', 64)
+    bot.give('cobblestone', 64)
+    bot.give('oak_door', 1)
+    bot.give('torch', 4)
+
+    const sh = await build.buildShelter(ctx, makeAct(), { center: new Vec3(0, 1, 0) })
+    assert.strictEqual(sh.ok, true)
+    assert.strictEqual(sh.doorPlaced, true, 'shelter should place oak_door in doorway')
+    assert.strictEqual(sh.torchPlaced, true, 'shelter should place interior torch')
+    assert.strictEqual(fw.block(2, 1, 2).name, 'cobblestone', 'corner wall placed')
+    assert.strictEqual(fw.block(0, 4, 0).name, 'cobblestone', 'roof center sealed')
+    assert.strictEqual(fw.block(0, 1, -2).name, 'oak_door', 'door placed at front entry')
+
+    // Wall & stairs & placeTorchHere on clean ground
+    const bEnv = makeTestEnv({ start: [0, 1, 0] })
+    for (let x = -8; x <= 8; x++) for (let z = -8; z <= 8; z++) bEnv.fw.put(x, 0, z, 'stone')
+    bEnv.bot.give('oak_planks', 64)
+    bEnv.bot.give('torch', 2)
+
+    const wallRes = await build.buildWall(bEnv.ctx, bEnv.makeAct(), 3, 2, new Vec3(1, 0, 0))
+    assert.strictEqual(wallRes.ok, true)
+    assert.strictEqual(wallRes.placed, 6)
+
+    const stairRes = await build.buildStairs(bEnv.ctx, bEnv.makeAct(), 3, new Vec3(0, 0, 1))
+    assert.strictEqual(stairRes.ok, true)
+    assert.ok(stairRes.placed >= 3)
+
+    const torchRes = await build.placeTorchHere(bEnv.ctx, bEnv.makeAct())
+    assert.strictEqual(torchRes.ok, true)
+    console.log('ok   buildShelter (walls + roof + door + torch), buildWall, buildStairs & placeTorchHere')
+  }
+
+  // 12. mineSession lava stop & durability floor stop + wool shearing with shears
+  {
+    const { fw, bot, ctx, makeAct } = makeTestEnv({
+      start: [0, 16, 0],
+      background: (x, y, z) => (y < 20 ? 'stone' : 'air')
+    })
+    fw.put(0, 16, 0, 'air')
+    fw.put(0, 17, 0, 'air')
+    // Put lava pocket ahead at (0, 16, -3) so tunnel at z = -2 sees adjacent lava and stops safely!
+    fw.put(0, 16, -3, 'lava')
+    bot.entity.yaw = 0
+    bot.items = [{ name: 'iron_pickaxe', count: 1, maxDurability: 250, durabilityUsed: 0 }]
+
+    const mLava = await mine.mineSession(ctx, makeAct(), { targetOre: 'iron', count: 4, maxSteps: 10, returnToStart: false })
+    assert.strictEqual(mLava.reason, 'hazard_ahead', 'mineSession must stop immediately before lava')
+    assert.strictEqual(fw.block(0, 16, -2).name, 'stone', 'retaining wall before lava must stay intact')
+
+    // Shears on sheep in gatherResource('wool')
+    const sEnv = makeTestEnv({ start: [0, 1, 0] })
+    const sheepEnt = { id: 77, name: 'sheep', isValid: true, position: new Vec3(2, 1, 0) }
+    sEnv.bot.entities = { 77: sheepEnt }
+    sEnv.bot.items = [{ name: 'shears', count: 1, maxDurability: 238, durabilityUsed: 0 }]
+    let usedShears = false
+    sEnv.bot.useOn = async (ent) => {
+      assert.strictEqual(ent, sheepEnt)
+      usedShears = true
+      sEnv.bot.give('white_wool', 2)
+    }
+    const wShear = await gather.gatherResource(sEnv.ctx, sEnv.makeAct(), 'wool', 2)
+    assert.strictEqual(usedShears, true)
+    assert.strictEqual(wShear.ok, true)
+    assert.strictEqual(wShear.gathered, 2)
+    console.log('ok   mineSession lava wall safety & gatherWool with shears')
   }
 }
 

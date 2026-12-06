@@ -434,7 +434,6 @@ async function placeTorchHere (ctx, act, opts = {}) {
 
   const origin = bot.entity.position.floored()
   const candidates = [
-    origin,
     origin.offset(1, 0, 0),
     origin.offset(-1, 0, 0),
     origin.offset(0, 0, 1),
@@ -442,16 +441,14 @@ async function placeTorchHere (ctx, act, opts = {}) {
     origin.offset(1, 1, 0),
     origin.offset(-1, 1, 0),
     origin.offset(0, 1, 1),
-    origin.offset(0, 1, -1)
+    origin.offset(0, 1, -1),
+    origin
   ]
 
   for (const pos of candidates) {
     act?.check?.()
     if (!isReplaceable(bot.blockAt(pos, false))) continue
-    const res = await placeBlockAt(ctx, act, pos, torchItem.name, {
-      ...opts,
-      allowOverlap: true
-    })
+    const res = await placeBlockAt(ctx, act, pos, torchItem.name, opts)
     if (res.ok) return { ok: true, pos }
   }
 
