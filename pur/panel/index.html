@@ -88,9 +88,14 @@ main{padding:12px 12px 0;max-width:720px;margin:0 auto}
 .msg{max-width:84%;padding:8px 11px;border-radius:14px;background:var(--bg2);white-space:pre-wrap;word-wrap:break-word;font-size:14px}
 .msg.me{align-self:flex-end;background:var(--soft)}
 .msg .m{display:block;font-size:11px;color:var(--hint);margin-top:3px}
-.seg{display:flex;background:var(--bg2);border-radius:10px;padding:3px;gap:2px;margin-bottom:12px;overflow-x:auto}
-.seg button{flex:1;padding:7px 10px;border-radius:8px;font-size:13px;color:var(--hint);white-space:nowrap}
+.seg{display:flex;background:var(--bg2);border-radius:10px;padding:3px;gap:2px;margin-bottom:12px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+.seg::-webkit-scrollbar{display:none}
+.seg button{flex:1 0 auto;padding:7px 9px;border-radius:8px;font-size:13px;color:var(--hint);white-space:nowrap}
 .seg button.on{background:var(--card);color:var(--text);font-weight:600}
+@media (max-width:480px){
+  .seg.seg-wrap{flex-wrap:wrap;overflow-x:visible}
+  .seg.seg-wrap button{flex:1 1 calc(33.33% - 4px);padding:6px 5px;font-size:12px;text-align:center}
+}
 nav{position:fixed;left:0;right:0;bottom:0;z-index:6;background:var(--bg);border-top:1px solid var(--line);display:flex;padding:5px 2px calc(5px + env(safe-area-inset-bottom));scrollbar-width:none}
 nav::-webkit-scrollbar{display:none}
 nav button{flex:1 1 0;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:10px;line-height:1.15;color:var(--hint);padding:4px 1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -235,7 +240,7 @@ async function renderShe() {
       <span class="pill">убеждений: ${s.mind.active_beliefs}</span>
       <span class="pill"><span class="dot ${rb[0]}"></span>${esc(rb[1])}</span>
     </div>
-    ${s.mind.last_thought ? `<div class="thought">${esc(s.mind.last_thought)}<div class="muted small" style="margin-top:4px">${s.mind.last_thought_kind === "bg" ? "фоновая мысль" : "мысль в диалоге"}${s.mind.last_thought_ts ? " · " + esc(s.mind.last_thought_ts) : ""}</div></div>` : '<div class="muted small">мыслей пока нет</div>'}
+    ${s.mind.last_thought ? `<div class="thought">${esc(s.mind.last_thought)}<div class="muted small" style="margin-top:4px">${s.mind.last_thought_kind === "bg" ? "фоновая мысль" : s.mind.last_thought_kind === "study" ? "учебная сессия" : "мысль в диалоге"}${s.mind.last_thought_ts ? " · " + esc(s.mind.last_thought_ts) : ""}</div></div>` : '<div class="muted small">мыслей пока нет</div>'}
   </div>`;
   })() : ""}
   <div class="card">
@@ -271,7 +276,7 @@ async function renderShe() {
 }
 
 // ---------- Разум ----------
-const SLOT_RU = { thought: "мысль", goal: "цель", error: "неожиданность", prediction_error: "неожиданность", uncertainty: "сомнение", curiosity: "интерес", plan: "план", mc: "майнкрафт", mc_plan: "майнкрафт", mood: "настроение" };
+const SLOT_RU = { thought: "мысль", goal: "цель", error: "неожиданность", prediction_error: "неожиданность", uncertainty: "сомнение", curiosity: "интерес", plan: "план", mc: "майнкрафт", mc_plan: "майнкрафт", mood: "настроение", study: "учёба", skill: "навык", tom: "собеседник", hypothesis: "гипотеза" };
 const TOGGLE_META = [
   ["agi.enabled", "Разум (главный рубильник)", "включает или ставит на паузу весь когнитивный слой"],
   ["agi.bg_thoughts", "Фоновые мысли", "внутренний поток размышлений вне чата и сна"],
@@ -279,6 +284,10 @@ const TOGGLE_META = [
   ["agi.embeddings", "Векторная память", "гибридный поиск FTS5 + эмбеддинги"],
   ["agi.metacog", "Метакогниция", "уверенность, ожидания и ошибки предсказания"],
   ["agi.mc_autonomy", "Автономность Minecraft", "многошаговый планировщик в игре"],
+  ["agi.learning", "Обучение SM-2", "интервальное повторение, граф понятий и самообучение"],
+  ["agi.skills", "Навыки-рецепты", "библиотека процедурных приёмов и версионирование"],
+  ["agi.tom", "Модель людей (ToM)", "настроение, стиль общения и потребности собеседников"],
+  ["agi.reasoning", "Гипотезы/аналогии", "проверяемые гипотезы и кросс-доменные аналогии"],
 ];
 const CFG_META = [
   ["agi.thought_min", "Интервал фоновых мыслей", "мин"],
@@ -286,16 +295,40 @@ const CFG_META = [
   ["agi.max_thoughts_hour", "Макс. фоновых мыслей в час", "шт/ч"],
   ["agi.max_search_day", "Макс. поисков любопытства в день", "шт/д"],
   ["agi.mc_max_steps", "Макс. шагов плана Minecraft", "шагов"],
+  ["agi.study_min", "Интервал учёбы (мин)", "мин"],
+  ["agi.max_study_day", "Учёба/день", "шт/д"],
 ];
 const GDOMAIN = { life: "Жизнь", social: "Общение", curiosity: "Любопытство", project: "Проект", mc: "Minecraft", chess: "Шахматы", tricky: "Tricky Towers" };
 const GSTATUS = { active: "активна", paused: "пауза", done: "готово", abandoned: "снята" };
 const BDOMAIN = { social: "Общение", self: "О себе", world: "Мир", chess: "Шахматы", tricky: "Tricky Towers", mc: "Minecraft", general: "Общее" };
 const BSTATUS = { active: "активно", revised: "пересмотрено", archived: "архив" };
+const CDOMAIN = { general: "Общее", tech: "Техника", science: "Наука", project: "Проект", life: "Жизнь", social: "Общение", mc: "Minecraft", chess: "Шахматы", tricky: "Tricky Towers", curiosity: "Любопытство" };
+const REL_RU = { requires: "требует", analogous: "аналогия", causes: "вызывает", contradicts: "противоречит", part_of: "часть", related: "связано" };
+const HSTATUS = { open: "открыта", confirmed: "подтверждена", refuted: "опровергнута", expired: "истекла" };
+const TOM_MOOD = { neutral: "нейтрально", tired: "устал", stressed: "в стрессе", sad: "грустит", excited: "подъём", playful: "игривый", calm: "спокоен" };
 const SHARED_RU = { 0: "можно рассказать", 1: "рассказала", 2: "внутренняя" };
+function fmtSkillStep(step) {
+  if (typeof step === "string") return step;
+  if (step && typeof step === "object") {
+    const sk = step.skill || step.action || step.cmd || "";
+    const params = step.params && typeof step.params === "object" ? Object.entries(step.params).slice(0, 3).map(([k, v]) => `${k}=${v}`).join(", ") : "";
+    if (sk) return params ? `${sk}(${params})` : sk;
+    if (step.summary || step.text) return String(step.summary || step.text);
+    return JSON.stringify(step);
+  }
+  return String(step ?? "");
+}
 
 async function renderMind() {
   const m = await api("mind");
-  const segs = [["workspace", "Рабочая память"], ["goals", "Цели"], ["thoughts", "Поток мыслей"], ["beliefs", "Убеждения"]];
+  const segs = [
+    ["workspace", "Рабочая память"],
+    ["learning", "Обучение"],
+    ["skills", "Навыки и Люди"],
+    ["goals", "Цели"],
+    ["thoughts", "Поток мыслей"],
+    ["beliefs", "Убеждения"],
+  ];
   const cnt = m.counters || {};
   let body = "";
 
@@ -366,6 +399,152 @@ async function renderMind() {
     </div>`;
   }
 
+  if (mindSeg === "learning") {
+    const ls = m.learning_stats || {};
+    const concepts = m.concepts || [];
+    const hyps = m.hypotheses || [];
+    const avgPct = Math.round((ls.avg_mastery || 0) * 100);
+    body = `
+    <div class="card stack">
+      <div class="row between wrap" style="gap:6px">
+        <div class="row wrap" style="gap:6px">
+          <span class="pill">понятий: ${ls.total || 0}</span>
+          <span class="pill"><span class="dot ${(ls.due || 0) > 0 ? "warn" : "ok"}"></span>к повтору: ${ls.due || 0}</span>
+          <span class="pill">сред. владение: ${avgPct}%</span>
+          ${ls.links ? `<span class="pill">связей: ${ls.links}</span>` : ""}
+        </div>
+        <span class="muted small">сегодня: ${ls.studied_today || 0}</span>
+      </div>
+      <div class="row" style="gap:6px">
+        <input id="studyTopic" placeholder="Тема для изучения (пусто — выберет сама)">
+        <button class="btn sm" id="studyNow" style="flex:none">Учиться сейчас</button>
+      </div>
+    </div>
+    <div class="card stack">
+      <h2>Добавить тему</h2>
+      <input id="cname" placeholder="Название понятия (например: Эффект Доплера)">
+      <input id="csum" placeholder="Краткое понимание (необязательно)">
+      <input id="cgap" placeholder="Открытый пробел / вопрос (необязательно)">
+      <div class="row">
+        <select id="cdom" style="flex:1">${Object.entries(CDOMAIN).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+        <button class="btn" id="addConcept">Добавить тему</button>
+      </div>
+    </div>
+    ${concepts.length ? concepts.map(c => {
+      const eff = c.effective_mastery != null ? c.effective_mastery : (c.mastery || 0);
+      const pct = Math.round(eff * 100);
+      const mColor = pct >= 72 ? "var(--ok)" : pct >= 40 ? "var(--accent)" : "var(--danger)";
+      const reviewTag = c.due
+        ? '<span class="tag warn">пора повторить</span>'
+        : (c.review_in_h != null ? `<span class="tag ok">повтор через ${c.review_in_h < 1 ? "&lt;1" : (c.review_in_h < 10 ? c.review_in_h : Math.round(c.review_in_h))}ч</span>` : "");
+      return `<div class="card stack">
+        <div class="row between" style="align-items:flex-start;gap:8px">
+          <div class="grow">
+            <div style="font-weight:600">${esc(c.name)}</div>
+            <div class="row wrap" style="gap:5px;margin-top:5px">
+              <span class="tag">${esc(CDOMAIN[c.domain] || c.domain)}</span>
+              ${reviewTag}
+              <span class="tag">повт. ${c.reps || 0}${c.lapses ? " · сб. " + c.lapses : ""}</span>
+            </div>
+          </div>
+          <button class="x" data-cdel="${c.id}" aria-label="Удалить">✕</button>
+        </div>
+        <div>
+          <div class="row between small muted"><span>владение (SM-2)</span><span>${pct}%${c.last_studied_str ? " · " + esc(c.last_studied_str) : ""}</span></div>
+          ${meter(eff, 1, mColor)}
+        </div>
+        ${c.summary ? `<p class="small" style="margin:0">${esc(c.summary)}</p>` : ""}
+        ${c.gaps && c.gaps.length ? `<div><div class="muted small">открытые пробелы:</div><ul class="list" style="margin-top:4px">${c.gaps.map(g => `<li style="padding:4px 0"><span class="tag bad">?</span><span class="grow small">${esc(g)}</span></li>`).join("")}</ul></div>` : ""}
+        ${c.neighbors && c.neighbors.length ? `<div class="row wrap" style="gap:5px"><span class="muted small">связи:</span>${c.neighbors.map(nb => `<span class="tag">${esc(REL_RU[nb.relation] || nb.relation)} → ${esc(nb.name)}</span>`).join("")}</div>` : ""}
+      </div>`;
+    }).join("") : '<div class="empty">изученных понятий пока нет</div>'}
+    <div class="card">
+      <h2>Гипотезы (${hyps.length})</h2>
+      <ul class="list">${hyps.map(h => {
+        const hpct = Math.round((h.confidence || 0) * 100);
+        const stCls = h.status === "confirmed" ? "ok" : h.status === "refuted" ? "bad" : h.status === "open" ? "warn" : "";
+        const barCol = h.status === "confirmed" ? "var(--ok)" : h.status === "refuted" ? "var(--danger)" : "var(--accent)";
+        return `<li><div class="grow">
+          <div class="row wrap" style="gap:5px">
+            <span class="tag ${stCls}">${esc(HSTATUS[h.status] || h.status)}</span>
+            <span class="tag">${esc(BDOMAIN[h.domain] || CDOMAIN[h.domain] || h.domain)}</span>
+            <span class="tag">за ${h.evidence_for || 0} / против ${h.evidence_against || 0}</span>
+            <span class="muted small">${hpct}%</span>
+          </div>
+          <div style="margin-top:5px;font-weight:500">${esc(h.statement)}</div>
+          ${h.prediction ? `<div class="muted small" style="margin-top:3px">прогноз: ${esc(h.prediction)}</div>` : ""}
+          ${meter(h.confidence || 0, 1, barCol)}
+          <div class="row wrap" style="gap:6px;margin-top:6px">
+            <button class="btn sec sm" data-heval="${h.id}" data-ok="1">Подтвердить</button>
+            <button class="btn ghost sm" data-heval="${h.id}" data-ok="0">Опровергнуть</button>
+            <button class="btn danger sm" data-hdel="${h.id}">Удалить</button>
+          </div>
+        </div></li>`;
+      }).join("") || '<li class="empty">гипотез пока нет</li>'}</ul>
+    </div>`;
+  }
+
+  if (mindSeg === "skills") {
+    const skills = m.skills || [];
+    const models = m.mental_models || [];
+    body = `
+    <div class="card">
+      <h2>Процедурные навыки (${skills.length})</h2>
+      <ul class="list">${skills.map(sk => {
+        const mpct = Math.round((sk.mastery || 0) * 100);
+        const barCol = mpct >= 70 ? "var(--ok)" : mpct >= 40 ? "var(--accent)" : "var(--danger)";
+        const steps = Array.isArray(sk.steps) ? sk.steps : [];
+        return `<li><div class="grow">
+          <div class="row between" style="align-items:flex-start;gap:6px">
+            <div style="font-weight:600">${esc(sk.name)}</div>
+            <button class="x" data-skdel="${sk.id}" aria-label="Удалить">✕</button>
+          </div>
+          <div class="row wrap" style="gap:5px;margin-top:4px">
+            <span class="tag">${esc(CDOMAIN[sk.domain] || sk.domain)}</span>
+            <span class="tag warn">v${sk.version || 1}</span>
+            ${sk.status && sk.status !== "active" ? `<span class="tag">${esc(sk.status === "superseded" ? "заменён" : sk.status)}</span>` : ""}
+            <span class="tag ${(sk.success_count || 0) >= (sk.fail_count || 0) ? "ok" : "bad"}">успех ${sk.success_count || 0} / провал ${sk.fail_count || 0}</span>
+            <span class="muted small">${mpct}%</span>
+          </div>
+          ${meter(sk.mastery || 0, 1, barCol)}
+          ${sk.trigger_text ? `<div class="muted small">триггер: ${esc(sk.trigger_text)}</div>` : ""}
+          ${steps.length ? `<div class="small" style="margin-top:4px">${steps.slice(0, 5).map((st, idx) => `<div class="muted small">${idx + 1}. ${esc(fmtSkillStep(st))}</div>`).join("")}${steps.length > 5 ? `<div class="muted small">… ещё ${steps.length - 5}</div>` : ""}</div>` : ""}
+        </div></li>`;
+      }).join("") || '<li class="empty">процедурных навыков пока нет</li>'}</ul>
+    </div>
+    <div class="card">
+      <h2>Модель людей (Theory of Mind) (${models.length})</h2>
+      <ul class="list">${models.map(mm => {
+        const mood = mm.inferred_mood || "neutral";
+        const conf = mm.mood_confidence != null ? mm.mood_confidence : 0.3;
+        const cpct = Math.round(conf * 100);
+        const mCls = (mood === "stressed" || mood === "sad") ? "bad" : (mood === "excited" || mood === "calm") ? "ok" : (mood === "neutral" ? "" : "warn");
+        const st = mm.comm_style || {};
+        const traits = [];
+        if (st.prefers_short) traits.push("любит коротко");
+        if (st.avg_len) traits.push(`ср. длина ${Math.round(st.avg_len)}`);
+        if (st.msg_count) traits.push(`сообщ. ${st.msg_count}`);
+        if ((st.emoji_rate || 0) >= 0.25) traits.push(`эмодзи ${Math.round(st.emoji_rate * 100)}%`);
+        if ((st.humor_rate || 0) >= 0.25) traits.push(`юмор ${Math.round(st.humor_rate * 100)}%`);
+        if ((st.question_rate || 0) >= 0.25) traits.push(`вопросы ${Math.round(st.question_rate * 100)}%`);
+        const styleNotes = Array.isArray(st.style_notes) ? st.style_notes : [];
+        const ctx = Array.isArray(mm.shared_context) ? mm.shared_context : [];
+        return `<li><div class="grow">
+          <div class="row between wrap" style="gap:6px">
+            <div><b>${esc(mm.name || ("Пользователь #" + mm.user_id))}</b> <span class="muted small">#${mm.user_id}</span></div>
+            <span class="tag ${mCls}">${esc(TOM_MOOD[mood] || mood)} · ${cpct}%</span>
+          </div>
+          ${meter(conf, 1, mood === "neutral" ? "var(--hint)" : (mCls === "bad" ? "var(--danger)" : mCls === "ok" ? "var(--ok)" : "var(--accent)"))}
+          ${mm.current_needs ? `<div class="small" style="margin-top:4px"><span class="muted">потребности:</span> ${esc(mm.current_needs)}</div>` : ""}
+          ${traits.length ? `<div class="row wrap" style="gap:5px;margin-top:5px">${traits.map(t => `<span class="tag">${esc(t)}</span>`).join("")}</div>` : ""}
+          ${styleNotes.length ? `<div class="muted small" style="margin-top:4px">стиль: ${styleNotes.map(esc).join(" · ")}</div>` : ""}
+          ${ctx.length ? `<div class="row wrap" style="gap:5px;margin-top:5px"><span class="muted small">общий контекст:</span>${ctx.map(x => `<span class="tag">${esc(x)}</span>`).join("")}</div>` : ""}
+          ${mm.trust_notes ? `<div class="muted small" style="margin-top:4px">доверие: ${esc(mm.trust_notes)}</div>` : ""}
+        </div></li>`;
+      }).join("") || '<li class="empty">моделей собеседников пока нет</li>'}</ul>
+    </div>`;
+  }
+
   if (mindSeg === "goals") {
     const goals = m.goals || [];
     body = `
@@ -418,18 +597,20 @@ async function renderMind() {
     const list = thoughtFilter === "all" ? allTh : allTh.filter(x => x.kind === thoughtFilter);
     body = `
     <div class="card row between wrap" style="gap:8px">
-      <div class="row" style="gap:6px">
-        ${[["all", "Все"], ["bg", "Фон"], ["dialogue", "Диалог"]].map(([k, lbl]) =>
+      <div class="row wrap" style="gap:6px">
+        ${[["all", "Все"], ["bg", "Фон"], ["dialogue", "Диалог"], ["study", "Учёба"]].map(([k, lbl]) =>
           `<button class="btn ${thoughtFilter === k ? "sec" : "ghost"} sm" data-thf="${k}">${lbl}</button>`).join("")}
       </div>
       <button class="btn sm" id="thinkNow" ${m.available ? "" : "disabled"}>Подумать сейчас</button>
     </div>
     ${list.length ? list.map(th => {
       const sal = Math.round((th.salience || 0) * 100);
+      const thBadgeCls = th.kind === "bg" ? "warn" : th.kind === "study" ? "ok" : "";
+      const thBadgeLbl = th.kind === "bg" ? "фон" : th.kind === "study" ? "учёба" : "диалог";
       return `<div class="card stack">
         <div class="row wrap between" style="gap:6px">
           <div class="row wrap" style="gap:5px">
-            <span class="tag ${th.kind === "bg" ? "warn" : ""}">${th.kind === "bg" ? "фон" : "диалог"}</span>
+            <span class="tag ${thBadgeCls}">${thBadgeLbl}</span>
             ${th.trigger ? `<span class="tag">${esc(th.trigger)}</span>` : ""}
             <span class="tag">важн. ${sal}%</span>
             <span class="tag ${th.shared === 0 ? "ok" : ""}">${esc(SHARED_RU[th.shared] ?? String(th.shared))}</span>
@@ -480,8 +661,61 @@ async function renderMind() {
     </div>`).join("") : '<div class="empty">убеждений и уроков пока нет</div>'}`;
   }
 
-  view.innerHTML = `<div class="seg">${segs.map(([k, t]) => `<button data-mseg="${k}" class="${mindSeg === k ? "on" : ""}">${t}</button>`).join("")}</div>${body}`;
+  view.innerHTML = `<div class="seg seg-wrap">${segs.map(([k, t]) => `<button data-mseg="${k}" class="${mindSeg === k ? "on" : ""}">${t}</button>`).join("")}</div>${body}`;
   view.querySelectorAll("[data-mseg]").forEach(b => b.onclick = () => { mindSeg = b.dataset.mseg; renderMind(); });
+
+  const sn = $("#studyNow");
+  if (sn) sn.onclick = async () => {
+    const topic = ($("#studyTopic") && $("#studyTopic").value || "").trim();
+    sn.disabled = true; sn.textContent = "Учится…";
+    try {
+      const r = await api("study_now", topic ? { topic } : {});
+      const nm = r.result && r.result.name ? r.result.name : "тема";
+      const mp = r.result && r.result.mastery != null ? ` (${Math.round(r.result.mastery * 100)}%)` : "";
+      toast("Изучила: " + nm + mp);
+    } catch (e) { toast("Ошибка: " + e.message); }
+    finally { renderMind(); }
+  };
+
+  const ac = $("#addConcept");
+  if (ac) ac.onclick = async () => {
+    const name = ($("#cname") && $("#cname").value || "").trim();
+    if (!name) return toast("Введи название темы");
+    await act("concept_add", {
+      name,
+      domain: $("#cdom") ? $("#cdom").value : "general",
+      summary: ($("#csum") && $("#csum").value || "").trim(),
+      gap: ($("#cgap") && $("#cgap").value || "").trim(),
+    }, "Тема добавлена");
+    renderMind();
+  };
+
+  view.querySelectorAll("[data-cdel]").forEach(b => b.onclick = async () => {
+    if (!(await confirmSheet("Удалить это понятие и его связи?", "Удалить"))) return;
+    await act("concept_delete", { id: +b.dataset.cdel }, "Понятие удалено");
+    renderMind();
+  });
+
+  view.querySelectorAll("[data-skdel]").forEach(b => b.onclick = async () => {
+    if (!(await confirmSheet("Удалить этот процедурный навык?", "Удалить"))) return;
+    await act("skill_delete", { id: +b.dataset.skdel }, "Навык удалён");
+    renderMind();
+  });
+
+  view.querySelectorAll("[data-heval]").forEach(b => b.onclick = async () => {
+    const confirmed = b.dataset.ok === "1";
+    const r = await act("hypothesis_eval", { id: +b.dataset.heval, confirmed });
+    if (r.promoted_belief_id) toast("Гипотеза подтверждена → добавлена в убеждения");
+    else if (r.prediction_error_id) toast("Гипотеза опровергнута → записана ошибка предсказания");
+    else toast(confirmed ? "Довод «за» учтён" : "Довод «против» учтён");
+    renderMind();
+  });
+
+  view.querySelectorAll("[data-hdel]").forEach(b => b.onclick = async () => {
+    if (!(await confirmSheet("Удалить эту гипотезу?", "Удалить"))) return;
+    await act("hypothesis_delete", { id: +b.dataset.hdel }, "Гипотеза удалена");
+    renderMind();
+  });
 
   const tn = $("#thinkNow");
   if (tn) tn.onclick = async () => {
@@ -736,7 +970,7 @@ async function renderMemory() {
       if (r.diagnostics) updateDiag(r.diagnostics);
       $("#rres").innerHTML = `<div class="card"><h2>Факты</h2><ul class="list">${(r.facts || []).map(f => `<li><span class="tag">${esc(FKIND[f.kind] || f.kind || "")}</span><span class="grow">${esc(f.text)}</span>${viaBadge(f)}</li>`).join("") || '<li class="empty">—</li>'}</ul></div>
         <div class="card"><h2>Убеждения</h2><ul class="list">${(r.beliefs || []).map(b => `<li><span class="tag">${esc(BDOMAIN[b.domain] || b.domain || "")}</span><div class="grow">${esc(b.rule || b.text)}<div class="muted small">уверенность ${Math.round((b.confidence || 0) * 100)}%</div></div>${viaBadge(b)}</li>`).join("") || '<li class="empty">—</li>'}</ul></div>
-        <div class="card"><h2>Мысли</h2><ul class="list">${(r.thoughts || []).map(t => `<li><span class="tag ${t.kind === "bg" ? "warn" : ""}">${t.kind === "bg" ? "фон" : "диалог"}</span><div class="grow">${esc(t.text)}<div class="muted small">${esc(t.ts || "")}</div></div>${viaBadge(t)}</li>`).join("") || '<li class="empty">—</li>'}</ul></div>
+        <div class="card"><h2>Мысли</h2><ul class="list">${(r.thoughts || []).map(t => `<li><span class="tag ${t.kind === "bg" ? "warn" : t.kind === "study" ? "ok" : ""}">${t.kind === "bg" ? "фон" : t.kind === "study" ? "учёба" : "диалог"}</span><div class="grow">${esc(t.text)}<div class="muted small">${esc(t.ts || "")}</div></div>${viaBadge(t)}</li>`).join("") || '<li class="empty">—</li>'}</ul></div>
         <div class="card"><h2>Из разговоров</h2><ul class="list">${(r.messages || []).map(x => `<li><div class="grow">${x.role === "assistant" ? "она" : "ты"}: ${esc(x.text)}<div class="muted small">${esc(x.ts)}</div></div>${viaBadge(x)}</li>`).join("") || '<li class="empty">—</li>'}</ul></div>
         <div class="card"><h2>Из её жизни</h2><ul class="list">${(r.events || []).map(x => `<li><div class="grow">${esc(x.text)}<div class="muted small">${esc(x.ts)}</div></div>${viaBadge(x)}</li>`).join("") || '<li class="empty">—</li>'}</ul></div>
         ${(r.diary && r.diary.length) ? `<div class="card"><h2>Дневник</h2><ul class="list">${r.diary.map(d => `<li><div class="grow"><span class="tag">${esc(d.day)}${d.kind === "episode" ? " · итог" : ""}</span> ${esc(d.text)}</div>${viaBadge(d)}</li>`).join("")}</ul></div>` : ""}`;

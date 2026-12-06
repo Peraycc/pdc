@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, urlparse
 from aiohttp import web
 
 from .. import config
-from ..cognition.beliefs import VALID_STATUSES as BELIEF_STATUSES, clamp_confidence
+from ..cognition.beliefs import BeliefStore, VALID_STATUSES as BELIEF_STATUSES, clamp_confidence
 from ..cognition.contracts import (
     AGI_TOGGLES,
     MIND_CONFIG_BOUNDS,
@@ -26,6 +26,11 @@ from ..cognition.contracts import (
     is_agi_enabled,
 )
 from ..cognition.goals import VALID_DOMAINS as GOAL_DOMAINS, VALID_STATUSES as GOAL_STATUSES
+from ..cognition.learning import LearningEngine, effective_mastery
+from ..cognition.metacog import Metacognition
+from ..cognition.reasoning import ReasoningEngine
+from ..cognition.skills_lib import SkillLibrary
+from ..cognition.tom import TheoryOfMind
 from ..llm import ROLES
 from ..textutil import human_gap
 
@@ -149,6 +154,34 @@ class Panel:
     def _cognition(self):
         return getattr(self.mind, "cognition", None)
 
+    def _learning(self):
+        cog = self._cognition()
+        eng = getattr(cog, "learning", None) if cog is not None else None
+        if eng is not None:
+            return eng
+        ws = getattr(cog, "workspace", None) if cog is not None else None
+        reas = getattr(cog, "reasoning", None) if cog is not None else None
+        return LearningEngine(self.store, self.clock, workspace=ws, reasoning=reas)
+
+    def _skills(self):
+        cog = self._cognition()
+        eng = getattr(cog, "skills", None) if cog is not None else None
+        return eng if eng is not None else SkillLibrary(self.store, self.clock)
+
+    def _tom(self):
+        cog = self._cognition()
+        eng = getattr(cog, "tom", None) if cog is not None else None
+        return eng if eng is not None else TheoryOfMind(self.store, self.clock)
+
+    def _reasoning(self):
+        cog = self._cognition()
+        eng = getattr(cog, "reasoning", None) if cog is not None else None
+        if eng is not None:
+            return eng
+        beliefs = getattr(cog, "beliefs", None) if cog is not None else None
+        metacog = getattr(cog, "metacog", None) if cog is not None else None
+        return ReasoningEngine(self.store, self.clock, beliefs=beliefs, metacog=metacog)
+
     def _toggles(self):
         toggles = {"agi.enabled": is_agi_enabled(self.store)}
         for k in AGI_TOGGLES:
@@ -195,6 +228,129 @@ class Panel:
         row = dict(pe)
         row["when"] = self.ts(row.get("ts"))
         return row
+
+    def _format_concept(self, c, now=None):
+        t = float(now) if now is not None else float(self.clock.time())
+        row = dict(c)
+        gaps = row.get("gaps")
+        if isinstance(gaps, str):
+            try:
+                parsed = json.loads(gaps) if gaps.strip() else []
+                row["gaps"] = parsed if isinstance(parsed, list) else ([gaps] if gaps.strip() else [])
+            except ValueError:
+                row["gaps"] = [gaps] if gaps.strip() else []
+        elif not isinstance(gaps, list):
+            row["gaps"] = []
+        if "effective_mastery" not in row or row["effective_mastery"] is None:
+            row["effective_mastery"] = effective_mastery(row, t)
+        if "neighbors" not in row or not isinstance(row.get("neighbors"), list):
+            if row.get("id") and row.get("instance_id"):
+                row["neighbors"] = self._learning()._neighbors(int(row["instance_id"]), int(row["id"]), limit=5)
+            else:
+                row["neighbors"] = []
+        nr = row.get("next_review")
+        row["due"] = bool(nr is not None and float(nr) <= t)
+        if nr is not None:
+            diff = max(0.0, float(nr) - t)
+            row["review_in_h"] = round(diff / 3600.0, 1)
+            row["review_in"] = human_gap(diff) if diff > 0 else ""
+        else:
+            row["review_in_h"] = None
+            row["review_in"] = ""
+        row["next_review_str"] = self.ts(nr)
+        row["updated_str"] = self.ts(row.get("updated"))
+        row["last_studied_str"] = self.ts(row.get("last_studied"))
+        return row
+
+    def _format_skill(self, sk):
+        row = dict(sk)
+        steps = row.get("steps")
+        if isinstance(steps, str):
+            try:
+                parsed = json.loads(steps) if steps.strip() else []
+                row["steps"] = parsed if isinstance(parsed, list) else []
+            except ValueError:
+                row["steps"] = []
+        elif not isinstance(steps, list):
+            row["steps"] = []
+        row["updated_str"] = self.ts(row.get("updated"))
+        row["last_used_str"] = self.ts(row.get("last_used"))
+        return row
+
+    def _format_mental_model(self, mm):
+        row = dict(mm)
+        style = row.get("comm_style")
+        if isinstance(style, str):
+            try:
+                parsed = json.loads(style) if style.strip() else {}
+                row["comm_style"] = parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                row["comm_style"] = {}
+        elif not isinstance(style, dict):
+            row["comm_style"] = {}
+        ctx = row.get("shared_context")
+        if isinstance(ctx, str):
+            try:
+                parsed = json.loads(ctx) if ctx.strip() else []
+                row["shared_context"] = parsed if isinstance(parsed, list) else []
+            except ValueError:
+                row["shared_context"] = []
+        elif not isinstance(ctx, list):
+            row["shared_context"] = []
+        uid = row.get("user_id")
+        row["name"] = self.ident.name(uid) if uid else ""
+        row["updated_str"] = self.ts(row.get("updated"))
+        row["mood_ts_str"] = self.ts(row.get("mood_ts"))
+        return row
+
+    def _format_hypothesis(self, h):
+        row = dict(h)
+        row["created_str"] = self.ts(row.get("created"))
+        row["updated_str"] = self.ts(row.get("updated"))
+        return row
+
+    def _attach_skill_snapshot(self, snap, iid, now):
+        empty_stats = {
+            "total": 0, "due": 0, "with_gaps": 0,
+            "avg_mastery": 0.0, "links": 0, "studied_today": 0,
+        }
+        if not iid:
+            snap["concepts"] = []
+            snap["learning_stats"] = empty_stats
+            snap["skills"] = []
+            snap["mental_models"] = []
+            snap["hypotheses"] = []
+            return snap
+
+        learn = self._learning()
+        raw_concepts = snap.get("concepts")
+        if raw_concepts is None:
+            raw_concepts = learn.list_all(iid, limit=40, now=now)
+        snap["concepts"] = [self._format_concept(c, now=now) for c in raw_concepts]
+
+        raw_stats = snap.get("learning_stats")
+        if isinstance(raw_stats, dict) and "total" in raw_stats:
+            stats = dict(empty_stats)
+            stats.update(raw_stats)
+            snap["learning_stats"] = stats
+        else:
+            snap["learning_stats"] = learn.stats(iid, now=now)
+
+        raw_skills = snap.get("skills")
+        if raw_skills is None:
+            raw_skills = self._skills().list_all(iid, limit=40)
+        snap["skills"] = [self._format_skill(sk) for sk in raw_skills]
+
+        raw_models = snap.get("mental_models")
+        if raw_models is None:
+            raw_models = self._tom().list_all(iid, limit=20, now=now)
+        snap["mental_models"] = [self._format_mental_model(mm) for mm in raw_models]
+
+        raw_hyps = snap.get("hypotheses")
+        if raw_hyps is None:
+            raw_hyps = self._reasoning().list_all(iid, limit=30)
+        snap["hypotheses"] = [self._format_hypothesis(h) for h in raw_hyps]
+        return snap
 
     def _mind_summary(self, iid):
         cog = self._cognition()
@@ -638,6 +794,7 @@ class Panel:
         llm_embed_today = int(self.store.val("SELECT COUNT(*) FROM llm_calls WHERE ts>=? AND role='embed'", day_start) or 0)
         llm_fail_today = int(self.store.val("SELECT COUNT(*) FROM llm_calls WHERE ts>=? AND ok=0", day_start) or 0)
 
+        now_ts = float(self.clock.time())
         if cog is not None and iid:
             snap = cog.snapshot(iid)
             snap["available"] = True
@@ -646,7 +803,11 @@ class Panel:
             snap["thoughts"] = [self._format_thought(th) for th in (snap.get("thoughts") or [])]
             snap["beliefs"] = [self._format_belief(b) for b in (snap.get("beliefs") or [])]
             snap["prediction_errors"] = [self._format_error(pe) for pe in (snap.get("prediction_errors") or [])]
+            self._attach_skill_snapshot(snap, iid, now_ts)
             counters = dict(snap.get("counters") or {})
+            cfg_now = snap.get("config") or get_mind_config(self.store)
+            counters.setdefault("studied_today", snap["learning_stats"].get("studied_today", 0))
+            counters.setdefault("max_study_day", cfg_now.get("agi.max_study_day", 3))
             counters.update({
                 "llm_today": llm_today,
                 "llm_smart_today": llm_smart_today,
@@ -659,10 +820,10 @@ class Panel:
 
         toggles = self._toggles()
         cfg = get_mind_config(self.store)
-        return {
+        base = {
             "available": False,
             "enabled": toggles["agi.enabled"],
-            "t": self.clock.time(),
+            "t": now_ts,
             "workspace": [],
             "workspace_prompt": "",
             "goals": [],
@@ -685,6 +846,8 @@ class Panel:
                 "searches_today": 0,
                 "max_search_day": cfg["agi.max_search_day"],
                 "workspace_items": 0,
+                "studied_today": 0,
+                "max_study_day": cfg["agi.max_study_day"],
                 "llm_today": llm_today,
                 "llm_smart_today": llm_smart_today,
                 "llm_embed_today": llm_embed_today,
@@ -692,6 +855,9 @@ class Panel:
             },
             "recall": diag,
         }
+        self._attach_skill_snapshot(base, iid, now_ts)
+        base["counters"]["studied_today"] = base["learning_stats"].get("studied_today", 0)
+        return base
 
     async def do_mind_toggle(self, b):
         key = str(b.get("key") or "").strip()
@@ -939,6 +1105,119 @@ class Panel:
         else:
             self.store.run("DELETE FROM beliefs WHERE id=? AND instance_id=?", bid, iid)
         return {"ok": True, "id": bid}
+
+    async def do_study_now(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса", "result": None}
+        topic = " ".join(str(b.get("topic") or "").split()).strip()[:120] or None
+        eng = self._learning()
+        res = await eng.study_step(iid, self.mind, topic=topic, force=True)
+        if not res:
+            return {
+                "ok": False,
+                "error": "не удалось провести учебную сессию (нет темы для изучения или сбой модели)",
+                "result": None,
+            }
+        return {"ok": True, "result": res}
+
+    async def do_concept_add(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса"}
+        name = " ".join(str(b.get("name") or "").split()).strip()[:120]
+        if not name:
+            return self._json({"ok": False, "error": "нужно название понятия"}, status=400)
+        domain = str(b.get("domain") or "general").strip().lower() or "general"
+        summary = str(b.get("summary") or "").strip()[:800]
+        raw_gaps = b.get("gaps")
+        raw_gap = b.get("gap")
+        if raw_gaps is not None and raw_gap is not None:
+            gaps_arg = (list(raw_gaps) if isinstance(raw_gaps, list) else [raw_gaps]) + (
+                list(raw_gap) if isinstance(raw_gap, list) else [raw_gap]
+            )
+        else:
+            gaps_arg = raw_gaps if raw_gaps is not None else raw_gap
+        eng = self._learning()
+        cid = eng.learn_concept(iid, name, summary=summary, domain=domain, gaps=gaps_arg, source="manual")
+        if not cid:
+            return self._json({"ok": False, "error": "некорректное название понятия"}, status=400)
+        row = self.store.one("SELECT * FROM concepts WHERE id=? AND instance_id=?", cid, iid)
+        now_ts = float(self.clock.time())
+        concept = self._format_concept(eng._enrich(row, now_ts), now=now_ts) if row else None
+        return {"ok": True, "id": cid, "concept": concept}
+
+    async def do_concept_delete(self, b):
+        iid = self.owner_instance()
+        cid = self.num(b.get("id"))
+        if not (iid and cid):
+            return self._json({"ok": False, "error": "нужен id понятия"}, status=400)
+        if not self.store.val("SELECT id FROM concepts WHERE id=? AND instance_id=?", cid, iid):
+            return self._json({"ok": False, "error": "понятие не найдено"}, status=404)
+        self.store.run("UPDATE hypotheses SET concept_id=NULL WHERE concept_id=? AND instance_id=?", cid, iid)
+        self.store.run("DELETE FROM concept_links WHERE (src_id=? OR dst_id=?) AND instance_id=?", cid, cid, iid)
+        self._learning().delete(iid, cid)
+        return {"ok": True, "id": cid}
+
+    async def do_skill_delete(self, b):
+        iid = self.owner_instance()
+        sid = self.num(b.get("id"))
+        if not (iid and sid):
+            return self._json({"ok": False, "error": "нужен id навыка"}, status=400)
+        if not self.store.val("SELECT id FROM skills WHERE id=? AND instance_id=?", sid, iid):
+            return self._json({"ok": False, "error": "навык не найден"}, status=404)
+        self.store.run("UPDATE skills SET parent_skill_id=NULL WHERE parent_skill_id=? AND instance_id=?", sid, iid)
+        self._skills().delete(iid, sid)
+        return {"ok": True, "id": sid}
+
+    async def do_hypothesis_eval(self, b):
+        iid = self.owner_instance()
+        hid = self.num(b.get("id"))
+        if not (iid and hid):
+            return self._json({"ok": False, "error": "нужен id гипотезы"}, status=400)
+        if "confirmed" not in b or b["confirmed"] is None:
+            return self._json({"ok": False, "error": "нужно поле confirmed (true/false)"}, status=400)
+        raw_conf = b["confirmed"]
+        if isinstance(raw_conf, bool):
+            confirmed = raw_conf
+        elif isinstance(raw_conf, (int, float)):
+            confirmed = bool(raw_conf)
+        elif isinstance(raw_conf, str) and raw_conf.strip().lower() in ("1", "true", "yes", "on", "0", "false", "no", "off"):
+            confirmed = raw_conf.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            return self._json({"ok": False, "error": "некорректное значение confirmed"}, status=400)
+        if not self.store.val("SELECT id FROM hypotheses WHERE id=? AND instance_id=?", hid, iid):
+            return self._json({"ok": False, "error": "гипотеза не найдена"}, status=404)
+        note = str(b.get("note") or b.get("actual_note") or "").strip()[:240]
+        cog = self._cognition()
+        beliefs = getattr(cog, "beliefs", None) if cog is not None else None
+        metacog = getattr(cog, "metacog", None) if cog is not None else None
+        if beliefs is None:
+            beliefs = BeliefStore(self.store, self.clock)
+        if metacog is None:
+            ws = getattr(cog, "workspace", None) if cog is not None else None
+            metacog = Metacognition(self.store, self.clock, workspace=ws, beliefs=beliefs)
+        res = self._reasoning().evaluate(
+            iid, hid, confirmed, actual_note=note, beliefs=beliefs, metacog=metacog
+        )
+        if res is None:
+            return self._json({"ok": False, "error": "гипотеза не найдена"}, status=404)
+        return {
+            "ok": True,
+            "hypothesis": self._format_hypothesis(res),
+            "promoted_belief_id": res.get("promoted_belief_id"),
+            "prediction_error_id": res.get("prediction_error_id"),
+        }
+
+    async def do_hypothesis_delete(self, b):
+        iid = self.owner_instance()
+        hid = self.num(b.get("id"))
+        if not (iid and hid):
+            return self._json({"ok": False, "error": "нужен id гипотезы"}, status=400)
+        if not self.store.val("SELECT id FROM hypotheses WHERE id=? AND instance_id=?", hid, iid):
+            return self._json({"ok": False, "error": "гипотеза не найдена"}, status=404)
+        self._reasoning().delete(iid, hid)
+        return {"ok": True, "id": hid}
 
     async def do_mc_action(self, b):
         mc = self.mind.platforms.get("minecraft")

@@ -22,7 +22,15 @@ os.environ.update(OWNER_TG="111", TG_ADMIN_IDS="111", TG_ALLOWED_IDS="111", TG_T
 import httpx  # noqa: E402
 
 from pur.app import build  # noqa: E402
-from pur.cognition import AGI_TOGGLES, MIND_CONFIG_BOUNDS, CognitiveEngine  # noqa: E402
+from pur.cognition import (  # noqa: E402
+    AGI_TOGGLES,
+    MIND_CONFIG_BOUNDS,
+    CognitiveEngine,
+    LearningEngine,
+    ReasoningEngine,
+    SkillLibrary,
+    TheoryOfMind,
+)
 from pur.llm import Gateway, Provider  # noqa: E402
 from pur.clock import FakeClock  # noqa: E402
 from pur.panel.server import Panel, check_init_data  # noqa: E402
@@ -57,6 +65,19 @@ class FakeGateway(Gateway):
                     "share_worthy": True,
                     "workspace_note": ws_note,
                     "goal_hint": "",
+                }, ensure_ascii=False)
+            if "[STUDY_STEP]" in joined:
+                return json.dumps({
+                    "summary": "Эффект Доплера — изменение частоты воспринимаемой волны при движении источника или наблюдателя.",
+                    "closed_gaps": [],
+                    "new_gaps": ["релятивистская поправка при высоких скоростях"],
+                    "recall_quality": 4,
+                    "links": [],
+                    "hypothesis": {
+                        "statement": "Смещение тона сирены помогает оценить скорость приближающегося объекта",
+                        "prediction": "тон резко падает в момент проезда мимо наблюдателя",
+                    },
+                    "workspace_note": "разобрала эффект Доплера и сдвиг частоты",
                 }, ensure_ascii=False)
         return await self.fake.chat(role, messages, **kw)
 
@@ -512,6 +533,196 @@ async def main():
               and r_ob_set.status_code == 404 and r_ob_del.status_code == 404
               and other_b_row is not None and abs(other_b_row["confidence"] - 0.7) < 1e-6,
               "изоляция instance_id: чужие цели и убеждения нельзя изменить или удалить")
+
+        # ---------- Слой 7: Обучение SM-2, Навыки, Theory of Mind, Гипотезы ----------
+        check("Обучение SM-2" in html_page and "Навыки-рецепты" in html_page
+              and "Модель людей (ToM)" in html_page and "Гипотезы/аналогии" in html_page
+              and "Учиться сейчас" in html_page and "Навыки и Люди" in html_page
+              and "Интервал учёбы (мин)" in html_page and "Учёба/день" in html_page
+              and 'seg-wrap' in html_page,
+              "UI содержит 6 подвкладок «Разум», тумблеры и поля для Learning/Skills/ToM/Reasoning")
+
+        # 13. GET /api/mind при cognition=None тоже возвращает concepts/learning_stats/skills/mental_models/hypotheses
+        check(all(k in m_none for k in ("concepts", "learning_stats", "skills", "mental_models", "hypotheses"))
+              and isinstance(m_none["learning_stats"], dict)
+              and "total" in m_none["learning_stats"],
+              "GET /api/mind при cognition=None заполняет concepts, learning_stats, skills, mental_models, hypotheses")
+
+        # 14. Новые тумблеры agi.learning / agi.skills / agi.tom / agi.reasoning
+        new_toggles = ("agi.learning", "agi.skills", "agi.tom", "agi.reasoning")
+        tog_ok = True
+        for tk in new_toggles:
+            r_off = (await c.post("/api/mind_toggle", json={"key": tk, "on": False}, headers=H)).json()
+            r_on = (await c.post("/api/mind_toggle", json={"key": tk, "on": True}, headers=H)).json()
+            if not (r_off["ok"] and r_off["toggles"][tk] is False and r_on["ok"] and r_on["toggles"][tk] is True):
+                tog_ok = False
+        check(tog_ok, "POST /api/mind_toggle поддерживает agi.learning, agi.skills, agi.tom, agi.reasoning")
+
+        # 15. Клампинг agi.study_min [15, 720] и agi.max_study_day [0, 12]
+        r_st_lo = (await c.post("/api/mind_config", json={"config": {
+            "agi.study_min": 1, "agi.max_study_day": -5,
+        }}, headers=H)).json()
+        r_st_hi = (await c.post("/api/mind_config", json={"config": {
+            "agi.study_min": 9999, "agi.max_study_day": 99,
+        }}, headers=H)).json()
+        check(r_st_lo["ok"] and r_st_lo["config"]["agi.study_min"] == 15 and r_st_lo["config"]["agi.max_study_day"] == 0
+              and r_st_hi["ok"] and r_st_hi["config"]["agi.study_min"] == 720 and r_st_hi["config"]["agi.max_study_day"] == 12
+              and store.setting("agi.study_min") == "720" and store.setting("agi.max_study_day") == "12",
+              "POST /api/mind_config жёстко клампит agi.study_min [15,720] и agi.max_study_day [0,12]")
+        await c.post("/api/mind_config", json={"config": {"agi.study_min": 120, "agi.max_study_day": 3}}, headers=H)
+
+        # 16. POST /api/study_now (явная тема + грациозный фоллбек без LLM)
+        st_res = (await c.post("/api/study_now", json={"topic": "Эффект Доплера"}, headers=H)).json()
+        check(st_res["ok"] is True and st_res["result"]
+              and st_res["result"]["name"] == "Эффект Доплера"
+              and st_res["result"]["concept_id"] > 0
+              and st_res["result"]["hypothesis_id"] is not None,
+              "POST /api/study_now запускает учебную сессию, создаёт понятие, гипотезу и мысль study")
+
+        orig_llm = mind.llm
+        mind.llm = None
+        st_nollm = (await c.post("/api/study_now", json={"topic": "Квантовая механика"}, headers=H)).json()
+        mind.llm = orig_llm
+        check(st_nollm["ok"] is False and st_nollm.get("result") is None and "error" in st_nollm,
+              "POST /api/study_now грациозно отвечает при отсутствии LLM")
+
+        # 17. POST /api/concept_add + связи + POST /api/concept_delete (FK-безопасно с concept_links и hypotheses)
+        c_bad = await c.post("/api/concept_add", json={"name": "   "}, headers=H)
+        check(c_bad.status_code == 400, "POST /api/concept_add отклоняет пустое название")
+        c_add = (await c.post("/api/concept_add", json={
+            "name": "Резонанс",
+            "domain": "science",
+            "summary": "Резкий рост амплитуды колебаний при совпадении частот",
+            "gap": "как влияет добротность колебательного контура",
+        }, headers=H)).json()
+        cid_res = c_add["id"]
+        check(c_add["ok"] is True and cid_res > 0
+              and c_add["concept"]["domain"] == "science"
+              and "как влияет добротность колебательного контура" in c_add["concept"]["gaps"]
+              and c_add["concept"]["effective_mastery"] > 0,
+              "POST /api/concept_add создаёт понятие с domain, summary, gap и effective_mastery")
+
+        # Создаём связь concept_links и гипотезу с concept_id -> cid_res
+        learn_eng = LearningEngine(store, clock)
+        doppler_id = st_res["result"]["concept_id"]
+        link_id = learn_eng.link_concepts(iid, cid_res, doppler_id, relation="analogous", note="волновые явления")
+        reas_eng = ReasoningEngine(store, clock, beliefs=mind.cognition.beliefs, metacog=mind.cognition.metacog)
+        hyp_linked_id = reas_eng.propose(
+            iid, "science", "Увеличение добротности сужает полосу резонанса",
+            prediction="пик амплитуды станет острее", confidence=0.72, concept_id=cid_res,
+        )
+        hyp_refute_id = reas_eng.propose(
+            iid, "science", "Частота звука не зависит от движения источника",
+            prediction="тон сирены не изменится при проезде", confidence=0.30,
+        )
+
+        # Заполняем SkillLibrary (v1 -> superseded, v2 -> active с parent_skill_id=v1) и TheoryOfMind
+        sk_eng = SkillLibrary(store, clock)
+        sk_v1 = sk_eng.register(
+            iid, "mc", "Добыть дерево", "нарубить дуб для верстака",
+            [{"skill": "gather_block", "params": {"block": "oak_log", "count": 4}}],
+            success=True,
+        )
+        sk_v2 = sk_eng.record_outcome(
+            iid, sk_v1, ok=False,
+            improved_steps=[
+                {"skill": "scan_area", "params": {"radius": 16}},
+                {"skill": "gather_block", "params": {"block": "oak_log", "count": 6}},
+            ],
+        )
+        tom_eng = TheoryOfMind(store, clock)
+        owner_uid = mind.ident.owner_id()
+        tom_eng.observe_user_messages(iid, owner_uid, ["Ура, всё получилось!! Класс!"])
+        tom_eng.update_from_reflection(iid, owner_uid, {
+            "current_needs": "поделиться радостью от запуска",
+            "shared_context": ["проект осциллограф"],
+            "style_note": "пишет энергично и коротко",
+        })
+
+        # 18. GET /api/mind возвращает все 5 новых ключей с живыми данными
+        mind_full = (await c.get("/api/mind", headers=H)).json()
+        check(len(mind_full["concepts"]) >= 2
+              and mind_full["learning_stats"]["total"] >= 2
+              and mind_full["learning_stats"]["links"] >= 1
+              and len(mind_full["skills"]) >= 2
+              and len(mind_full["mental_models"]) >= 1
+              and mind_full["mental_models"][0]["inferred_mood"] == "excited"
+              and bool(mind_full["mental_models"][0]["name"])
+              and len(mind_full["hypotheses"]) >= 2
+              and any(th["kind"] == "study" for th in mind_full["thoughts"]),
+              "GET /api/mind возвращает concepts, learning_stats, skills, mental_models, hypotheses и study-мысли")
+
+        # 19. POST /api/hypothesis_eval: подтверждение -> promotion в beliefs, опровержение -> prediction_error
+        he_bad = await c.post("/api/hypothesis_eval", json={"id": hyp_linked_id}, headers=H)
+        check(he_bad.status_code == 400, "POST /api/hypothesis_eval отклоняет запрос без confirmed")
+        he_ok = (await c.post("/api/hypothesis_eval", json={
+            "id": hyp_linked_id, "confirmed": True, "note": "проверено на контуре",
+        }, headers=H)).json()
+        promoted_bid = he_ok.get("promoted_belief_id")
+        promoted_row = store.one("SELECT id, rule, status FROM beliefs WHERE id=? AND instance_id=?", promoted_bid, iid) if promoted_bid else None
+        check(he_ok["ok"] is True and he_ok["hypothesis"]["status"] == "confirmed"
+              and he_ok["hypothesis"]["evidence_for"] == 1
+              and promoted_bid is not None and promoted_row is not None
+              and "добротности" in promoted_row["rule"],
+              "POST /api/hypothesis_eval(confirmed=True) подтверждает гипотезу и повышает её до убеждения в beliefs")
+
+        he_no = (await c.post("/api/hypothesis_eval", json={
+            "id": hyp_refute_id, "confirmed": False, "note": "тон изменился на практике",
+        }, headers=H)).json()
+        pe_ref_id = he_no.get("prediction_error_id")
+        check(he_no["ok"] is True and he_no["hypothesis"]["status"] == "refuted"
+              and he_no["hypothesis"]["evidence_against"] == 1
+              and pe_ref_id is not None
+              and store.val("SELECT id FROM prediction_errors WHERE id=?", pe_ref_id) == pe_ref_id,
+              "POST /api/hypothesis_eval(confirmed=False) опровергает гипотезу и фиксирует prediction_error")
+
+        # 20. FK-безопасное удаление concept (с concept_links и hypotheses.concept_id)
+        cdel = (await c.post("/api/concept_delete", json={"id": cid_res}, headers=H)).json()
+        hyp_after_cdel = store.one("SELECT id, concept_id FROM hypotheses WHERE id=?", hyp_linked_id)
+        check(cdel["ok"] is True and store.val("SELECT id FROM concepts WHERE id=?", cid_res) is None
+              and store.val("SELECT id FROM concept_links WHERE id=?", link_id) is None
+              and hyp_after_cdel is not None and hyp_after_cdel["concept_id"] is None,
+              "POST /api/concept_delete FK-безопасно удаляет понятие, его связи и обнуляет hypotheses.concept_id")
+
+        # 21. FK-безопасное удаление skill (родительский v1, на который ссылается v2.parent_skill_id)
+        skdel = (await c.post("/api/skill_delete", json={"id": sk_v1}, headers=H)).json()
+        sk_v2_row = store.one("SELECT id, parent_skill_id FROM skills WHERE id=?", sk_v2)
+        check(skdel["ok"] is True and store.val("SELECT id FROM skills WHERE id=?", sk_v1) is None
+              and sk_v2_row is not None and sk_v2_row["parent_skill_id"] is None,
+              "POST /api/skill_delete FK-безопасно удаляет родительский навык (parent_skill_id у потомка → NULL)")
+
+        # 22. POST /api/hypothesis_delete
+        hdel = (await c.post("/api/hypothesis_delete", json={"id": hyp_refute_id}, headers=H)).json()
+        check(hdel["ok"] is True and store.val("SELECT id FROM hypotheses WHERE id=?", hyp_refute_id) is None,
+              "POST /api/hypothesis_delete удаляет гипотезу")
+
+        # 23. CSRF защита на всех 6 новых POST-эндпоинтах
+        csrf_new_eps = [
+            ("/api/study_now", {"topic": "csrf"}),
+            ("/api/concept_add", {"name": "csrf concept"}),
+            ("/api/concept_delete", {"id": doppler_id}),
+            ("/api/skill_delete", {"id": sk_v2}),
+            ("/api/hypothesis_eval", {"id": hyp_linked_id, "confirmed": True}),
+            ("/api/hypothesis_delete", {"id": hyp_linked_id}),
+        ]
+        csrf_new_st = [(await c.post(ep, json=payload)).status_code for ep, payload in csrf_new_eps]
+        check(all(st == 403 for st in csrf_new_st),
+              f"CSRF отклоняет все {len(csrf_new_eps)} новых эндпоинтов обучения/навыков/гипотез без заголовка (403)")
+
+        # 24. Кросс-инстанс изоляция для concepts, skills и hypotheses
+        other_cid = learn_eng.learn_concept(other_iid, "Чужое понятие", summary="секрет", domain="general")
+        other_sid = sk_eng.register(other_iid, "mc", "Чужой навык", "триггер", ["шаг 1"])
+        other_hid = reas_eng.propose(other_iid, "general", "Чужая гипотеза другого инстанса", confidence=0.6)
+        r_oc_del = await c.post("/api/concept_delete", json={"id": other_cid}, headers=H)
+        r_os_del = await c.post("/api/skill_delete", json={"id": other_sid}, headers=H)
+        r_oh_eval = await c.post("/api/hypothesis_eval", json={"id": other_hid, "confirmed": True}, headers=H)
+        r_oh_del = await c.post("/api/hypothesis_delete", json={"id": other_hid}, headers=H)
+        other_h_row = store.one("SELECT status, evidence_for FROM hypotheses WHERE id=?", other_hid)
+        check(r_oc_del.status_code == 404 and store.val("SELECT id FROM concepts WHERE id=?", other_cid) == other_cid
+              and r_os_del.status_code == 404 and store.val("SELECT id FROM skills WHERE id=?", other_sid) == other_sid
+              and r_oh_eval.status_code == 404 and r_oh_del.status_code == 404
+              and other_h_row is not None and other_h_row["status"] == "open" and other_h_row["evidence_for"] == 0,
+              "изоляция instance_id: чужие понятия, навыки и гипотезы нельзя оценить или удалить")
     await panel.stop()
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)
