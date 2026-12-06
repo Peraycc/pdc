@@ -17,8 +17,22 @@ from urllib.parse import parse_qsl, urlparse
 from aiohttp import web
 
 from .. import config
+from ..cognition.beliefs import VALID_STATUSES as BELIEF_STATUSES, clamp_confidence
+from ..cognition.contracts import (
+    AGI_TOGGLES,
+    MIND_CONFIG_BOUNDS,
+    clamp_mind_config,
+    get_mind_config,
+    is_agi_enabled,
+)
+from ..cognition.goals import VALID_DOMAINS as GOAL_DOMAINS, VALID_STATUSES as GOAL_STATUSES
 from ..llm import ROLES
 from ..textutil import human_gap
+
+try:
+    from ..cognition.mc_planner import AVAILABLE_SKILLS as MC_SKILLS
+except ImportError:
+    MC_SKILLS = {}
 
 log = logging.getLogger("panel")
 HERE = Path(__file__).resolve().parent
@@ -123,10 +137,103 @@ class Panel:
             raise
         except Exception as e:
             log.exception("пульт: %s", name)
-            return web.json_response({"error": str(e)[:300]}, status=500)
-        return web.json_response(data if data is not None else {"ok": True}, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+            return self._json({"error": str(e)[:300]}, status=500)
+        if isinstance(data, web.StreamResponse):
+            return data
+        return self._json(data if data is not None else {"ok": True})
+
+    def _json(self, data, status=200):
+        return web.json_response(data, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
     # ---------- помощники ----------
+    def _cognition(self):
+        return getattr(self.mind, "cognition", None)
+
+    def _toggles(self):
+        toggles = {"agi.enabled": is_agi_enabled(self.store)}
+        for k in AGI_TOGGLES:
+            toggles[k] = is_agi_enabled(self.store, k)
+        return toggles
+
+    def _format_workspace(self, items):
+        out = []
+        for it in (items or []):
+            row = dict(it)
+            row["updated_str"] = self.ts(row.get("updated_ts"))
+            row["expires_str"] = self.ts(row.get("expires_at"))
+            out.append(row)
+        return out
+
+    def _format_goal(self, g):
+        row = dict(g)
+        steps = row.get("steps")
+        if isinstance(steps, str):
+            try:
+                parsed = json.loads(steps) if steps.strip() else []
+                row["steps"] = parsed if isinstance(parsed, list) else []
+            except ValueError:
+                row["steps"] = []
+        elif not isinstance(steps, list):
+            row["steps"] = []
+        row["created_str"] = self.ts(row.get("created"))
+        row["updated_str"] = self.ts(row.get("updated"))
+        row["due_str"] = self.ts(row.get("due"))
+        return row
+
+    def _format_thought(self, th):
+        row = dict(th)
+        row["when"] = self.ts(row.get("ts"))
+        return row
+
+    def _format_belief(self, b):
+        row = dict(b)
+        row["updated_str"] = self.ts(row.get("updated"))
+        row["about"] = self.ident.name(row["about_user_id"]) if row.get("about_user_id") else ""
+        return row
+
+    def _format_error(self, pe):
+        row = dict(pe)
+        row["when"] = self.ts(row.get("ts"))
+        return row
+
+    def _mind_summary(self, iid):
+        cog = self._cognition()
+        rec = getattr(self.mind, "recall", None)
+        toggles = self._toggles()
+        diag = rec.diagnostics(iid) if (iid and rec and callable(getattr(rec, "diagnostics", None))) else None
+        last_th = None
+        active_goals = 0
+        active_beliefs = 0
+        if iid:
+            try:
+                last_th = self.store.one(
+                    "SELECT text, kind, ts FROM thoughts WHERE instance_id=? ORDER BY id DESC LIMIT 1", iid
+                )
+                active_goals = int(self.store.val(
+                    "SELECT COUNT(*) FROM goals WHERE instance_id=? AND status='active'", iid
+                ) or 0)
+                active_beliefs = int(self.store.val(
+                    "SELECT COUNT(*) FROM beliefs WHERE instance_id=? AND status='active'", iid
+                ) or 0)
+            except Exception:
+                pass
+        return {
+            "available": cog is not None,
+            "enabled": toggles["agi.enabled"],
+            "active_goals": active_goals,
+            "active_beliefs": active_beliefs,
+            "last_thought": (last_th["text"][:140] if last_th and last_th.get("text") else ""),
+            "last_thought_kind": (last_th.get("kind", "") if last_th else ""),
+            "last_thought_ts": (self.ts(last_th.get("ts")) if last_th else ""),
+            "toggles": toggles,
+            "toggles_on": sum(1 for k in AGI_TOGGLES if toggles[k]),
+            "toggles_total": len(AGI_TOGGLES),
+            "recall_mode": diag["mode"] if diag else ("fts_only" if (rec and getattr(rec, "fts", False)) else "off"),
+            "fts_enabled": bool(diag["fts_enabled"]) if diag else bool(rec and getattr(rec, "fts", False)),
+            "embed_model": diag["embed_model"] if diag else "",
+            "vec_indexed": diag["vec_indexed"] if diag else 0,
+            "vec_total": diag["vec_total"] if diag else 0,
+        }
     def owner_instance(self):
         owner = self.ident.owner_id()
         iid = self.store.val("SELECT id FROM instances WHERE owner_id=?", owner) if owner else None
@@ -192,6 +299,7 @@ class Panel:
             "open_tasks": self.store.val("SELECT COUNT(*) FROM tasks WHERE status='open'"),
             "unanswered": sum(1 for c in self.store.all("SELECT id FROM convs")
                               if mind.last_user_id(c["id"]) > mind.conv_state(c["id"]).get("answered_id", 0)),
+            "mind": self._mind_summary(iid),
         }
 
     async def do_fast(self, b):
@@ -276,7 +384,7 @@ class Panel:
     async def get_memory(self, q):
         iid = self.owner_instance()
         if not iid:
-            return {"facts": [], "notes": [], "diary": [], "people": [], "bond_log": [], "loops": [], "fts": False}
+            return {"facts": [], "notes": [], "diary": [], "people": [], "bond_log": [], "loops": [], "fts": False, "recall": None}
         facts = self.store.all("SELECT f.id, f.text, f.ts, f.about, f.source, f.kind, f.importance, f.used, f.replaced_by "
                                "FROM facts f WHERE instance_id=? ORDER BY importance DESC, id DESC LIMIT 400", iid)
         by_id = {f["id"]: f["text"] for f in facts}
@@ -293,7 +401,10 @@ class Panel:
             x["in"] = human_gap(x["due"] - self.clock.time()) if x["due"] > self.clock.time() else ""
             x["who"] = self.ident.name(x["user_id"]) if x["user_id"] else ""
         notes = self.store.all("SELECT id, day, text FROM diary WHERE instance_id=? AND kind='note' ORDER BY id DESC LIMIT 100", iid)
-        diary = self.store.all("SELECT id, day, text FROM diary WHERE instance_id=? AND kind='day' ORDER BY id DESC LIMIT 60", iid)
+        diary = self.store.all(
+            "SELECT id, day, kind, text FROM diary WHERE instance_id=? AND kind IN ('day', 'episode') ORDER BY id DESC LIMIT 80",
+            iid,
+        )
         people = self.store.all("SELECT user_id, scope, text, ts FROM people WHERE instance_id=? ORDER BY ts DESC", iid)
         for p in people:
             p["name"] = self.ident.name(p["user_id"])
@@ -306,8 +417,10 @@ class Panel:
             for r in bond_log:
                 r["ts"] = self.ts(r["ts"])
                 r["delta"] = round(r["delta"], 2)
+        rec = getattr(self.mind, "recall", None)
+        diag = rec.diagnostics(iid) if (rec and callable(getattr(rec, "diagnostics", None))) else None
         return {"facts": facts, "notes": notes, "diary": diary, "people": people, "bond_log": bond_log, "loops": loops,
-                "fts": bool(self.mind.recall and self.mind.recall.fts)}
+                "fts": bool(rec and rec.fts), "recall": diag}
 
     async def do_fact_delete(self, b):
         iid = self.owner_instance()
@@ -352,19 +465,77 @@ class Panel:
                        str(b.get("ask") or f"как прошло: {text}")[:200], due, self.clock.time())
 
     async def get_recall(self, q):
-        """Что она помнит про … — факты, старая переписка, журнал."""
+        """Что она помнит про … — гибридный поиск (FTS5 + векторы) с диагностикой."""
         text = str(q.get("q") or "").strip()
         iid = self.owner_instance()
-        conv = self.owner_conv()
-        rec = self.mind.recall
+        rec = getattr(self.mind, "recall", None)
+        diag = rec.diagnostics(iid) if (iid and rec and callable(getattr(rec, "diagnostics", None))) else None
         if not (text and iid and rec):
-            return {"facts": [], "messages": [], "events": []}
-        facts = rec.search("facts", text, "t.instance_id=? AND t.replaced_by IS NULL", (iid,), limit=12)
-        msgs = rec.search("messages", text, "t.conv_id=?", (conv["id"],), limit=8) if conv else []
-        evs = rec.search("events", text, "t.instance_id=?", (iid,), limit=8)
-        return {"facts": [{"text": f["text"], "kind": f.get("kind"), "importance": f.get("importance")} for f in facts],
-                "messages": [{"role": m["role"], "text": m["content"][:300], "ts": self.ts(m["ts"])} for m in msgs],
-                "events": [{"text": e["text"], "ts": self.ts(e["ts"])} for e in evs]}
+            return {
+                "facts": [], "messages": [], "events": [],
+                "diary": [], "beliefs": [], "thoughts": [],
+                "diagnostics": diag,
+            }
+        q_vec = None
+        if callable(getattr(rec, "embed_query", None)):
+            try:
+                q_vec = await rec.embed_query(text)
+            except Exception as e:
+                log.warning("recall embed_query: %s", str(e)[:160])
+
+        def _scores(row):
+            return {
+                "score": row.get("score", 0.0),
+                "fts_score": row.get("fts_score", 0.0),
+                "vec_score": row.get("vec_score", 0.0),
+                "via": row.get("via", ""),
+            }
+
+        if callable(getattr(rec, "search_explained", None)):
+            res = rec.search_explained(iid, text, limit=12, q_vec=q_vec)
+            return {
+                "facts": [{"text": f["text"], "kind": f.get("kind"), "importance": f.get("importance"), **_scores(f)}
+                          for f in res.get("facts", [])],
+                "messages": [{"role": m["role"], "text": (m.get("content") or "")[:300],
+                              "ts": self.ts(m.get("ts")), **_scores(m)}
+                             for m in res.get("messages", [])],
+                "events": [{"text": e["text"], "ts": self.ts(e.get("ts")), **_scores(e)}
+                           for e in res.get("events", [])],
+                "diary": [{"day": d.get("day", ""), "kind": d.get("kind", "day"),
+                           "text": (d.get("text") or "")[:300], **_scores(d)}
+                          for d in res.get("diary", [])],
+                "beliefs": [{"id": b.get("id"), "domain": b.get("domain", "general"),
+                             "rule": b.get("rule", ""), "text": b.get("rule", ""),
+                             "confidence": round(float(b.get("confidence", 0.6)), 3), **_scores(b)}
+                            for b in res.get("beliefs", [])],
+                "thoughts": [{"id": t.get("id"), "kind": t.get("kind", "bg"), "trigger": t.get("trigger", ""),
+                              "text": (t.get("text") or "")[:300],
+                              "salience": round(float(t.get("salience", 0.5)), 3),
+                              "ts": self.ts(t.get("ts")), **_scores(t)}
+                             for t in res.get("thoughts", [])],
+                "diagnostics": res.get("diagnostics") or diag,
+            }
+
+        conv = self.owner_conv()
+        facts = rec.search("facts", text, "t.instance_id=? AND t.replaced_by IS NULL", (iid,), limit=12, q_vec=q_vec)
+        msgs = rec.search("messages", text, "t.conv_id=?", (conv["id"],), limit=8, q_vec=q_vec) if conv else []
+        evs = rec.search("events", text, "t.instance_id=?", (iid,), limit=8, q_vec=q_vec)
+        return {
+            "facts": [{"text": f["text"], "kind": f.get("kind"), "importance": f.get("importance"), **_scores(f)} for f in facts],
+            "messages": [{"role": m["role"], "text": m["content"][:300], "ts": self.ts(m["ts"]), **_scores(m)} for m in msgs],
+            "events": [{"text": e["text"], "ts": self.ts(e["ts"]), **_scores(e)} for e in evs],
+            "diary": [], "beliefs": [], "thoughts": [], "diagnostics": diag,
+        }
+
+    async def do_recall_reindex(self, b):
+        iid = self.owner_instance()
+        rec = getattr(self.mind, "recall", None)
+        if not (iid and rec and callable(getattr(rec, "backfill", None))):
+            return {"ok": False, "error": "индексация памяти недоступна", "indexed": 0, "diagnostics": None}
+        limit = max(1, min(500, self.num(b.get("limit"), 100)))
+        indexed = await rec.backfill(iid, limit=limit)
+        diag = rec.diagnostics(iid) if callable(getattr(rec, "diagnostics", None)) else None
+        return {"ok": True, "indexed": int(indexed or 0), "diagnostics": diag}
 
     async def do_diary_delete(self, b):
         iid = self.owner_instance()
@@ -448,10 +619,388 @@ class Panel:
             out["chess"] = self.mind.chess.status()
         if getattr(self.mind, "tricky", None):
             out["tricky"] = self.mind.tricky.status()
+        mc = self.mind.platforms.get("minecraft")
+        out["minecraft"] = mc.status_dict() if (mc is not None and callable(getattr(mc, "status_dict", None))) else None
         senses = getattr(self.mind, "senses", None)
         out["senses"] = {"vision": self.mind.llm.chain("vision")[0][0], "audio": self.mind.llm.chain("audio")[0][0],
                          "ffmpeg": bool(senses and senses.ffmpeg)} if senses else None
         return out
+
+    # ---------- разум (когниция) ----------
+    async def get_mind(self, q):
+        iid = self.owner_instance()
+        cog = self._cognition()
+        rec = getattr(self.mind, "recall", None)
+        diag = rec.diagnostics(iid) if (iid and rec and callable(getattr(rec, "diagnostics", None))) else None
+        day_start = self.clock.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        llm_today = int(self.store.val("SELECT COUNT(*) FROM llm_calls WHERE ts>=?", day_start) or 0)
+        llm_smart_today = int(self.store.val("SELECT COUNT(*) FROM llm_calls WHERE ts>=? AND role='smart'", day_start) or 0)
+        llm_embed_today = int(self.store.val("SELECT COUNT(*) FROM llm_calls WHERE ts>=? AND role='embed'", day_start) or 0)
+        llm_fail_today = int(self.store.val("SELECT COUNT(*) FROM llm_calls WHERE ts>=? AND ok=0", day_start) or 0)
+
+        if cog is not None and iid:
+            snap = cog.snapshot(iid)
+            snap["available"] = True
+            snap["workspace"] = self._format_workspace(snap.get("workspace"))
+            snap["goals"] = [self._format_goal(g) for g in (snap.get("goals") or [])]
+            snap["thoughts"] = [self._format_thought(th) for th in (snap.get("thoughts") or [])]
+            snap["beliefs"] = [self._format_belief(b) for b in (snap.get("beliefs") or [])]
+            snap["prediction_errors"] = [self._format_error(pe) for pe in (snap.get("prediction_errors") or [])]
+            counters = dict(snap.get("counters") or {})
+            counters.update({
+                "llm_today": llm_today,
+                "llm_smart_today": llm_smart_today,
+                "llm_embed_today": llm_embed_today,
+                "llm_fail_today": llm_fail_today,
+            })
+            snap["counters"] = counters
+            snap["recall"] = diag
+            return snap
+
+        toggles = self._toggles()
+        cfg = get_mind_config(self.store)
+        return {
+            "available": False,
+            "enabled": toggles["agi.enabled"],
+            "t": self.clock.time(),
+            "workspace": [],
+            "workspace_prompt": "",
+            "goals": [],
+            "thoughts": [],
+            "beliefs": [],
+            "prediction_errors": [],
+            "toggles": toggles,
+            "config": cfg,
+            "bounds": {k: list(v) for k, v in MIND_CONFIG_BOUNDS.items()},
+            "cognition_bias": {},
+            "mc_active": None,
+            "counters": {
+                "thoughts_hour": 0,
+                "max_thoughts_hour": cfg["agi.max_thoughts_hour"],
+                "thoughts_today": 0,
+                "dialogue_thoughts_today": 0,
+                "active_goals": 0,
+                "active_beliefs": 0,
+                "unresolved_errors": 0,
+                "searches_today": 0,
+                "max_search_day": cfg["agi.max_search_day"],
+                "workspace_items": 0,
+                "llm_today": llm_today,
+                "llm_smart_today": llm_smart_today,
+                "llm_embed_today": llm_embed_today,
+                "llm_fail_today": llm_fail_today,
+            },
+            "recall": diag,
+        }
+
+    async def do_mind_toggle(self, b):
+        key = str(b.get("key") or "").strip()
+        allowed = set(AGI_TOGGLES) | {"agi.enabled"}
+        if key not in allowed:
+            return self._json({"ok": False, "error": f"неизвестный тумблер: {key}"}, status=400)
+        if "on" in b:
+            on = bool(b.get("on"))
+        elif "value" in b:
+            v = b.get("value")
+            on = str(v).strip().lower() not in ("0", "false", "no", "off", "") if isinstance(v, str) else bool(v)
+        else:
+            on = not is_agi_enabled(self.store, None if key == "agi.enabled" else key)
+        self.store.set_setting(key, "1" if on else "0")
+        return {"ok": True, "key": key, "on": on, "toggles": self._toggles()}
+
+    async def do_mind_config(self, b):
+        if "key" in b and "value" in b and set(b.keys()) <= {"key", "value"}:
+            updates = {str(b["key"]): b["value"]}
+        elif isinstance(b.get("config"), dict) and len(b) == 1:
+            updates = b["config"]
+        else:
+            updates = b
+        if not updates:
+            return self._json({"ok": False, "error": "нет параметров для обновления"}, status=400)
+        unknown = [str(k) for k in updates if k not in MIND_CONFIG_BOUNDS]
+        if unknown:
+            return self._json({"ok": False, "error": f"неизвестные параметры: {', '.join(unknown)}"}, status=400)
+        clamped_map = {}
+        for k, v in updates.items():
+            clamped = clamp_mind_config(k, v)
+            self.store.set_setting(k, str(clamped))
+            clamped_map[k] = clamped
+        return {
+            "ok": True,
+            "updated": clamped_map,
+            "config": get_mind_config(self.store),
+            "bounds": {k: list(v) for k, v in MIND_CONFIG_BOUNDS.items()},
+        }
+
+    async def do_think_now(self, b):
+        iid = self.owner_instance()
+        cog = self._cognition()
+        if cog is None:
+            return {"ok": False, "error": "когнитивный модуль не подключён"}
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса"}
+        thought = await cog.think_once(iid, trigger="manual", force=True)
+        ws = self._format_workspace(cog.workspace.snapshot(iid))
+        if not thought:
+            return {"ok": False, "error": "не удалось сгенерировать новую мысль (сбой модели или повтор)",
+                    "thought": None, "workspace": ws}
+        return {"ok": True, "thought": self._format_thought(thought), "workspace": ws}
+
+    async def do_goal_add(self, b):
+        iid = self.owner_instance()
+        cog = self._cognition()
+        if cog is None:
+            return {"ok": False, "error": "когнитивный модуль не подключён"}
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса"}
+        title = " ".join(str(b.get("title") or "").split()).strip()[:160]
+        if not title:
+            return self._json({"ok": False, "error": "нужно название цели"}, status=400)
+        domain = str(b.get("domain") or "life").strip().lower()
+        if domain not in GOAL_DOMAINS:
+            return self._json({"ok": False, "error": f"неизвестная область цели: {domain}"}, status=400)
+        prio_raw = b.get("priority", 2)
+        if isinstance(prio_raw, bool):
+            return self._json({"ok": False, "error": "приоритет должен быть числом 1..5"}, status=400)
+        try:
+            priority = max(1, min(5, int(prio_raw)))
+        except (TypeError, ValueError):
+            return self._json({"ok": False, "error": "приоритет должен быть числом 1..5"}, status=400)
+        parent_id = None
+        if b.get("parent_id") not in (None, ""):
+            pid = self.num(b.get("parent_id"))
+            if pid > 0:
+                parent_id = pid
+        due = None
+        if b.get("due") not in (None, ""):
+            try:
+                due = float(b["due"])
+            except (TypeError, ValueError):
+                if getattr(self.mind, "memory", None):
+                    due = self.mind.memory.parse_when(b.get("due"), self.clock.time())
+        steps = b.get("steps") if isinstance(b.get("steps"), list) else None
+        gid = cog.goals.add(
+            iid,
+            title=title,
+            domain=domain,
+            why=str(b.get("why") or "").strip()[:300],
+            priority=priority,
+            bias_act=str(b.get("bias_act") or "").strip()[:40],
+            bias_project=str(b.get("bias_project") or "").strip()[:60],
+            parent_id=parent_id,
+            steps=steps,
+            due=due,
+        )
+        row = self.store.one("SELECT * FROM goals WHERE id=? AND instance_id=?", gid, iid) if gid else None
+        return {"ok": bool(gid), "id": gid, "goal": self._format_goal(row) if row else None}
+
+    async def do_goal_set(self, b):
+        iid = self.owner_instance()
+        gid = self.num(b.get("id"))
+        if not (iid and gid):
+            return self._json({"ok": False, "error": "нужен id цели"}, status=400)
+        row = self.store.one("SELECT * FROM goals WHERE id=? AND instance_id=?", gid, iid)
+        if not row:
+            return self._json({"ok": False, "error": "цель не найдена"}, status=404)
+        status = row["status"]
+        if b.get("status") is not None:
+            st = str(b.get("status")).strip().lower()
+            if st not in GOAL_STATUSES:
+                return self._json({"ok": False, "error": f"неизвестный статус: {st}"}, status=400)
+            status = st
+        progress = None
+        if "progress" in b and b["progress"] is not None:
+            if isinstance(b["progress"], bool):
+                return self._json({"ok": False, "error": "некорректный прогресс"}, status=400)
+            try:
+                progress = max(0.0, min(1.0, float(b["progress"])))
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "некорректный прогресс"}, status=400)
+        priority = None
+        if "priority" in b and b["priority"] is not None:
+            if isinstance(b["priority"], bool):
+                return self._json({"ok": False, "error": "некорректный приоритет"}, status=400)
+            try:
+                priority = max(1, min(5, int(b["priority"])))
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "некорректный приоритет"}, status=400)
+        now = self.clock.time()
+        if priority is not None:
+            self.store.run("UPDATE goals SET priority=?, updated=? WHERE id=? AND instance_id=?",
+                           priority, now, gid, iid)
+        cog = self._cognition()
+        if cog is not None:
+            ok = cog.goals.set_status(iid, gid, status, progress=progress, now=now)
+            if not ok:
+                return self._json({"ok": False, "error": "не удалось обновить цель"}, status=400)
+        else:
+            new_prog = progress if progress is not None else (1.0 if status == "done" else float(row["progress"] or 0.0))
+            completed = now if status == "done" else (None if status == "active" else row["completed"])
+            self.store.run("UPDATE goals SET status=?, progress=?, completed=?, updated=? WHERE id=? AND instance_id=?",
+                           status, new_prog, completed, now, gid, iid)
+        updated = self.store.one("SELECT * FROM goals WHERE id=? AND instance_id=?", gid, iid)
+        return {"ok": True, "goal": self._format_goal(updated) if updated else None}
+
+    async def do_goal_delete(self, b):
+        iid = self.owner_instance()
+        gid = self.num(b.get("id"))
+        if not (iid and gid):
+            return self._json({"ok": False, "error": "нужен id цели"}, status=400)
+        if not self.store.val("SELECT id FROM goals WHERE id=? AND instance_id=?", gid, iid):
+            return self._json({"ok": False, "error": "цель не найдена"}, status=404)
+        self.store.run("UPDATE goals SET parent_id=NULL WHERE parent_id=? AND instance_id=?", gid, iid)
+        cog = self._cognition()
+        if cog is not None:
+            cog.goals.delete(iid, gid)
+        else:
+            self.store.run("DELETE FROM goals WHERE id=? AND instance_id=?", gid, iid)
+        return {"ok": True, "id": gid}
+
+    async def do_belief_add(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса"}
+        rule = " ".join(str(b.get("rule") or b.get("text") or "").split()).strip()[:300]
+        if not rule:
+            return self._json({"ok": False, "error": "нужен текст убеждения"}, status=400)
+        domain = str(b.get("domain") or "general").strip().lower() or "general"
+        conf = clamp_confidence(b.get("confidence", 0.6))
+        cog = self._cognition()
+        if cog is not None:
+            bid = cog.beliefs.add_or_reinforce(iid, domain, rule, confidence=conf)
+        else:
+            now = self.clock.time()
+            bid = self.store.run(
+                "INSERT INTO beliefs(instance_id, domain, about_user_id, rule, confidence, evidence, errors, status, replaced_by, created, updated, last_used) "
+                "VALUES(?,?,NULL,?,?,1,0,'active',NULL,?,?,0)",
+                iid, domain[:32], rule, conf, now, now,
+            )
+        row = self.store.one("SELECT * FROM beliefs WHERE id=? AND instance_id=?", bid, iid) if bid else None
+        return {"ok": bool(bid), "id": bid, "belief": self._format_belief(row) if row else None}
+
+    async def do_belief_set(self, b):
+        iid = self.owner_instance()
+        bid = self.num(b.get("id"))
+        if not (iid and bid):
+            return self._json({"ok": False, "error": "нужен id убеждения"}, status=400)
+        row = self.store.one("SELECT * FROM beliefs WHERE id=? AND instance_id=?", bid, iid)
+        if not row:
+            return self._json({"ok": False, "error": "убеждение не найдено"}, status=404)
+        target_conf = float(row["confidence"])
+        if "confidence" in b and b["confidence"] is not None:
+            if isinstance(b["confidence"], bool):
+                return self._json({"ok": False, "error": "некорректная уверенность"}, status=400)
+            try:
+                target_conf = float(b["confidence"])
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "некорректная уверенность"}, status=400)
+        elif "delta" in b and b["delta"] is not None:
+            if isinstance(b["delta"], bool):
+                return self._json({"ok": False, "error": "некорректное смещение"}, status=400)
+            try:
+                target_conf = float(row["confidence"]) + float(b["delta"])
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "некорректное смещение"}, status=400)
+        conf = clamp_confidence(target_conf)
+        status = None
+        if "status" in b and b["status"] is not None:
+            st = str(b["status"]).strip().lower()
+            if st not in BELIEF_STATUSES:
+                return self._json({"ok": False, "error": f"неизвестный статус убеждения: {st}"}, status=400)
+            status = st
+        cog = self._cognition()
+        if cog is not None:
+            ok = cog.beliefs.set_confidence(iid, bid, conf, status=status)
+            if not ok:
+                return self._json({"ok": False, "error": "не удалось обновить убеждение (возможно, дубль активного правила)"}, status=400)
+        else:
+            new_status = status or row["status"]
+            replaced_by = None if new_status == "active" else row["replaced_by"]
+            self.store.run(
+                "UPDATE beliefs SET confidence=?, status=?, replaced_by=?, updated=? WHERE id=? AND instance_id=?",
+                conf, new_status, replaced_by, self.clock.time(), bid, iid,
+            )
+        updated = self.store.one("SELECT * FROM beliefs WHERE id=? AND instance_id=?", bid, iid)
+        return {"ok": True, "belief": self._format_belief(updated) if updated else None}
+
+    async def do_belief_delete(self, b):
+        iid = self.owner_instance()
+        bid = self.num(b.get("id"))
+        if not (iid and bid):
+            return self._json({"ok": False, "error": "нужен id убеждения"}, status=400)
+        if not self.store.val("SELECT id FROM beliefs WHERE id=? AND instance_id=?", bid, iid):
+            return self._json({"ok": False, "error": "убеждение не найдено"}, status=404)
+        self.store.run("UPDATE prediction_errors SET lesson_id=NULL WHERE lesson_id=? AND instance_id=?", bid, iid)
+        self.store.run("UPDATE beliefs SET replaced_by=NULL WHERE replaced_by=? AND instance_id=?", bid, iid)
+        self.store.run("DELETE FROM embeddings WHERE src_table='beliefs' AND src_id=? AND instance_id=?", bid, iid)
+        cog = self._cognition()
+        if cog is not None:
+            cog.beliefs.delete(iid, bid)
+        else:
+            self.store.run("DELETE FROM beliefs WHERE id=? AND instance_id=?", bid, iid)
+        return {"ok": True, "id": bid}
+
+    async def do_mc_action(self, b):
+        mc = self.mind.platforms.get("minecraft")
+        if mc is None:
+            return {"ok": False, "error": "платформа Minecraft не подключена"}
+        action = str(b.get("action") or b.get("op") or "").strip().lower()
+        cog = self._cognition()
+        planner = getattr(cog, "mc_planner", None) if cog is not None else None
+        status_fn = getattr(mc, "status_dict", None)
+
+        if action in ("stop", "abort"):
+            if planner is not None and callable(getattr(planner, "abort", None)):
+                planner.abort("panel_stop")
+            if callable(getattr(mc, "cancel_skill", None)):
+                await mc.cancel_skill()
+            if callable(getattr(mc, "can_deliver", None)) and mc.can_deliver() and callable(getattr(mc, "exec_action", None)):
+                await mc.exec_action({"cmd": "stop"})
+            return {"ok": True, "action": "stop", "minecraft": status_fn() if callable(status_fn) else None}
+
+        if action == "goal":
+            goal_text = str(b.get("goal") or b.get("text") or "").strip()[:300]
+            if not goal_text:
+                return self._json({"ok": False, "error": "укажи цель для Minecraft"}, status=400)
+            if planner is None or not callable(getattr(planner, "run_goal", None)):
+                return {"ok": False, "error": "планировщик Minecraft не активен"}
+            if not getattr(mc, "in_world", False) or (callable(getattr(mc, "can_deliver", None)) and not mc.can_deliver()):
+                return {"ok": False, "error": "бот сейчас не в мире Minecraft"}
+            if getattr(mc, "_handling_event", False):
+                return {"ok": False, "error": "сейчас обрабатывается событие Minecraft"}
+            if not is_agi_enabled(self.store, "agi.mc_autonomy"):
+                return {"ok": False, "error": "автономность Minecraft выключена (agi.mc_autonomy)"}
+            if callable(getattr(planner, "active_state", None)) and planner.active_state():
+                return {"ok": False, "error": "уже выполняется другой план Minecraft"}
+            iid = self.owner_instance()
+            if not iid:
+                return {"ok": False, "error": "нет активного инстанса"}
+            cid = mc._owner_mc_conv() if callable(getattr(mc, "_owner_mc_conv", None)) else None
+            if not cid:
+                conv = self.owner_conv()
+                cid = conv["id"] if conv else 0
+            self.mind.spawn(planner.run_goal(cid, iid, goal_text))
+            return {"ok": True, "action": "goal", "started": True, "goal": goal_text,
+                    "minecraft": status_fn() if callable(status_fn) else None}
+
+        if action == "skill":
+            skill_name = str(b.get("skill") or b.get("name") or "").strip().lower()
+            if not skill_name or (MC_SKILLS and skill_name not in MC_SKILLS):
+                return self._json({"ok": False, "error": f"неизвестный навык Minecraft: {skill_name}"}, status=400)
+            if not callable(getattr(mc, "send_skill", None)):
+                return {"ok": False, "error": "навыки Minecraft недоступны"}
+            if not getattr(mc, "in_world", False) or (callable(getattr(mc, "can_deliver", None)) and not mc.can_deliver()):
+                return {"ok": False, "error": "бот сейчас не в мире Minecraft"}
+            params = b.get("params") if isinstance(b.get("params"), dict) else {}
+            try:
+                timeout = max(1.0, min(60.0, float(b.get("timeout", 25.0))))
+            except (TypeError, ValueError):
+                timeout = 25.0
+            res = await mc.send_skill(skill_name, params=params, timeout=timeout)
+            return {"ok": bool(isinstance(res, dict) and res.get("ok")), "action": "skill", "result": res,
+                    "minecraft": status_fn() if callable(status_fn) else None}
+
+        return self._json({"ok": False, "error": "неизвестное действие Minecraft (stop|abort|goal|skill)"}, status=400)
 
     async def get_audit(self, q):
         """Проверка её жизни на противоречия (правила, без модели)."""
@@ -518,8 +1067,40 @@ class Panel:
 
     async def do_model_test(self, b):
         role = str(b.get("role") or "chat")
+        if role not in ROLES:
+            return self._json({"ok": False, "text": f"неизвестная роль: {role}", "secs": 0}, status=400)
         t0 = time.time()
         try:
+            if role == "embed":
+                chain = self.llm.chain("embed")
+                if not chain:
+                    note = "Локальный фоллбек (MODEL_EMBED не задан)"
+                    return {
+                        "ok": True,
+                        "mode": "local",
+                        "note": note,
+                        "text": note,
+                        "dim": 256,
+                        "secs": round(time.time() - t0, 2),
+                    }
+                if not callable(getattr(self.llm, "embed", None)):
+                    return {"ok": False, "mode": "api", "text": "метод embed не поддерживается шлюзом",
+                            "secs": round(time.time() - t0, 2)}
+                res = await self.llm.embed(["проверка"])
+                secs = round(time.time() - t0, 2)
+                if not res or not isinstance(res, (tuple, list)) or len(res) < 2 or not res[1] or not res[1][0]:
+                    return {"ok": False, "mode": "api",
+                            "text": "не удалось получить эмбеддинг от /embeddings", "secs": secs}
+                model_id, vecs = res[0], res[1]
+                dim = len(vecs[0])
+                return {
+                    "ok": True,
+                    "mode": "api",
+                    "model": model_id,
+                    "dim": dim,
+                    "text": f"{model_id}: вектор dim={dim}",
+                    "secs": secs,
+                }
             if role == "tts":
                 audio = await self.llm.speak("проверка")
                 return {"ok": bool(audio), "text": f"синтезировано {len(audio)} байт", "secs": round(time.time() - t0, 1)}

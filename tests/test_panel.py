@@ -17,11 +17,12 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 TOKEN = "123456:TEST-token"
 os.environ.update(OWNER_TG="111", TG_ADMIN_IDS="111", TG_ALLOWED_IDS="111", TG_TOKEN=TOKEN,
-                  FAST_MODE="0", LLM_API_KEY="x", PANEL_PORT="18787")
+                  FAST_MODE="0", LLM_API_KEY="x", PANEL_PORT="18787", MODEL_EMBED="", AGI_ENABLED="1")
 
 import httpx  # noqa: E402
 
 from pur.app import build  # noqa: E402
+from pur.cognition import AGI_TOGGLES, MIND_CONFIG_BOUNDS, CognitiveEngine  # noqa: E402
 from pur.llm import Gateway, Provider  # noqa: E402
 from pur.clock import FakeClock  # noqa: E402
 from pur.panel.server import Panel, check_init_data  # noqa: E402
@@ -36,10 +37,87 @@ class FakeGateway(Gateway):
         super().__init__(store, clock, providers={"main": Provider("main", "http://fake", "")})
         self.fake = FakeLLM()
         self.queue = self.fake.queue
+        self.embed_calls = []
+        self._bg_n = 0
 
     async def chat(self, role, messages, **kw):
         self._stat(role, self.chain(role)[0][0], self.providers["main"], True, 0.5, 100, 10)
+        if role == "smart":
+            joined = "\n".join(str(m.get("content", "")) for m in messages)
+            if "[BG_THOUGHT]" in joined:
+                self._bg_n += 1
+                topics = [
+                    ("Пора проверить старый осциллограф в мастерской — кажется, шумит блок питания.", "проверить осциллограф"),
+                    ("Интересно, как устроен расчёт орбит малых спутников на низкой высоте.", "орбиты малых спутников"),
+                ]
+                th_txt, ws_note = topics[(self._bg_n - 1) % len(topics)]
+                return json.dumps({
+                    "thought": th_txt,
+                    "salience": 0.82,
+                    "share_worthy": True,
+                    "workspace_note": ws_note,
+                    "goal_hint": "",
+                }, ensure_ascii=False)
         return await self.fake.chat(role, messages, **kw)
+
+    async def embed(self, texts, role="embed"):
+        if not texts:
+            return None
+        chain = self.chain(role)
+        if not chain:
+            return None
+        self.embed_calls.append(list(texts))
+        model, prov = chain[0]
+        self._stat(role, model, prov, True, 0.05, len(texts) * 4, 0)
+        model_id = f"{model}@{prov.name}" if prov.name != "main" else model
+        return model_id, [[0.5, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0] for _ in texts]
+
+
+class FakeMinecraft:
+    """Минимальный двойник MinecraftPlatform для проверки карточки и /api/mc_action."""
+
+    name = "minecraft"
+
+    def __init__(self):
+        self.in_world = True
+        self.world_name = "TestLAN"
+        self.bot_name = "Pur"
+        self.connected = True
+        self._handling_event = False
+        self.state = {"health": 18, "food": 16, "oxygen": 20, "pos": [10, 64, -5], "mode": "free", "threats": []}
+        self.active_skill = {"id": "sk1", "name": "gather_block"}
+        self.events = [{"kind": "task_done", "summary": "добыла дуб x4"}]
+        self.cancelled = 0
+        self.actions = []
+        self.skills = []
+
+    def can_deliver(self, chat_ext=""):
+        return bool(self.connected and self.in_world)
+
+    def status_dict(self):
+        return {
+            "in_world": self.in_world,
+            "world": self.world_name,
+            "bot": self.bot_name,
+            "connected": self.connected,
+            "state": dict(self.state),
+            "active_skill": self.active_skill,
+            "active_plan": None,
+            "events": list(self.events),
+        }
+
+    async def cancel_skill(self, skill_id=None):
+        self.cancelled += 1
+        self.active_skill = None
+        return True
+
+    async def exec_action(self, action):
+        self.actions.append(dict(action))
+        return True
+
+    async def send_skill(self, name, params=None, timeout=25.0):
+        self.skills.append((name, dict(params or {}), timeout))
+        return {"id": "sk2", "ok": True, "status": "done", "summary": f"выполнен {name}", "obs": dict(self.state)}
 
 
 def sign(user, token=TOKEN, auth_date=None):
@@ -160,6 +238,280 @@ async def main():
         check(store.val("SELECT id FROM facts WHERE id=?", other_fid) == other_fid, "чужой факт не удаляется")
         m_tts = (await c.get("/api/models", headers=H)).json()
         check("tts" in m_tts["roles"], "роль tts есть в пульте")
+
+        # ---------- Слой 6: Разум, цели, убеждения, гибридный поиск, embed, Minecraft ----------
+        html_page = (await c.get("/")).text
+        check('data-tab="mind"' in html_page and "Подумать сейчас" in html_page
+              and "Переиндексировать" in html_page and "Эмбеддинги" in html_page
+              and "@media (max-width:359px)" in html_page,
+              "UI содержит вкладку «Разум», мобильную адаптацию 7 вкладок, гибридный поиск и embed")
+
+        # 1. Грациозная работа без подключённого CognitiveEngine
+        orig_cog = getattr(mind, "cognition", None)
+        mind.cognition = None
+        m_none = (await c.get("/api/mind", headers=H)).json()
+        check(m_none["available"] is False and m_none["workspace"] == [] and m_none["goals"] == []
+              and all(k in m_none["toggles"] for k in AGI_TOGGLES)
+              and all(k in m_none["bounds"] for k in MIND_CONFIG_BOUNDS),
+              "GET /api/mind грациозно работает при cognition=None")
+        th_none = (await c.post("/api/think_now", json={}, headers=H)).json()
+        check(th_none["ok"] is False and "error" in th_none, "POST /api/think_now грациозно отвечает при cognition=None")
+
+        # Подключаем реальный CognitiveEngine и Recall с llm/clock (совместимо до и после mind-wiring)
+        mind.cognition = orig_cog if orig_cog is not None else CognitiveEngine(mind)
+        if getattr(mind.recall, "llm", None) is None:
+            mind.recall.llm = llm
+        if getattr(mind.recall, "clock", None) is None:
+            mind.recall.clock = clock
+        iid = panel.owner_instance()
+
+        # 2. Тумблеры agi.* (валидация + запись в settings)
+        r_bad_tog = await c.post("/api/mind_toggle", json={"key": "unknown.toggle", "on": False}, headers=H)
+        check(r_bad_tog.status_code == 400 and r_bad_tog.json()["ok"] is False,
+              "POST /api/mind_toggle отклоняет неизвестный ключ")
+        r_tog = (await c.post("/api/mind_toggle", json={"key": "agi.bg_thoughts", "on": False}, headers=H)).json()
+        check(r_tog["ok"] is True and store.setting("agi.bg_thoughts") == "0"
+              and r_tog["toggles"]["agi.bg_thoughts"] is False,
+              "POST /api/mind_toggle выключает agi.bg_thoughts и сохраняет в settings")
+        r_tog2 = (await c.post("/api/mind_toggle", json={"key": "agi.bg_thoughts", "on": True}, headers=H)).json()
+        check(r_tog2["ok"] is True and store.setting("agi.bg_thoughts") == "1"
+              and r_tog2["toggles"]["agi.bg_thoughts"] is True,
+              "POST /api/mind_toggle включает agi.bg_thoughts обратно")
+
+        # 3. Конфиг лимитов с жёстким клампом по MIND_CONFIG_BOUNDS
+        r_bad_cfg = await c.post("/api/mind_config", json={"config": {"agi.nope": 10}}, headers=H)
+        check(r_bad_cfg.status_code == 400, "POST /api/mind_config отклоняет неизвестный параметр")
+        r_cfg_lo = (await c.post("/api/mind_config", json={"config": {
+            "agi.thought_min": 1,
+            "agi.goal_min": 5,
+            "agi.max_thoughts_hour": -10,
+            "agi.max_search_day": -2,
+            "agi.mc_max_steps": 0,
+        }}, headers=H)).json()
+        check(r_cfg_lo["ok"] is True
+              and r_cfg_lo["config"]["agi.thought_min"] == MIND_CONFIG_BOUNDS["agi.thought_min"][0]
+              and r_cfg_lo["config"]["agi.goal_min"] == MIND_CONFIG_BOUNDS["agi.goal_min"][0]
+              and r_cfg_lo["config"]["agi.max_thoughts_hour"] == MIND_CONFIG_BOUNDS["agi.max_thoughts_hour"][0]
+              and r_cfg_lo["config"]["agi.max_search_day"] == MIND_CONFIG_BOUNDS["agi.max_search_day"][0]
+              and r_cfg_lo["config"]["agi.mc_max_steps"] == MIND_CONFIG_BOUNDS["agi.mc_max_steps"][0]
+              and store.setting("agi.thought_min") == str(MIND_CONFIG_BOUNDS["agi.thought_min"][0]),
+              "POST /api/mind_config жёстко клампит заниженные значения по нижней границе")
+        r_cfg_hi = (await c.post("/api/mind_config", json={"config": {
+            "agi.thought_min": 9999,
+            "agi.goal_min": 99999,
+            "agi.max_thoughts_hour": 500,
+            "agi.max_search_day": 100,
+            "agi.mc_max_steps": 99,
+        }}, headers=H)).json()
+        check(r_cfg_hi["ok"] is True
+              and r_cfg_hi["config"]["agi.thought_min"] == MIND_CONFIG_BOUNDS["agi.thought_min"][1]
+              and r_cfg_hi["config"]["agi.goal_min"] == MIND_CONFIG_BOUNDS["agi.goal_min"][1]
+              and r_cfg_hi["config"]["agi.max_thoughts_hour"] == MIND_CONFIG_BOUNDS["agi.max_thoughts_hour"][1]
+              and r_cfg_hi["config"]["agi.max_search_day"] == MIND_CONFIG_BOUNDS["agi.max_search_day"][1]
+              and r_cfg_hi["config"]["agi.mc_max_steps"] == MIND_CONFIG_BOUNDS["agi.mc_max_steps"][1]
+              and store.setting("agi.mc_max_steps") == str(MIND_CONFIG_BOUNDS["agi.mc_max_steps"][1]),
+              "POST /api/mind_config жёстко клампит завышенные значения по верхней границе")
+        # Вернём рабочие значения
+        await c.post("/api/mind_config", json={"config": {"agi.thought_min": 30, "agi.max_thoughts_hour": 3}}, headers=H)
+
+        # 4. POST /api/think_now + GET /api/mind + GET /api/state (mind summary)
+        th = (await c.post("/api/think_now", json={}, headers=H)).json()
+        check(th["ok"] is True and th["thought"] and "осциллограф" in th["thought"]["text"]
+              and len(th["workspace"]) >= 1,
+              "POST /api/think_now генерирует мысль и обновляет Global Workspace")
+
+        # 5. Цели: add / set / FK-safe delete (с дочерней целью)
+        r_gbad = await c.post("/api/goal_add", json={"title": "   "}, headers=H)
+        check(r_gbad.status_code == 400, "POST /api/goal_add отклоняет пустое название")
+        gp = (await c.post("/api/goal_add", json={
+            "title": "Починить старый приёмник", "domain": "project", "why": "ловит короткие волны", "priority": 3
+        }, headers=H)).json()
+        gp_id = gp["id"]
+        gc = (await c.post("/api/goal_add", json={
+            "title": "Найти конденсатор для приёмника", "domain": "project", "priority": 2, "parent_id": gp_id
+        }, headers=H)).json()
+        gc_id = gc["id"]
+        check(gp["ok"] and gp_id and gc["ok"] and gc["goal"]["parent_id"] == gp_id,
+              "POST /api/goal_add создаёт родительскую и дочернюю цели")
+
+        gupd = (await c.post("/api/goal_set", json={"id": gc_id, "status": "paused", "progress": 0.45, "priority": 5}, headers=H)).json()
+        check(gupd["ok"] and gupd["goal"]["status"] == "paused"
+              and abs(gupd["goal"]["progress"] - 0.45) < 1e-6 and gupd["goal"]["priority"] == 5,
+              "POST /api/goal_set обновляет status/progress/priority")
+        await c.post("/api/goal_set", json={"id": gc_id, "status": "active"}, headers=H)
+
+        gdel = (await c.post("/api/goal_delete", json={"id": gp_id}, headers=H)).json()
+        child_row = store.one("SELECT id, parent_id FROM goals WHERE id=?", gc_id)
+        check(gdel["ok"] and store.val("SELECT id FROM goals WHERE id=?", gp_id) is None
+              and child_row is not None and child_row["parent_id"] is None,
+              "POST /api/goal_delete удаляет родительскую цель FK-безопасно (parent_id у дочерней → NULL)")
+
+        # 6. Убеждения: add / set (кламп 0.05..0.98) / FK-safe delete (с prediction_errors.lesson_id)
+        badd = (await c.post("/api/belief_add", json={
+            "domain": "chess", "rule": "Проверять вилки конём перед разменом ферзей", "confidence": 0.7
+        }, headers=H)).json()
+        bid = badd["id"]
+        check(badd["ok"] and bid and abs(badd["belief"]["confidence"] - 0.7) < 1e-6,
+              "POST /api/belief_add сохраняет убеждение")
+        bhi = (await c.post("/api/belief_set", json={"id": bid, "confidence": 5.0}, headers=H)).json()
+        blo = (await c.post("/api/belief_set", json={"id": bid, "confidence": -2.0}, headers=H)).json()
+        bst = (await c.post("/api/belief_set", json={"id": bid, "delta": 0.25, "status": "archived"}, headers=H)).json()
+        check(bhi["ok"] and abs(bhi["belief"]["confidence"] - 0.98) < 1e-6
+              and blo["ok"] and abs(blo["belief"]["confidence"] - 0.05) < 1e-6
+              and bst["ok"] and abs(bst["belief"]["confidence"] - 0.30) < 1e-6
+              and bst["belief"]["status"] == "archived",
+              "POST /api/belief_set клампит уверенность 0.05..0.98 и обновляет статус")
+        await c.post("/api/belief_set", json={"id": bid, "status": "active", "confidence": 0.75}, headers=H)
+
+        # Создаём ссылку prediction_errors.lesson_id -> bid и проверяем FK-безопасное удаление
+        pe_id = store.run(
+            "INSERT INTO prediction_errors(instance_id, domain, expected, actual, surprise, lesson_id, resolved, ts) "
+            "VALUES(?,?,?,?,?,?,0,?)",
+            iid, "chess", "ожидала спокойный эндшпиль", "зевнула вилку конём", 0.8, bid, clock.time(),
+        )
+        # Сначала проверим GET /api/mind целиком (пока belief и prediction_error оба на месте)
+        mind_snap = (await c.get("/api/mind", headers=H)).json()
+        check(mind_snap["available"] is True and len(mind_snap["workspace"]) >= 1
+              and len(mind_snap["goals"]) >= 1 and len(mind_snap["thoughts"]) >= 1
+              and len(mind_snap["beliefs"]) >= 1 and len(mind_snap["prediction_errors"]) >= 1
+              and "llm_today" in mind_snap["counters"],
+              "GET /api/mind возвращает полную сводку (workspace, goals, thoughts, beliefs, errors, counters)")
+
+        st_now = (await c.get("/api/state", headers=H)).json()
+        check(st_now["mind"]["active_goals"] >= 1 and "осциллограф" in st_now["mind"]["last_thought"]
+              and st_now["mind"]["recall_mode"] in ("hybrid_local", "hybrid_api", "fts_only"),
+              "GET /api/state включает компактную сводку mind")
+
+        # 7. GET /api/memory: diary kind ('day' и 'episode')
+        store.run("INSERT INTO diary(instance_id, day, text, kind, ts) VALUES(?,?,?,?,?)",
+                  iid, "2026-11-07", "Запись дня", "day", clock.time())
+        store.run("INSERT INTO diary(instance_id, day, text, kind, ts) VALUES(?,?,?,?,?)",
+                  iid, "2026-11-07", "Эпизодический итог дня", "episode", clock.time())
+        mem2 = (await c.get("/api/memory", headers=H)).json()
+        diary_kinds = {d.get("kind") for d in mem2["diary"]}
+        check("day" in diary_kinds and "episode" in diary_kinds and mem2.get("recall") is not None,
+              "GET /api/memory возвращает kind='episode' в дневнике и диагностику recall")
+
+        # 8. Гибридный GET /api/recall + POST /api/recall_reindex
+        reidx = (await c.post("/api/recall_reindex", json={"limit": 100}, headers=H)).json()
+        check(reidx["ok"] is True and reidx["diagnostics"] is not None
+              and reidx["diagnostics"]["vec_indexed"] > 0
+              and reidx["diagnostics"]["vec_total"] >= reidx["diagnostics"]["vec_indexed"],
+              f"POST /api/recall_reindex доиндексирует память ({reidx['diagnostics']['vec_indexed']}/{reidx['diagnostics']['vec_total']})")
+
+        rec_res = (await c.get("/api/recall?q=вилки+конём+осциллограф", headers=H)).json()
+        check(all(k in rec_res for k in ("facts", "messages", "events", "beliefs", "thoughts", "diagnostics"))
+              and len(rec_res["beliefs"]) >= 1 and len(rec_res["thoughts"]) >= 1
+              and rec_res["beliefs"][0]["via"] in ("fts", "vec", "fts+vec")
+              and "score" in rec_res["beliefs"][0] and "fts_score" in rec_res["beliefs"][0]
+              and "vec_score" in rec_res["beliefs"][0]
+              and rec_res["diagnostics"]["mode"] == "hybrid_local",
+              "GET /api/recall возвращает beliefs, thoughts, diagnostics и скоры fts/vec/via")
+
+        # Теперь удаляем убеждение, на которое ссылается prediction_errors.lesson_id -> FK-safe!
+        bdel = (await c.post("/api/belief_delete", json={"id": bid}, headers=H)).json()
+        pe_row = store.one("SELECT id, lesson_id FROM prediction_errors WHERE id=?", pe_id)
+        check(bdel["ok"] is True and store.val("SELECT id FROM beliefs WHERE id=?", bid) is None
+              and pe_row is not None and pe_row["lesson_id"] is None,
+              "POST /api/belief_delete удаляет убеждение FK-безопасно (prediction_errors.lesson_id → NULL)")
+
+        # 9. Роль embed в GET /api/models и POST /api/model_test (пустая цепочка и настроенный мок)
+        check("embed" in m_tts["roles"] and m_tts["roles"]["embed"] == [],
+              "роль embed присутствует в GET /api/models (по умолчанию пустая цепочка)")
+        te_empty = (await c.post("/api/model_test", json={"role": "embed"}, headers=H)).json()
+        check(te_empty["ok"] is True and "фоллбек" in (te_empty.get("note") or "").lower(),
+              "POST /api/model_test(role='embed') при пустой цепочке возвращает ok + локальный фоллбек")
+
+        await c.post("/api/model", json={"role": "embed", "chain": "bge-m3@main"}, headers=H)
+        te_api = (await c.post("/api/model_test", json={"role": "embed"}, headers=H)).json()
+        check(te_api["ok"] is True and te_api.get("dim") == 8 and te_api.get("model") == "bge-m3"
+              and llm.embed_calls and llm.embed_calls[-1] == ["проверка"],
+              "POST /api/model_test(role='embed') с моделью вызывает llm.embed(['проверка']) и возвращает dim")
+        # Проверяем гибридный GET /api/recall и reindex в API-режиме (hybrid_api)
+        reidx_api = (await c.post("/api/recall_reindex", json={"limit": 100}, headers=H)).json()
+        rec_api = (await c.get("/api/recall?q=осциллограф", headers=H)).json()
+        check(reidx_api["ok"] is True and rec_api["diagnostics"]["mode"] == "hybrid_api"
+              and rec_api["diagnostics"]["embed_model"] == "bge-m3",
+              "GET /api/recall в API-режиме использует embed_query и возвращает mode=hybrid_api")
+        await c.post("/api/model", json={"role": "embed", "chain": ""}, headers=H)
+
+        # 10. Minecraft в GET /api/life и POST /api/mc_action
+        lf_nomc = (await c.get("/api/life", headers=H)).json()
+        check(lf_nomc.get("minecraft") is None, "GET /api/life возвращает minecraft=None без платформы")
+
+        fake_mc = FakeMinecraft()
+        mind.platforms["minecraft"] = fake_mc
+        lf_mc = (await c.get("/api/life", headers=H)).json()
+        check(lf_mc["minecraft"] is not None and lf_mc["minecraft"]["in_world"] is True
+              and lf_mc["minecraft"]["world"] == "TestLAN",
+              "GET /api/life возвращает статус minecraft из status_dict()")
+
+        mc_sk = (await c.post("/api/mc_action", json={"action": "skill", "skill": "scan_area", "params": {"radius": 12}}, headers=H)).json()
+        check(mc_sk["ok"] is True and fake_mc.skills and fake_mc.skills[-1][0] == "scan_area",
+              "POST /api/mc_action(skill) безопасно вызывает send_skill")
+        mc_bad = await c.post("/api/mc_action", json={"action": "skill", "skill": "drop_table_evil"}, headers=H)
+        check(mc_bad.status_code == 400, "POST /api/mc_action отклоняет неизвестный навык")
+
+        mc_goal_empty = await c.post("/api/mc_action", json={"action": "goal", "goal": "  "}, headers=H)
+        check(mc_goal_empty.status_code == 400, "POST /api/mc_action(goal) отклоняет пустую цель")
+        if mind.cognition.mc_planner is not None:
+            started_goals = []
+            orig_run_goal = mind.cognition.mc_planner.run_goal
+            async def _spy_run_goal(cid_arg, iid_arg, g_text):
+                started_goals.append((cid_arg, iid_arg, g_text))
+                return {"ok": True, "status": "done", "steps": 0, "summary": "ok", "history": []}
+            mind.cognition.mc_planner.run_goal = _spy_run_goal
+            mc_g = (await c.post("/api/mc_action", json={"action": "goal", "goal": "добыть дрова"}, headers=H)).json()
+            await settle(mind, clock, seconds=0)
+            mind.cognition.mc_planner.run_goal = orig_run_goal
+            check(mc_g["ok"] is True and mc_g.get("started") is True
+                  and started_goals and started_goals[-1][2] == "добыть дрова",
+                  "POST /api/mc_action(goal) запускает ограниченный mc_planner.run_goal")
+
+        aborted_reasons = []
+        if mind.cognition.mc_planner is not None:
+            orig_abort = mind.cognition.mc_planner.abort
+            def _spy_abort(reason="owner_stop"):
+                aborted_reasons.append(reason)
+                return orig_abort(reason)
+            mind.cognition.mc_planner.abort = _spy_abort
+        mc_stop = (await c.post("/api/mc_action", json={"action": "stop"}, headers=H)).json()
+        check(mc_stop["ok"] is True and fake_mc.cancelled >= 1
+              and any(a.get("cmd") == "stop" for a in fake_mc.actions)
+              and (mind.cognition.mc_planner is None or "panel_stop" in aborted_reasons),
+              "POST /api/mc_action(stop) отменяет навык, прерывает mc_planner и шлёт stop")
+
+        # 11. CSRF защита на всех новых POST-эндпоинтах
+        csrf_eps = [
+            ("/api/mind_toggle", {"key": "agi.goals", "on": False}),
+            ("/api/mind_config", {"config": {"agi.thought_min": 20}}),
+            ("/api/think_now", {}),
+            ("/api/goal_add", {"title": "csrf goal"}),
+            ("/api/goal_set", {"id": gc_id, "status": "done"}),
+            ("/api/goal_delete", {"id": gc_id}),
+            ("/api/belief_set", {"id": 1, "confidence": 0.5}),
+            ("/api/belief_delete", {"id": 1}),
+            ("/api/recall_reindex", {}),
+            ("/api/mc_action", {"action": "stop"}),
+        ]
+        csrf_statuses = [(await c.post(ep, json=payload)).status_code for ep, payload in csrf_eps]
+        check(all(st == 403 for st in csrf_statuses),
+              f"CSRF отклоняет все {len(csrf_eps)} новых POST-эндпоинтов без заголовка (403)")
+
+        # 12. Изоляция instance_id для целей и убеждений
+        other_gid = mind.cognition.goals.add(other_iid, "Чужая цель другого пользователя", domain="life", priority=3)
+        other_bid = mind.cognition.beliefs.add_or_reinforce(other_iid, "social", "Чужое убеждение", confidence=0.7)
+        r_og_set = await c.post("/api/goal_set", json={"id": other_gid, "status": "done", "progress": 1.0}, headers=H)
+        r_og_del = await c.post("/api/goal_delete", json={"id": other_gid}, headers=H)
+        r_ob_set = await c.post("/api/belief_set", json={"id": other_bid, "confidence": 0.1}, headers=H)
+        r_ob_del = await c.post("/api/belief_delete", json={"id": other_bid}, headers=H)
+        other_g_row = store.one("SELECT status, progress FROM goals WHERE id=?", other_gid)
+        other_b_row = store.one("SELECT confidence, status FROM beliefs WHERE id=?", other_bid)
+        check(r_og_set.status_code == 404 and r_og_del.status_code == 404
+              and other_g_row is not None and other_g_row["status"] == "active"
+              and r_ob_set.status_code == 404 and r_ob_del.status_code == 404
+              and other_b_row is not None and abs(other_b_row["confidence"] - 0.7) < 1e-6,
+              "изоляция instance_id: чужие цели и убеждения нельзя изменить или удалить")
     await panel.stop()
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)

@@ -78,6 +78,12 @@ main{padding:12px 12px 0;max-width:720px;margin:0 auto}
 .conv .l{color:var(--hint);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .badge{width:10px;height:10px;border-radius:50%;background:var(--accent)}
 .tag{font-size:11px;padding:2px 7px;border-radius:6px;background:var(--bg2);color:var(--hint);white-space:nowrap}
+.tag.ok{background:color-mix(in srgb,var(--ok) 18%,transparent);color:var(--ok)}
+.tag.warn{background:var(--soft);color:var(--link)}
+.tag.bad{background:color-mix(in srgb,var(--danger) 16%,transparent);color:var(--danger)}
+.cfg-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--line)}
+.cfg-row:first-child{border-top:0;padding-top:2px}
+.cfg-row input[type="number"]{width:84px;flex:none;text-align:right;padding:6px 8px}
 .msgs{display:flex;flex-direction:column;gap:6px;max-height:52vh;overflow:auto;padding:4px 2px}
 .msg{max-width:84%;padding:8px 11px;border-radius:14px;background:var(--bg2);white-space:pre-wrap;word-wrap:break-word;font-size:14px}
 .msg.me{align-self:flex-end;background:var(--soft)}
@@ -85,10 +91,19 @@ main{padding:12px 12px 0;max-width:720px;margin:0 auto}
 .seg{display:flex;background:var(--bg2);border-radius:10px;padding:3px;gap:2px;margin-bottom:12px;overflow-x:auto}
 .seg button{flex:1;padding:7px 10px;border-radius:8px;font-size:13px;color:var(--hint);white-space:nowrap}
 .seg button.on{background:var(--card);color:var(--text);font-weight:600}
-nav{position:fixed;left:0;right:0;bottom:0;z-index:6;background:var(--bg);border-top:1px solid var(--line);display:flex;padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
-nav button{flex:1;display:flex;flex-direction:column;align-items:center;gap:2px;font-size:11px;color:var(--hint);padding:4px 0}
-nav button svg{width:22px;height:22px}
+nav{position:fixed;left:0;right:0;bottom:0;z-index:6;background:var(--bg);border-top:1px solid var(--line);display:flex;padding:5px 2px calc(5px + env(safe-area-inset-bottom));scrollbar-width:none}
+nav::-webkit-scrollbar{display:none}
+nav button{flex:1 1 0;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:10px;line-height:1.15;color:var(--hint);padding:4px 1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+nav button svg{width:20px;height:20px;flex:none}
 nav button.on{color:var(--link)}
+@media (max-width:359px){
+  nav{overflow-x:auto;-webkit-overflow-scrolling:touch;justify-content:flex-start;gap:2px;padding-left:4px;padding-right:4px}
+  nav button{flex:0 0 auto;min-width:52px;padding:4px 4px}
+}
+@media (min-width:520px){
+  nav button{font-size:11px;padding:4px 4px}
+  nav button svg{width:22px;height:22px}
+}
 table{width:100%;border-collapse:collapse;font-size:13px}
 td,th{padding:7px 4px;border-top:1px solid var(--line);text-align:left;vertical-align:top}
 th{color:var(--hint);font-weight:500;border-top:0}
@@ -136,6 +151,7 @@ main.wide{max-width:1500px}
 <nav id="nav">
   <button data-tab="she" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="5" width="16" height="13" rx="3"/><path d="M9 15c1.7 1.2 4.3 1.2 6 0M9 10h.01M15 10h.01" stroke-linecap="round"/></svg>Она</button>
   <button data-tab="chats"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 18l-1 3 4-2h9a3 3 0 0 0 3-3V7a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v8" stroke-linejoin="round"/></svg>Чаты</button>
+  <button data-tab="mind"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 4.5a3.5 3.5 0 0 0-3.5 3.5c0 .7.2 1.3.5 1.8A3.2 3.2 0 0 0 5 12.5a3.2 3.2 0 0 0 1.8 2.9 3 3 0 0 0 5.2 2.1V5.5a2.5 2.5 0 0 0-2.5-1z"/><path d="M14.5 4.5a3.5 3.5 0 0 1 3.5 3.5c0 .7-.2 1.3-.5 1.8a3.2 3.2 0 0 1 1.5 2.7 3.2 3.2 0 0 1-1.8 2.9 3 3 0 0 1-5.2 2.1V5.5a2.5 2.5 0 0 1 2.5-1z"/></svg>Разум</button>
   <button data-tab="memory"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 4h10l3 3v13H6z" stroke-linejoin="round"/><path d="M9 10h7M9 14h7" stroke-linecap="round"/></svg>Память</button>
   <button data-tab="life"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 18l5-6 4 3 6-8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="19" cy="7" r="1.5"/></svg>Жизнь</button>
   <button data-tab="models"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4" stroke-linecap="round"/></svg>Модели</button>
@@ -153,7 +169,14 @@ const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const haptic = t => { try { tg && tg.HapticFeedback.impactOccurred(t || "light"); } catch (e) {} };
 const view = $("#view");
-let tab = "she", state = {}, timer = null, convOpen = null, memSeg = "facts";
+let tab = "she", state = {}, timer = null, convOpen = null, memSeg = "facts", mindSeg = "workspace", thoughtFilter = "all";
+function recallModeBadge(mode, model, fts) {
+  const lex = fts === false ? "LIKE" : "FTS5";
+  if (mode === "hybrid_api") return ["ok", lex + " + API" + (model ? " (" + model + ")" : "")];
+  if (mode === "hybrid_local") return ["ok", lex + " + local:ngram256"];
+  if (mode === "fts_only") return ["warn", fts === false ? "Упрощённый поиск" : "Только FTS5"];
+  return ["", "Поиск выключен"];
+}
 
 async function api(name, body) {
   const opt = { headers: { "X-Init-Data": tg ? tg.initData : "", "X-Pur-Panel": "1" } };
@@ -202,6 +225,19 @@ async function renderShe() {
       ${[-5, -1, 1, 5].map(d => `<button class="btn ghost sm" style="flex:1" data-bond="${d}">${d > 0 ? "+" : ""}${d}</button>`).join("")}
     </div>
   </div>`}
+  ${s.mind ? (() => {
+    const rb = recallModeBadge(s.mind.recall_mode, s.mind.embed_model, s.mind.fts_enabled);
+    return `<div class="card stack">
+    <div class="row between"><h2 style="margin:0">Разум</h2><button class="btn sec sm" id="openMind">Открыть</button></div>
+    <div class="row wrap" style="gap:6px">
+      <span class="pill"><span class="dot ${s.mind.enabled ? "ok" : "bad"}"></span>${s.mind.enabled ? "включён" : "пауза"} · ${s.mind.toggles_on}/${s.mind.toggles_total}</span>
+      <span class="pill">целей: ${s.mind.active_goals}</span>
+      <span class="pill">убеждений: ${s.mind.active_beliefs}</span>
+      <span class="pill"><span class="dot ${rb[0]}"></span>${esc(rb[1])}</span>
+    </div>
+    ${s.mind.last_thought ? `<div class="thought">${esc(s.mind.last_thought)}<div class="muted small" style="margin-top:4px">${s.mind.last_thought_kind === "bg" ? "фоновая мысль" : "мысль в диалоге"}${s.mind.last_thought_ts ? " · " + esc(s.mind.last_thought_ts) : ""}</div></div>` : '<div class="muted small">мыслей пока нет</div>'}
+  </div>`;
+  })() : ""}
   <div class="card">
     <h2>Сегодня</h2>
     <div class="grid2">
@@ -230,7 +266,293 @@ async function renderShe() {
     </div>
   </div>`;
   view.querySelectorAll("[data-bond]").forEach(b => b.onclick = async () => { await act("bond", { delta: +b.dataset.bond }); renderShe(); });
+  const om = $("#openMind"); if (om) om.onclick = () => show("mind");
   $("#fast").onclick = async () => { await act("fast", { on: !s.fast }, !s.fast ? "Отладка включена" : "Обычный режим"); renderShe(); };
+}
+
+// ---------- Разум ----------
+const SLOT_RU = { thought: "мысль", goal: "цель", error: "неожиданность", prediction_error: "неожиданность", uncertainty: "сомнение", curiosity: "интерес", plan: "план", mc: "майнкрафт", mc_plan: "майнкрафт", mood: "настроение" };
+const TOGGLE_META = [
+  ["agi.enabled", "Разум (главный рубильник)", "включает или ставит на паузу весь когнитивный слой"],
+  ["agi.bg_thoughts", "Фоновые мысли", "внутренний поток размышлений вне чата и сна"],
+  ["agi.goals", "Целеполагание", "автономные цели и мягкий фокус занятий"],
+  ["agi.embeddings", "Векторная память", "гибридный поиск FTS5 + эмбеддинги"],
+  ["agi.metacog", "Метакогниция", "уверенность, ожидания и ошибки предсказания"],
+  ["agi.mc_autonomy", "Автономность Minecraft", "многошаговый планировщик в игре"],
+];
+const CFG_META = [
+  ["agi.thought_min", "Интервал фоновых мыслей", "мин"],
+  ["agi.goal_min", "Пересмотр целей", "мин"],
+  ["agi.max_thoughts_hour", "Макс. фоновых мыслей в час", "шт/ч"],
+  ["agi.max_search_day", "Макс. поисков любопытства в день", "шт/д"],
+  ["agi.mc_max_steps", "Макс. шагов плана Minecraft", "шагов"],
+];
+const GDOMAIN = { life: "Жизнь", social: "Общение", curiosity: "Любопытство", project: "Проект", mc: "Minecraft", chess: "Шахматы", tricky: "Tricky Towers" };
+const GSTATUS = { active: "активна", paused: "пауза", done: "готово", abandoned: "снята" };
+const BDOMAIN = { social: "Общение", self: "О себе", world: "Мир", chess: "Шахматы", tricky: "Tricky Towers", mc: "Minecraft", general: "Общее" };
+const BSTATUS = { active: "активно", revised: "пересмотрено", archived: "архив" };
+const SHARED_RU = { 0: "можно рассказать", 1: "рассказала", 2: "внутренняя" };
+
+async function renderMind() {
+  const m = await api("mind");
+  const segs = [["workspace", "Рабочая память"], ["goals", "Цели"], ["thoughts", "Поток мыслей"], ["beliefs", "Убеждения"]];
+  const cnt = m.counters || {};
+  let body = "";
+
+  if (mindSeg === "workspace") {
+    const rb = m.recall ? recallModeBadge(m.recall.mode, m.recall.embed_model, m.recall.fts_enabled) : null;
+    body = `
+    <div class="card stack">
+      <div class="row between wrap" style="gap:8px">
+        <div class="row wrap" style="gap:6px">
+          <span class="pill"><span class="dot ${m.enabled ? "ok" : "bad"}"></span>${m.enabled ? "разум активен" : "разум на паузе"}</span>
+          ${rb ? `<span class="pill"><span class="dot ${rb[0]}"></span>${esc(rb[1])}</span>` : ""}
+        </div>
+        <button class="btn sm" id="thinkNow" ${m.available ? "" : "disabled"}>Подумать сейчас</button>
+      </div>
+      ${m.available ? "" : '<p class="muted small" style="margin:0">Когнитивный движок ещё не подключён — настройки и тумблеры сохраняются в базе.</p>'}
+      <div class="grid2">
+        <div class="stat"><b>${cnt.thoughts_hour || 0}/${cnt.max_thoughts_hour ?? 3}</b><span class="muted small">мыслей за час · сегодня ${cnt.thoughts_today || 0}</span></div>
+        <div class="stat"><b>${cnt.active_goals || 0} / ${cnt.active_beliefs || 0}</b><span class="muted small">целей / убеждений</span></div>
+        <div class="stat"><b>${cnt.searches_today || 0}/${cnt.max_search_day ?? 2}</b><span class="muted small">поисков любопытства</span></div>
+        <div class="stat"><b>${cnt.llm_smart_today || 0}</b><span class="muted small">smart LLM сегодня (всего ${cnt.llm_today || 0})</span></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Рабочая память (${(m.workspace || []).length})</h2>
+      <ul class="list">${(m.workspace || []).map(it => {
+        const sal = it.effective_salience != null ? it.effective_salience : (it.salience || 0);
+        const pct = Math.round(sal * 100);
+        return `<li><div class="grow">
+          <div class="row between" style="gap:6px"><span class="tag warn">${esc(SLOT_RU[it.slot] || it.slot)}</span><span class="muted small">${pct}%${it.updated_str ? " · " + esc(it.updated_str) : ""}</span></div>
+          <div style="margin-top:4px">${esc(it.content)}</div>
+          ${meter(sal, 1, sal >= 0.7 ? "var(--accent)" : "var(--ok)")}
+        </div></li>`;
+      }).join("") || '<li class="empty">фокус внимания пока пуст</li>'}</ul>
+    </div>
+    <div class="card">
+      <h2>Ошибки предсказания (${(m.prediction_errors || []).length})</h2>
+      <ul class="list">${(m.prediction_errors || []).slice(0, 10).map(pe => {
+        const sp = Math.round((pe.surprise || 0) * 100);
+        return `<li><div class="grow">
+          <div class="row wrap" style="gap:6px">
+            <span class="tag">${esc(BDOMAIN[pe.domain] || pe.domain)}</span>
+            <span class="tag ${sp >= 70 ? "bad" : sp >= 50 ? "warn" : ""}">удивление ${sp}%</span>
+            <span class="tag ${pe.resolved ? "ok" : ""}">${pe.resolved ? "разобрано" : "открыто"}</span>
+            <span class="muted small">${esc(pe.when || "")}</span>
+          </div>
+          <div class="small" style="margin-top:4px"><span class="muted">ждала:</span> ${esc(pe.expected)}</div>
+          <div class="small"><span class="muted">вышло:</span> ${esc(pe.actual)}</div>
+        </div></li>`;
+      }).join("") || '<li class="empty">расхождений ожиданий пока не было</li>'}</ul>
+    </div>
+    <div class="card">
+      <h2>Модули разума</h2>
+      <ul class="list">${TOGGLE_META.map(([k, title, desc]) => {
+        const on = !!(m.toggles && m.toggles[k]);
+        return `<li><div class="grow"><div style="font-weight:600">${esc(title)}</div><div class="muted small">${esc(desc)}</div></div>
+          <button class="switch ${on ? "on" : ""}" data-toggle="${esc(k)}" data-on="${on ? 1 : 0}" aria-label="${esc(title)}"></button></li>`;
+      }).join("")}</ul>
+    </div>
+    <div class="card stack">
+      <h2>Лимиты и интервалы</h2>
+      <div>${CFG_META.map(([k, label, unit]) => {
+        const b = (m.bounds && m.bounds[k]) || [0, 999];
+        const v = m.config && m.config[k] != null ? m.config[k] : b[0];
+        return `<div class="cfg-row"><div class="grow"><div>${esc(label)}</div><div class="muted small">${b[0]}–${b[1]} ${esc(unit)}</div></div>
+          <input type="number" data-cfg="${esc(k)}" min="${b[0]}" max="${b[1]}" value="${v}"></div>`;
+      }).join("")}</div>
+      <button class="btn sec" id="saveCfg" style="width:100%">Сохранить лимиты</button>
+    </div>`;
+  }
+
+  if (mindSeg === "goals") {
+    const goals = m.goals || [];
+    body = `
+    <div class="card stack">
+      <h2>Добавить цель</h2>
+      <input id="gtitle" placeholder="Например: разобраться со старым радиоприёмником">
+      <input id="gwhy" placeholder="Зачем это ей (необязательно)">
+      <div class="row">
+        <select id="gdom" style="flex:1">${Object.entries(GDOMAIN).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+        <select id="gprio" style="width:auto">${[1,2,3,4,5].map(n => `<option value="${n}" ${n === 2 ? "selected" : ""}>приоритет ${n}</option>`).join("")}</select>
+      </div>
+      <button class="btn" id="addGoal" style="width:100%" ${m.available ? "" : "disabled"}>Добавить цель</button>
+    </div>
+    ${goals.length ? goals.map(g => {
+      const pct = Math.round((g.progress || 0) * 100);
+      const stCls = g.status === "active" ? "ok" : g.status === "paused" ? "warn" : "";
+      const nextProg = Math.min(1, +((g.progress || 0) + 0.25).toFixed(2));
+      return `<div class="card stack">
+        <div class="row between" style="align-items:flex-start;gap:8px">
+          <div class="grow">
+            <div style="font-weight:600">${esc(g.title)}</div>
+            <div class="row wrap" style="gap:5px;margin-top:5px">
+              <span class="tag ${stCls}">${esc(GSTATUS[g.status] || g.status)}</span>
+              <span class="tag">${esc(GDOMAIN[g.domain] || g.domain)}</span>
+              <span class="tag">P${g.priority || 2}</span>
+              ${g.bias_act ? `<span class="tag">занятие: ${esc(g.bias_act)}</span>` : ""}
+              ${g.bias_project ? `<span class="tag">проект: ${esc(g.bias_project)}</span>` : ""}
+            </div>
+          </div>
+          <button class="x" data-gdel="${g.id}" aria-label="Удалить">✕</button>
+        </div>
+        ${g.why ? `<p class="muted small" style="margin:0">${esc(g.why)}</p>` : ""}
+        <div>
+          <div class="row between small muted"><span>прогресс</span><span>${pct}%${g.updated_str ? " · " + esc(g.updated_str) : ""}</span></div>
+          ${meter(g.progress || 0, 1, g.status === "done" ? "var(--ok)" : "var(--accent)")}
+        </div>
+        ${g.steps && g.steps.length ? `<ul class="list">${g.steps.map(s => `<li style="padding:5px 0"><span class="small">${s.done ? "✓" : "○"}</span><span class="grow small ${s.done ? "muted" : ""}">${esc(s.text || "")}</span></li>`).join("")}</ul>` : ""}
+        <div class="row wrap" style="gap:6px">
+          ${g.status === "active" && pct < 100 ? `<button class="btn ghost sm" data-gset="${g.id}" data-prog="${nextProg}">+25%</button>` : ""}
+          ${g.status === "active" ? `<button class="btn ghost sm" data-gset="${g.id}" data-st="paused">Пауза</button>` : ""}
+          ${g.status === "paused" ? `<button class="btn sec sm" data-gset="${g.id}" data-st="active">Возобновить</button>` : ""}
+          ${g.status !== "done" ? `<button class="btn sec sm" data-gset="${g.id}" data-st="done" data-prog="1">Готово</button>` : ""}
+        </div>
+      </div>`;
+    }).join("") : '<div class="empty">целей пока нет</div>'}`;
+  }
+
+  if (mindSeg === "thoughts") {
+    const allTh = m.thoughts || [];
+    const list = thoughtFilter === "all" ? allTh : allTh.filter(x => x.kind === thoughtFilter);
+    body = `
+    <div class="card row between wrap" style="gap:8px">
+      <div class="row" style="gap:6px">
+        ${[["all", "Все"], ["bg", "Фон"], ["dialogue", "Диалог"]].map(([k, lbl]) =>
+          `<button class="btn ${thoughtFilter === k ? "sec" : "ghost"} sm" data-thf="${k}">${lbl}</button>`).join("")}
+      </div>
+      <button class="btn sm" id="thinkNow" ${m.available ? "" : "disabled"}>Подумать сейчас</button>
+    </div>
+    ${list.length ? list.map(th => {
+      const sal = Math.round((th.salience || 0) * 100);
+      return `<div class="card stack">
+        <div class="row wrap between" style="gap:6px">
+          <div class="row wrap" style="gap:5px">
+            <span class="tag ${th.kind === "bg" ? "warn" : ""}">${th.kind === "bg" ? "фон" : "диалог"}</span>
+            ${th.trigger ? `<span class="tag">${esc(th.trigger)}</span>` : ""}
+            <span class="tag">важн. ${sal}%</span>
+            <span class="tag ${th.shared === 0 ? "ok" : ""}">${esc(SHARED_RU[th.shared] ?? String(th.shared))}</span>
+            ${th.confidence != null ? `<span class="tag">увер. ${Math.round(th.confidence * 100)}%</span>` : ""}
+          </div>
+          <span class="muted small">${esc(th.when || "")}</span>
+        </div>
+        <div class="thought">${esc(th.text)}</div>
+        ${th.uncertainty ? `<div class="muted small">сомнение: ${esc(th.uncertainty)}</div>` : ""}
+        ${th.expectation ? `<div class="muted small">ожидание: ${esc(th.expectation)}</div>` : ""}
+      </div>`;
+    }).join("") : '<div class="empty">мыслей в потоке пока нет</div>'}`;
+  }
+
+  if (mindSeg === "beliefs") {
+    const beliefs = m.beliefs || [];
+    const groups = {};
+    beliefs.forEach(b => (groups[b.domain || "general"] = groups[b.domain || "general"] || []).push(b));
+    body = `
+    <div class="card stack">
+      <h2>Добавить убеждение / урок</h2>
+      <input id="brule" placeholder="Практический вывод или правило на будущее">
+      <div class="row">
+        <select id="bdom" style="flex:1">${Object.entries(BDOMAIN).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
+        <select id="bconf" style="width:auto">${[0.4, 0.6, 0.75, 0.9].map(v => `<option value="${v}" ${v === 0.6 ? "selected" : ""}>уверенность ${Math.round(v * 100)}%</option>`).join("")}</select>
+      </div>
+      <button class="btn" id="addBelief" style="width:100%">Сохранить убеждение</button>
+    </div>
+    ${Object.keys(groups).length ? Object.entries(groups).map(([dom, list]) => `<div class="card">
+      <h2>${esc(BDOMAIN[dom] || dom)} (${list.length})</h2>
+      <ul class="list">${list.map(b => {
+        const pct = Math.round((b.confidence || 0) * 100);
+        const inactive = b.status !== "active";
+        return `<li><div class="grow">
+          <div class="${inactive ? "muted" : ""}">${inactive ? `<s>${esc(b.rule)}</s>` : esc(b.rule)}</div>
+          <div class="row wrap" style="gap:5px;margin-top:5px">
+            ${inactive ? `<span class="tag">${esc(BSTATUS[b.status] || b.status)}</span>` : ""}
+            <span class="muted small">${pct}% · подтв. ${b.evidence || 1}${b.errors ? " · ош. " + b.errors : ""}${b.about ? " · " + esc(b.about) : ""}${b.updated_str ? " · " + esc(b.updated_str) : ""}</span>
+          </div>
+          ${meter(b.confidence || 0, 1, inactive ? "var(--hint)" : (pct >= 75 ? "var(--ok)" : "var(--accent)"))}
+          <div class="row wrap" style="gap:6px;margin-top:6px">
+            <button class="btn ghost sm" data-bdelta="${b.id}" data-d="-0.1">−10%</button>
+            <button class="btn ghost sm" data-bdelta="${b.id}" data-d="0.1">+10%</button>
+            <button class="btn ghost sm" data-bst="${b.id}" data-st="${inactive ? "active" : "archived"}">${inactive ? "Вернуть" : "В архив"}</button>
+          </div>
+        </div><button class="x" data-bdel="${b.id}" aria-label="Удалить">✕</button></li>`;
+      }).join("")}</ul>
+    </div>`).join("") : '<div class="empty">убеждений и уроков пока нет</div>'}`;
+  }
+
+  view.innerHTML = `<div class="seg">${segs.map(([k, t]) => `<button data-mseg="${k}" class="${mindSeg === k ? "on" : ""}">${t}</button>`).join("")}</div>${body}`;
+  view.querySelectorAll("[data-mseg]").forEach(b => b.onclick = () => { mindSeg = b.dataset.mseg; renderMind(); });
+
+  const tn = $("#thinkNow");
+  if (tn) tn.onclick = async () => {
+    tn.disabled = true; tn.textContent = "Думает…";
+    try {
+      const r = await api("think_now", {});
+      toast(r.thought && r.thought.text ? "Мысль: " + r.thought.text.slice(0, 80) : "Мысль обновлена");
+    } catch (e) { toast("Ошибка: " + e.message); }
+    finally { renderMind(); }
+  };
+
+  view.querySelectorAll("[data-toggle]").forEach(b => b.onclick = async () => {
+    await act("mind_toggle", { key: b.dataset.toggle, on: b.dataset.on !== "1" });
+    renderMind();
+  });
+
+  const sc = $("#saveCfg");
+  if (sc) sc.onclick = async () => {
+    const config = {};
+    view.querySelectorAll("[data-cfg]").forEach(inp => { config[inp.dataset.cfg] = inp.value.trim() === "" ? null : Number(inp.value); });
+    await act("mind_config", { config }, "Лимиты сохранены");
+    renderMind();
+  };
+
+  const ag = $("#addGoal");
+  if (ag) ag.onclick = async () => {
+    const title = $("#gtitle").value.trim();
+    if (!title) return toast("Введи название цели");
+    await act("goal_add", { title, why: $("#gwhy").value.trim(), domain: $("#gdom").value, priority: +$("#gprio").value }, "Цель добавлена");
+    renderMind();
+  };
+
+  view.querySelectorAll("[data-gset]").forEach(b => b.onclick = async () => {
+    const payload = { id: +b.dataset.gset };
+    if (b.dataset.st) payload.status = b.dataset.st;
+    if (b.dataset.prog != null && b.dataset.prog !== "") payload.progress = +b.dataset.prog;
+    await act("goal_set", payload);
+    renderMind();
+  });
+
+  view.querySelectorAll("[data-gdel]").forEach(b => b.onclick = async () => {
+    if (!(await confirmSheet("Удалить эту цель?", "Удалить"))) return;
+    await act("goal_delete", { id: +b.dataset.gdel }, "Цель удалена");
+    renderMind();
+  });
+
+  view.querySelectorAll("[data-thf]").forEach(b => b.onclick = () => { thoughtFilter = b.dataset.thf; renderMind(); });
+
+  const ab = $("#addBelief");
+  if (ab) ab.onclick = async () => {
+    const rule = $("#brule").value.trim();
+    if (!rule) return toast("Введи текст убеждения");
+    await act("belief_add", { rule, domain: $("#bdom").value, confidence: +$("#bconf").value }, "Убеждение сохранено");
+    renderMind();
+  };
+
+  view.querySelectorAll("[data-bdelta]").forEach(b => b.onclick = async () => {
+    await act("belief_set", { id: +b.dataset.bdelta, delta: +b.dataset.d });
+    renderMind();
+  });
+
+  view.querySelectorAll("[data-bst]").forEach(b => b.onclick = async () => {
+    await act("belief_set", { id: +b.dataset.bst, status: b.dataset.st });
+    renderMind();
+  });
+
+  view.querySelectorAll("[data-bdel]").forEach(b => b.onclick = async () => {
+    if (!(await confirmSheet("Удалить это убеждение?", "Удалить"))) return;
+    await act("belief_delete", { id: +b.dataset.bdel }, "Убеждение удалено");
+    renderMind();
+  });
 }
 
 // ---------- Чаты ----------
@@ -354,10 +676,20 @@ async function renderMemory() {
       <p class="muted small" style="margin:0">Она спросит, как прошло, через пару часов после этого времени (если указана только дата — вечером).</p></div>
     <div class="card"><ul class="list">${m.loops.map(x => `<li><div class="grow">${esc(x.text)}<div class="muted small">${esc(LSTATUS[x.status] || x.status)} · ${x.status === "open" ? (x.in ? "спросит через " + esc(x.in) : "пора спросить") : esc(x.when)} · «${esc(x.ask)}»</div></div>
       ${x.status === "open" || x.status === "asked" ? `<button class="btn ghost sm" data-loop="${x.id}" data-st="closed">Закрыть</button>` : ""}<button class="x" data-ldel="${x.id}">✕</button></li>`).join("") || '<li class="empty">пока ничего не помнит про твои дела — запомнит из разговора</li>'}</ul></div>`;
-  if (memSeg === "search") body = `<div class="card stack"><div class="row"><input id="rq" placeholder="Что она помнит про… (лось, работа, игры)" value="${esc(recallQ)}"><button class="btn sm" id="rgo">Найти</button></div>
-    <p class="muted small" style="margin:0">${m.fts ? "полнотекстовый поиск: так она сама вспоминает к теме разговора" : "поиск упрощённый (SQLite без FTS5)"}</p></div><div id="rres"></div>`;
+  if (memSeg === "search") {
+    const diag = m.recall;
+    const rb = diag ? recallModeBadge(diag.mode, diag.embed_model, diag.fts_enabled) : (m.fts ? ["warn", "Только FTS5"] : ["", "Упрощённый поиск"]);
+    body = `<div class="card stack"><div class="row"><input id="rq" placeholder="Что она помнит про… (лось, работа, игры)" value="${esc(recallQ)}"><button class="btn sm" id="rgo">Найти</button></div>
+    <div class="row between wrap" style="gap:6px" id="rdiag">
+      <div class="row wrap" style="gap:6px">
+        <span class="pill"><span class="dot ${rb[0]}"></span>${esc(rb[1])}</span>
+        ${diag ? `<span class="muted small">векторы: ${diag.vec_indexed}/${diag.vec_total}</span>` : ""}
+      </div>
+      <button class="btn sec sm" id="reindex">Переиндексировать</button>
+    </div></div><div id="rres"></div>`;
+  }
   if (memSeg === "notes") body = `<div class="card"><ul class="list">${m.notes.map(n => `<li><div class="grow">${esc(n.text)}<div class="muted small">${esc(n.day)}</div></div><button class="x" data-del="diary_delete" data-id="${n.id}">✕</button></li>`).join("") || '<li class="empty">заметок нет</li>'}</ul></div>`;
-  if (memSeg === "diary") body = m.diary.map(d => `<div class="card"><div class="row between"><h2 style="margin:0">${esc(d.day)}</h2><button class="x" data-del="diary_delete" data-id="${d.id}">✕</button></div><p style="margin:8px 0 0">${esc(d.text)}</p></div>`).join("") || '<div class="empty">записей пока нет — дневник пишется ночью</div>';
+  if (memSeg === "diary") body = m.diary.map(d => `<div class="card"><div class="row between"><h2 style="margin:0">${esc(d.day)}${d.kind === "episode" ? ' <span class="tag warn" style="margin-left:6px;text-transform:none">· итог</span>' : ""}</h2><button class="x" data-del="diary_delete" data-id="${d.id}">✕</button></div><p style="margin:8px 0 0">${esc(d.text)}</p></div>`).join("") || '<div class="empty">записей пока нет — дневник пишется ночью</div>';
   if (memSeg === "people") body = m.people.map(p => `<div class="card"><div class="row between"><b>${esc(p.name)}</b><span class="tag">${p.scope === "private" ? "личка" : "группы"}</span></div><p style="margin:8px 0 0">${esc(p.text)}</p><p class="muted small" style="margin:6px 0 0">${esc(p.ts)}</p></div>`).join("") || '<div class="empty">портретов нет</div>';
   if (memSeg === "bond") body = `<div class="card"><table><tr><th>когда</th><th>почему</th><th class="n">изм.</th></tr>${m.bond_log.map(r => `<tr><td class="muted">${esc(r.ts)}</td><td>${esc(r.reason)}</td><td class="n" style="color:${r.delta >= 0 ? "var(--ok)" : "var(--danger)"}">${r.delta > 0 ? "+" : ""}${r.delta}</td></tr>`).join("") || '<tr><td colspan="3" class="empty">истории нет</td></tr>'}</table></div>`;
   view.innerHTML = `<div class="seg">${segs.map(([k, t]) => `<button data-seg="${k}" class="${memSeg === k ? "on" : ""}">${t}</button>`).join("")}</div>${body}`;
@@ -372,12 +704,42 @@ async function renderMemory() {
   const al = $("#addloop"); if (al) al.onclick = async () => { const t = $("#lt").value.trim(), w = $("#lw").value.trim(); if (!t || !w) return toast("Нужно дело и дата"); await act("loop_add", { text: t, when: w }, "Запомнила"); renderMemory(); };
   const rg = $("#rgo");
   if (rg) {
+    const viaBadge = x => {
+      if (!x.via) return "";
+      const cls = x.via === "fts+vec" ? "ok" : x.via === "vec" ? "warn" : "";
+      const sim = x.vec_score ? ` ${Math.round(x.vec_score * 100)}%` : "";
+      return `<span class="tag ${cls}">${esc(x.via)}${sim}</span>`;
+    };
+    const updateDiag = diag => {
+      const el = $("#rdiag");
+      if (!el || !diag) return;
+      const rb = recallModeBadge(diag.mode, diag.embed_model, diag.fts_enabled);
+      el.innerHTML = `<div class="row wrap" style="gap:6px"><span class="pill"><span class="dot ${rb[0]}"></span>${esc(rb[1])}</span><span class="muted small">векторы: ${diag.vec_indexed}/${diag.vec_total}</span></div><button class="btn sec sm" id="reindex">Переиндексировать</button>`;
+      bindReindex();
+    };
+    const bindReindex = () => {
+      const rb = $("#reindex");
+      if (!rb) return;
+      rb.onclick = async () => {
+        rb.disabled = true; rb.textContent = "Индексация…";
+        try {
+          const r = await act("recall_reindex", { limit: 100 });
+          toast(`Проиндексировано: ${r.indexed || 0}`);
+          if (r.diagnostics) updateDiag(r.diagnostics);
+        } finally { const b2 = $("#reindex"); if (b2) { b2.disabled = false; b2.textContent = "Переиндексировать"; } }
+      };
+    };
+    bindReindex();
     const go = async () => {
       recallQ = $("#rq").value.trim(); if (!recallQ) return;
       const r = await api("recall?q=" + encodeURIComponent(recallQ));
-      $("#rres").innerHTML = `<div class="card"><h2>Факты</h2><ul class="list">${r.facts.map(f => `<li><span class="tag">${esc(FKIND[f.kind] || f.kind || "")}</span><span class="grow">${esc(f.text)}</span></li>`).join("") || '<li class="empty">—</li>'}</ul></div>
-        <div class="card"><h2>Из разговоров</h2><ul class="list">${r.messages.map(x => `<li><div class="grow">${x.role === "assistant" ? "она" : "ты"}: ${esc(x.text)}<div class="muted small">${esc(x.ts)}</div></div></li>`).join("") || '<li class="empty">—</li>'}</ul></div>
-        <div class="card"><h2>Из её жизни</h2><ul class="list">${r.events.map(x => `<li><div class="grow">${esc(x.text)}<div class="muted small">${esc(x.ts)}</div></div></li>`).join("") || '<li class="empty">—</li>'}</ul></div>`;
+      if (r.diagnostics) updateDiag(r.diagnostics);
+      $("#rres").innerHTML = `<div class="card"><h2>Факты</h2><ul class="list">${(r.facts || []).map(f => `<li><span class="tag">${esc(FKIND[f.kind] || f.kind || "")}</span><span class="grow">${esc(f.text)}</span>${viaBadge(f)}</li>`).join("") || '<li class="empty">—</li>'}</ul></div>
+        <div class="card"><h2>Убеждения</h2><ul class="list">${(r.beliefs || []).map(b => `<li><span class="tag">${esc(BDOMAIN[b.domain] || b.domain || "")}</span><div class="grow">${esc(b.rule || b.text)}<div class="muted small">уверенность ${Math.round((b.confidence || 0) * 100)}%</div></div>${viaBadge(b)}</li>`).join("") || '<li class="empty">—</li>'}</ul></div>
+        <div class="card"><h2>Мысли</h2><ul class="list">${(r.thoughts || []).map(t => `<li><span class="tag ${t.kind === "bg" ? "warn" : ""}">${t.kind === "bg" ? "фон" : "диалог"}</span><div class="grow">${esc(t.text)}<div class="muted small">${esc(t.ts || "")}</div></div>${viaBadge(t)}</li>`).join("") || '<li class="empty">—</li>'}</ul></div>
+        <div class="card"><h2>Из разговоров</h2><ul class="list">${(r.messages || []).map(x => `<li><div class="grow">${x.role === "assistant" ? "она" : "ты"}: ${esc(x.text)}<div class="muted small">${esc(x.ts)}</div></div>${viaBadge(x)}</li>`).join("") || '<li class="empty">—</li>'}</ul></div>
+        <div class="card"><h2>Из её жизни</h2><ul class="list">${(r.events || []).map(x => `<li><div class="grow">${esc(x.text)}<div class="muted small">${esc(x.ts)}</div></div>${viaBadge(x)}</li>`).join("") || '<li class="empty">—</li>'}</ul></div>
+        ${(r.diary && r.diary.length) ? `<div class="card"><h2>Дневник</h2><ul class="list">${r.diary.map(d => `<li><div class="grow"><span class="tag">${esc(d.day)}${d.kind === "episode" ? " · итог" : ""}</span> ${esc(d.text)}</div>${viaBadge(d)}</li>`).join("")}</ul></div>` : ""}`;
     };
     rg.onclick = go; $("#rq").onkeydown = e => { if (e.key === "Enter") go(); };
     if (recallQ) go();
@@ -431,7 +793,7 @@ async function renderLife() {
   }
   const ini = l.initiative;
   if (ini) {
-    const KIND = { event: "случилось", beat: "откровение", miss: "соскучилась", morning: "утро", loop: "его дела", chess: "шахматы" };
+    const KIND = { event: "случилось", beat: "откровение", miss: "соскучилась", morning: "утро", loop: "его дела", chess: "шахматы", curiosity: "любопытство", goal: "цель" };
     html += `<div class="card"><h2>Напишет первой?</h2>
       ${ini.plan ? `<p style="margin:0"><b style="color:var(--link)">собирается через ${esc(ini.plan.in)}</b> — ${esc(KIND[ini.plan.kind] || ini.plan.kind)}</p><p class="muted small" style="margin:4px 0 0">${esc(ini.plan.reason)}</p>`
         : `<p style="margin:0">${ini.blocked ? "нет: " + esc(ini.blocked) : (ini.candidates.length ? "скоро может" : "пока не о чем")}</p>`}
@@ -456,6 +818,33 @@ async function renderLife() {
         ? `<p class="muted small" style="margin:0">${tr.in_match ? `матч: <b style="color:var(--text)">${esc(tr.mode || "партия")}</b>` : `на связи (${esc(tr.scene || "меню")})`} · бот ${tr.bot_enabled ? "играет" : "на паузе"} (${tr.skill}%)${tr.pur_height != null ? ` · башня ${tr.pur_height} м` : ""}${tr.opp_height != null ? ` vs ${tr.opp_height} м` : ""}</p>`
         : `<p class="muted small" style="margin:0">игра сейчас не запущена</p>`}
       <p class="muted small" style="margin:6px 0 0">общий счёт: Пур ${sc.her || 0}–${sc.his || 0} ты${tr.note ? " · " + esc(tr.note) : ""}</p>
+    </div>`;
+  }
+  const mc = l.minecraft;
+  if (mc) {
+    const st = mc.state || {};
+    const hp = st.health != null ? st.health : st.hp;
+    const pos = Array.isArray(st.pos) ? `(${st.pos.map(Math.round).join(", ")})` : (st.pos && st.pos.x != null ? `(${Math.round(st.pos.x)}, ${Math.round(st.pos.y)}, ${Math.round(st.pos.z)})` : "");
+    const statusDot = mc.in_world ? "ok" : (mc.connected ? "warn" : "bad");
+    const statusTxt = mc.in_world ? `в мире${mc.world ? " «" + mc.world + "»" : ""}` : (mc.connected ? "мост подключён, не в мире" : "клиент не подключён");
+    const plan = mc.active_plan;
+    const skill = mc.active_skill;
+    html += `<div class="card stack">
+      <div class="row between"><h2 style="margin:0">${platIcon("minecraft")} Minecraft (${esc(mc.bot || "Pur")})</h2>
+        <button class="btn danger sm" id="mcStop">Стоп</button></div>
+      <div class="row wrap" style="gap:6px">
+        <span class="pill"><span class="dot ${statusDot}"></span>${esc(statusTxt)}</span>
+        ${hp != null ? `<span class="pill">HP ${hp}/20</span>` : ""}
+        ${st.food != null ? `<span class="pill">сытость ${st.food}/20</span>` : ""}
+        ${st.oxygen != null && st.oxygen < 20 ? `<span class="pill">кислород ${st.oxygen}/20</span>` : ""}
+        ${pos ? `<span class="pill">${esc(pos)}</span>` : ""}
+        ${st.mode && st.mode !== "free" ? `<span class="tag">${esc(st.mode)}</span>` : ""}
+      </div>
+      ${plan ? `<div class="thought">План: <b>${esc(plan.goal)}</b> · шаг ${plan.step}/${plan.max_steps}${plan.skill ? " · " + esc(plan.skill) : ""}</div>` : ""}
+      ${skill && (!plan || plan.skill !== skill.name) ? `<p class="muted small" style="margin:0">активный навык: <b style="color:var(--text)">${esc(skill.name || skill)}</b></p>` : ""}
+      ${st.threats && st.threats.length ? `<p class="small err" style="margin:0">угрозы рядом: ${st.threats.map(esc).join(", ")}</p>` : ""}
+      ${mc.in_world ? `<div class="row" style="gap:6px"><input id="mcGoal" placeholder="Поставить цель в Minecraft…"><button class="btn sec sm" id="mcGo">Запустить</button></div>` : ""}
+      ${mc.events && mc.events.length ? `<ul class="list">${mc.events.slice(-3).reverse().map(ev => `<li style="padding:5px 0"><span class="tag">${esc(ev.kind || "mc")}</span><span class="grow small muted">${esc(ev.summary || "")}</span></li>`).join("")}</ul>` : ""}
     </div>`;
   }
   if (l.senses) {
@@ -490,24 +879,26 @@ async function renderLife() {
     finally { e.target.disabled = false; e.target.textContent = "Проверить моделью"; }
   };
   view.querySelectorAll("[data-cancel]").forEach(b => b.onclick = async () => { await act("task_cancel", { id: +b.dataset.cancel }, "Отменено"); renderLife(); });
+  const mcStop = $("#mcStop"); if (mcStop) mcStop.onclick = async () => { await act("mc_action", { action: "stop" }, "Остановлено"); renderLife(); };
+  const mcGo = $("#mcGo"); if (mcGo) mcGo.onclick = async () => { const goal = $("#mcGoal").value.trim(); if (!goal) return toast("Укажи цель"); await act("mc_action", { action: "goal", goal }, "План запущен"); renderLife(); };
   $("#addev").onclick = async () => { const t = $("#ev").value.trim(); if (!t) return toast("Опиши событие"); await act("event_add", { text: t, significance: +$("#sig").value }, "Записано"); renderLife(); };
   bindDeletes(renderLife);
 }
 
 // ---------- Модели ----------
-const ROLE = { chat: "Реплики", smart: "Память и дневник", vision: "Зрение (M6)", audio: "Слух (M6)", tts: "Речь TTS (M7)" };
+const ROLE = { chat: "Реплики", smart: "Память и дневник", vision: "Зрение (M6)", audio: "Слух (M6)", tts: "Речь TTS (M7)", embed: "Эмбеддинги" };
 async function renderModels(data) {
   const m = data || await api("models");
   view.innerHTML = Object.keys(m.roles).map(r => `
   <div class="card stack">
-    <div class="row between"><h2 style="margin:0">${ROLE[r]} · ${r}</h2>${m.overrides[r] ? '<span class="tag">из пульта</span>' : '<span class="tag">из .env</span>'}</div>
-    <input class="chain" data-role="${r}" value="${esc(m.roles[r].map(x => x.model + (x.provider !== "main" ? "@" + x.provider : "")).join(", "))}">
+    <div class="row between"><h2 style="margin:0">${esc(ROLE[r] || r)} · ${esc(r)}</h2>${m.overrides[r] ? '<span class="tag">из пульта</span>' : '<span class="tag">из .env</span>'}</div>
+    <input class="chain" data-role="${r}" placeholder="${r === "embed" ? "пусто = локальный фоллбек local:ngram256 (напр. bge-m3@ollama)" : ""}" value="${esc(m.roles[r].map(x => x.model + (x.provider !== "main" ? "@" + x.provider : "")).join(", "))}">
     <div class="row" style="gap:6px">
       <button class="btn sm" data-save="${r}">Сохранить</button>
       ${m.overrides[r] ? `<button class="btn ghost sm" data-reset="${r}">Вернуть из .env</button>` : ""}
-      ${r === "chat" || r === "smart" ? `<button class="btn sec sm" data-test="${r}" style="margin-left:auto">Проверить</button>` : ""}
+      ${r === "chat" || r === "smart" || r === "embed" ? `<button class="btn sec sm" data-test="${r}" style="margin-left:auto">Проверить</button>` : ""}
     </div>
-    <div class="muted small" id="t-${r}">${m.timeouts[r] ? "ждёт ответа до " + m.timeouts[r] + " с, потом следующая модель" : "первая модель в списке, через запятую — запасные"}</div>
+    <div class="muted small" id="t-${r}">${r === "embed" && !m.roles[r].length ? "MODEL_EMBED не задан — используется встроенный локальный фоллбек local:ngram256" : (m.timeouts[r] ? "ждёт ответа до " + m.timeouts[r] + " с, потом следующая модель" : "первая модель в списке, через запятую — запасные")}</div>
   </div>`).join("") + `
   <div class="card"><h2>За сутки</h2>${m.stats.length ? `<table><tr><th>модель</th><th class="n">ок</th><th class="n">время</th><th class="n">токены</th></tr>${m.stats.map(s => `<tr><td><span class="chain">${esc(s.model)}</span><div class="muted small">${esc(s.role)}</div></td><td class="n ${s.ok < s.calls ? "err" : ""}">${s.ok || 0}/${s.calls}</td><td class="n">${s.lat != null ? s.lat + " с" : "—"}</td><td class="n muted">${s.ptok}→${s.ctok}</td></tr>`).join("")}</table>` : '<div class="empty">запросов не было</div>'}</div>
   ${m.errors.length ? `<div class="card"><h2>Последние сбои</h2><ul class="list">${m.errors.map(e => `<li><div class="grow"><span class="chain">${esc(e.model)}</span> <span class="muted small">${esc(e.role)} · ${esc(e.ts)}</span><div class="small err">${esc(e.err)}</div></div></li>`).join("")}</ul></div>` : ""}
@@ -515,8 +906,8 @@ async function renderModels(data) {
   view.querySelectorAll("[data-save]").forEach(b => b.onclick = async () => { const r = b.dataset.save; renderModels(await act("model", { role: r, chain: $(`[data-role="${r}"]`).value }, "Сохранено")); });
   view.querySelectorAll("[data-reset]").forEach(b => b.onclick = async () => renderModels(await act("model", { role: b.dataset.reset, chain: "" }, "Как в .env")));
   view.querySelectorAll("[data-test]").forEach(b => b.onclick = async () => {
-    const r = b.dataset.test, out = $("#t-" + r); b.disabled = true; out.textContent = "спрашиваю…";
-    try { const t = await api("model_test", { role: r }); out.innerHTML = t.ok ? `<span style="color:var(--ok)">ответила за ${t.secs} с:</span> ${esc(t.text)}` : `<span class="err">не ответила (${t.secs} с): ${esc(t.text)}</span>`; }
+    const r = b.dataset.test, out = $("#t-" + r); b.disabled = true; out.textContent = "проверяю…";
+    try { const t = await api("model_test", { role: r }); const msg = t.note || t.text || ""; out.innerHTML = t.ok ? `<span style="color:var(--ok)">готово (${t.secs} с):</span> ${esc(msg)}` : `<span class="err">ошибка (${t.secs} с): ${esc(msg)}</span>`; }
     catch (e) { out.innerHTML = `<span class="err">${esc(e.message)}</span>`; } finally { b.disabled = false; }
   });
 }
@@ -540,8 +931,8 @@ async function renderLog() {
 }
 
 // ---------- навигация ----------
-const RENDER = { she: renderShe, chats: renderChats, memory: renderMemory, life: renderLife, models: renderModels, log: renderLog };
-const TITLES = { chats: "Разговоры", memory: "Память", life: "Жизнь", models: "Модели", log: "Лог" };
+const RENDER = { she: renderShe, chats: renderChats, mind: renderMind, memory: renderMemory, life: renderLife, models: renderModels, log: renderLog };
+const TITLES = { chats: "Разговоры", mind: "Разум", memory: "Память", life: "Жизнь", models: "Модели", log: "Лог" };
 async function show(t, quiet) {
   tab = t;
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
@@ -552,7 +943,18 @@ async function show(t, quiet) {
   try { await RENDER[t](); } catch (e) { fail(e); }
   clearInterval(timer);
   if (t === "she") timer = setInterval(() => tab === "she" && renderShe().catch(() => {}), 15000);
-  if (t === "life") timer = setInterval(() => tab === "life" && renderLife().catch(() => {}), 30000);
+  if (t === "mind") timer = setInterval(() => {
+    if (tab !== "mind") return;
+    const ae = document.activeElement;
+    if (ae && view.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return;
+    renderMind().catch(() => {});
+  }, 20000);
+  if (t === "life") timer = setInterval(() => {
+    if (tab !== "life") return;
+    const ae = document.activeElement;
+    if (ae && view.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return;
+    renderLife().catch(() => {});
+  }, 30000);
   if (t === "log") timer = setInterval(() => tab === "log" && logAuto && renderLog().catch(() => {}), 4000);
 }
 document.querySelectorAll("nav button").forEach(b => b.onclick = () => { haptic("soft"); if (b.dataset.tab === "chats" && !isWide()) convOpen = null; show(b.dataset.tab); });
