@@ -22,6 +22,37 @@ REFUSAL_RE = re.compile(
     r"я не могу (?:написать|выполнить|вести|отыгрывать)|от первого лица как будто|как ии-?ассистент|языковая модель)",
     re.I,
 )
+CONSOLIDATE_COOLDOWN = 20 * 3600
+
+_FALLBACK_CONSOLIDATE_SYS = (
+    "[CONSOLIDATE] Ты модуль ночной консолидации эпизодической и процедурной памяти персонажа. "
+    "Обобщай опыт дня по-русски и возвращай строго валидный JSON-объект без комментариев."
+)
+_FALLBACK_CONSOLIDATE = """[CONSOLIDATE] Ты — память персонажа по имени {name}. Подведи ночной итог дня {day}.
+
+ЗАПИСЬ ЗА ДЕНЬ:
+{diary}
+
+СОБЫТИЯ ДНЯ:
+{events}
+
+НЕРАЗРЕШЁННЫЕ РАСХОЖДЕНИЯ ОЖИДАНИЙ:
+{errors}
+
+АКТУАЛЬНЫЕ УБЕЖДЕНИЯ И УРОКИ:
+{beliefs}
+
+АКТИВНЫЕ ЦЕЛИ:
+{goals}
+
+Пиши по-русски. Верни только JSON:
+{{
+  "episode": "сжатый эпизодический итог дня от первого лица (2–3 предложения, главное из опыта)",
+  "beliefs_add": [{{"domain": "social|self|world|chess|tricky|mc|general", "rule": "короткий практический урок", "confidence": 0.6}}],
+  "beliefs_update": [{{"id": 0, "op": "reinforce|contradict|revise", "delta": 0.1, "rule": "новая формулировка при revise или пусто"}}],
+  "goal_seeds": [{{"title": "возможная цель на завтра", "domain": "life|social|curiosity|project", "why": "зачем", "priority": 2}}]
+}}
+Если нечего добавлять в какой-то список — оставь его пустым []."""
 
 
 def russian(text, min_share=0.5):
@@ -38,6 +69,7 @@ class Keeper:
         self.mind = mind
         self.store, self.clock, self.llm, self.ident = mind.store, mind.clock, mind.llm, mind.ident
         self.busy = set()
+        self._consolidating = set()
 
     def maybe_reflect(self, cid, session_over=False):
         st = self.mind.conv_state(cid)
@@ -162,8 +194,93 @@ class Keeper:
                 delta = mind.add_bond(iid, conv["user_id"], max(-step, min(step, float(data["bond"]))), "reflect")
             except (TypeError, ValueError):
                 pass
-        log.info("рефлексия #%s: фактов +%d (заменено %d), петель +%d (закрыто %d), отношение %+.1f, настроение «%s»",
-                 cid, added, replaced, new_loops, closed, delta, mood)
+        n_lessons, n_errors = self._apply_reflect_cognition(iid, conv, data, speakers, now)
+        extra = f", уроков +{n_lessons}, ошибок +{n_errors}" if (n_lessons or n_errors) else ""
+        log.info("рефлексия #%s: фактов +%d (заменено %d), петель +%d (закрыто %d), отношение %+.1f, настроение «%s»%s",
+                 cid, added, replaced, new_loops, closed, delta, mood, extra)
+
+    def _has_table(self, name):
+        return bool(self.store.val("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name))
+
+    def _parse_int_id(self, raw):
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            return int(str(raw).strip().lstrip("#").lstrip("id="))
+        except (TypeError, ValueError):
+            return None
+
+    def _apply_reflect_cognition(self, iid, conv, data, speakers, now):
+        """Применить опциональные lessons и prediction_errors из JSON рефлексии (без доп. вызовов LLM)."""
+        cog = getattr(self.mind, "cognition", None)
+        if cog is None:
+            return 0, 0
+        dm = conv["kind"] == "dm"
+        beliefs_api = getattr(cog, "beliefs", None)
+        metacog_api = getattr(cog, "metacog", None)
+        n_lessons = n_errors = 0
+
+        raw_lessons = data.get("lessons")
+        if isinstance(raw_lessons, list) and beliefs_api is not None:
+            for item in raw_lessons[:5]:
+                if not isinstance(item, dict):
+                    continue
+                rule = str(item.get("rule") or item.get("text") or "").strip()
+                if len(rule) < 6 or not russian(rule) or is_refusal(rule):
+                    continue
+                domain = str(item.get("domain") or "social").strip().lower()[:32] or "social"
+                try:
+                    conf = max(0.05, min(0.98, float(item.get("confidence", 0.6))))
+                except (TypeError, ValueError):
+                    conf = 0.6
+                about_uid = conv["user_id"] if dm else None
+                if not dm:
+                    cand_uid = self._parse_int_id(item.get("about_user_id", item.get("about")))
+                    if cand_uid in speakers:
+                        about_uid = cand_uid
+                rep_id = self._parse_int_id(item.get("replaces"))
+                try:
+                    if (rep_id is not None and self._has_table("beliefs")
+                            and self.store.val("SELECT id FROM beliefs WHERE id=? AND instance_id=? AND status='active' "
+                                               "AND replaced_by IS NULL", rep_id, iid)):
+                        beliefs_api.contradict(iid, rep_id, delta=0.15, replacement_rule=rule[:300], now=now)
+                    else:
+                        beliefs_api.add_or_reinforce(iid, domain, rule[:300], confidence=conf,
+                                                     about_user_id=about_uid, now=now)
+                    n_lessons += 1
+                except Exception as e:
+                    log.warning("рефлексия: не удалось сохранить урок (%s)", str(e)[:160])
+
+        raw_errors = data.get("prediction_errors")
+        if isinstance(raw_errors, list) and metacog_api is not None:
+            for item in raw_errors[:5]:
+                if not isinstance(item, dict):
+                    continue
+                expected = str(item.get("expected") or "").strip()
+                actual = str(item.get("actual") or "").strip()
+                if not expected or not actual or is_refusal(expected) or is_refusal(actual):
+                    continue
+                if not russian(expected + " " + actual):
+                    continue
+                domain = str(item.get("domain") or "social").strip().lower()[:32] or "social"
+                try:
+                    surprise = max(0.0, min(1.0, float(item.get("surprise", 0.6))))
+                except (TypeError, ValueError):
+                    surprise = 0.6
+                lesson_raw = str(item.get("lesson") or item.get("lesson_text") or "").strip()
+                lesson_text = lesson_raw[:300] if (len(lesson_raw) >= 6 and russian(lesson_raw) and not is_refusal(lesson_raw)) else None
+                about_uid = conv["user_id"] if dm else None
+                if not dm:
+                    cand_uid = self._parse_int_id(item.get("about_user_id", item.get("about")))
+                    if cand_uid in speakers:
+                        about_uid = cand_uid
+                try:
+                    metacog_api.record_error(iid, domain, expected[:300], actual[:300], surprise=surprise,
+                                             lesson_text=lesson_text, about_user_id=about_uid, now=now)
+                    n_errors += 1
+                except Exception as e:
+                    log.warning("рефлексия: не удалось записать ошибку предсказания (%s)", str(e)[:160])
+        return n_lessons, n_errors
 
     KINDS = {"fact", "like", "dislike", "person", "work", "plan", "health", "self", "shared"}
 
@@ -303,3 +420,314 @@ class Keeper:
                 return True
             log.warning("дневник не прошёл проверку (попытка %d, %s): %r", attempt + 1, role, text[:120])
         return False
+
+    def _upsert_belief_direct(self, iid, domain, rule, confidence, now):
+        """Прямое добавление/усиление убеждения в таблице beliefs (фоллбек без mind.cognition)."""
+        if not self._has_table("beliefs"):
+            return None
+        norm = " ".join(rule.lower().split())
+        existing = self.store.all(
+            "SELECT id, rule, confidence FROM beliefs WHERE instance_id=? AND status='active' AND replaced_by IS NULL",
+            iid,
+        )
+        for row in existing:
+            if " ".join((row["rule"] or "").lower().split()) == norm:
+                new_conf = max(0.05, min(0.98, max(float(row["confidence"]), confidence) + 0.05))
+                self.store.run("UPDATE beliefs SET confidence=?, evidence=evidence+1, updated=? WHERE id=? AND instance_id=?",
+                               new_conf, now, row["id"], iid)
+                return row["id"]
+        conf = max(0.05, min(0.98, confidence))
+        return self.store.run(
+            "INSERT INTO beliefs(instance_id, domain, rule, confidence, evidence, errors, status, created, updated) "
+            "VALUES(?,?,?,?,1,0,'active',?,?)",
+            iid, domain, rule[:300], conf, now, now,
+        )
+
+    def _update_belief_direct(self, iid, old_row, op, delta, replacement, now):
+        """Прямое обновление/ревизия убеждения в таблице beliefs (фоллбек без mind.cognition)."""
+        if not self._has_table("beliefs"):
+            return False
+        bid = old_row["id"]
+        old_conf = float(old_row.get("confidence") or 0.6)
+        if replacement:
+            new_id = self._upsert_belief_direct(iid, old_row.get("domain") or "general", replacement, max(0.55, old_conf), now)
+            if new_id and new_id != bid:
+                self.store.run(
+                    "UPDATE beliefs SET status='revised', replaced_by=?, errors=errors+1, updated=? "
+                    "WHERE id=? AND instance_id=?",
+                    new_id, now, bid, iid,
+                )
+            return bool(new_id)
+        if op in ("contradict", "weaken", "drop") or (delta is not None and delta < 0):
+            d = abs(delta) if delta is not None else 0.15
+            new_conf = max(0.05, min(0.98, old_conf - d))
+            self.store.run(
+                "UPDATE beliefs SET confidence=?, errors=errors+1, updated=? WHERE id=? AND instance_id=?",
+                new_conf, now, bid, iid,
+            )
+            return True
+        if op in ("reinforce", "confirm") or (delta is not None and delta > 0):
+            d = abs(delta) if delta is not None else 0.08
+            new_conf = max(0.05, min(0.98, old_conf + d))
+            self.store.run(
+                "UPDATE beliefs SET confidence=?, evidence=evidence+1, updated=? WHERE id=? AND instance_id=?",
+                new_conf, now, bid, iid,
+            )
+            return True
+        return False
+
+    async def consolidate(self, iid: int, since_ts: float) -> bool:
+        """Ночная консолидация опыта: эпизодический итог дня, ревизия убеждений, семена целей на завтра."""
+        if iid in self._consolidating:
+            return False
+        now = self.clock.time()
+        st = self.store.get_state("instances", iid)
+        if now - float(st.get("consolidate_ts") or 0) < CONSOLIDATE_COOLDOWN:
+            return False
+
+        self._consolidating.add(iid)
+        try:
+            day_row = self.store.one(
+                "SELECT id, day, text, ts FROM diary WHERE instance_id=? AND kind='day' ORDER BY id DESC LIMIT 1",
+                iid,
+            )
+            fresh_day = day_row if (day_row and float(day_row.get("ts") or 0) >= min(since_ts - 3600, now - 36 * 3600)) else None
+            diary_txt = (fresh_day["text"] or "").strip() if fresh_day else ""
+            day = (fresh_day["day"] if fresh_day and fresh_day.get("day") else day_label(self.clock.local(since_ts + 3600)))
+
+            events = self.store.all(
+                "SELECT text, significance, ts FROM events WHERE instance_id=? AND ts>=? ORDER BY ts LIMIT 40",
+                iid, since_ts,
+            )
+            errors = (
+                self.store.all(
+                    "SELECT id, domain, expected, actual, surprise, ts FROM prediction_errors "
+                    "WHERE instance_id=? AND resolved=0 ORDER BY ts DESC LIMIT 15",
+                    iid,
+                ) if self._has_table("prediction_errors") else []
+            )
+            beliefs = (
+                self.store.all(
+                    "SELECT id, domain, rule, confidence, evidence, errors FROM beliefs "
+                    "WHERE instance_id=? AND status='active' AND replaced_by IS NULL "
+                    "ORDER BY confidence DESC, updated DESC LIMIT 20",
+                    iid,
+                ) if self._has_table("beliefs") else []
+            )
+            goals = (
+                self.store.all(
+                    "SELECT id, domain, title, priority, progress, status FROM goals "
+                    "WHERE instance_id=? AND status='active' ORDER BY priority DESC, updated DESC LIMIT 10",
+                    iid,
+                ) if self._has_table("goals") else []
+            )
+            if not diary_txt and not events and not errors:
+                return False
+
+            events_txt = "\n".join(f"- {e['text']}" for e in events) or "(ничего особенного)"
+            errors_txt = "\n".join(
+                f"- #{e['id']} [{e['domain']}] ожидала: {e['expected']} → вышло: {e['actual']} (удивление {e['surprise']:.2f})"
+                for e in errors
+            ) or "(нет)"
+            beliefs_txt = "\n".join(
+                f"- #{b['id']} [{b['domain']}, {b['confidence']:.2f}] {b['rule']}"
+                for b in beliefs
+            ) or "(пока нет)"
+            goals_txt = "\n".join(
+                f"- #{g['id']} [{g['domain']}, {int(round(float(g.get('progress') or 0) * 100))}%] {g['title']}"
+                for g in goals
+            ) or "(нет)"
+
+            sys_prompt = getattr(prompts, "CONSOLIDATE_SYS", _FALLBACK_CONSOLIDATE_SYS)
+            usr_tmpl = getattr(prompts, "CONSOLIDATE", _FALLBACK_CONSOLIDATE)
+            prompt = usr_tmpl.format(
+                name=self.mind.char.name,
+                day=day,
+                diary=diary_txt or "(записи ещё нет)",
+                events=events_txt,
+                errors=errors_txt,
+                beliefs=beliefs_txt,
+                goals=goals_txt,
+            )
+            cons_msgs = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": prompt}]
+
+            roles = ["smart"]
+            try:
+                smart_c = self.llm.chain("smart") if hasattr(self.llm, "chain") else []
+                chat_c = self.llm.chain("chat") if hasattr(self.llm, "chain") else []
+                smart_m = smart_c[0][0] if smart_c else ""
+                chat_m = chat_c[0][0] if chat_c else ""
+                if chat_m and chat_m != smart_m:
+                    roles.append("chat")
+            except Exception:
+                pass
+
+            data = None
+            for role in roles:
+                try:
+                    raw = await self.llm.chat(role, cons_msgs, max_tokens=1500, temperature=0.4, json_mode=True)
+                except Exception as e:
+                    log.warning("консолидация: сбой модели %s: %s", role, str(e)[:140])
+                    continue
+                if is_refusal(raw):
+                    log.warning("консолидация: отказ модели %s", role)
+                    continue
+                parsed = parse_json(raw)
+                if isinstance(parsed, dict):
+                    data = parsed
+                    break
+                log.warning("консолидация: %s вернула не JSON: %r", role, (raw or "")[:160])
+
+            if not data:
+                return False
+
+            cog = getattr(self.mind, "cognition", None)
+            beliefs_api = getattr(cog, "beliefs", None) if cog is not None else None
+            goals_api = getattr(cog, "goals", None) if cog is not None else None
+            beliefs_by_id = {b["id"]: b for b in beliefs}
+
+            applied = False
+            ep_saved = False
+            b_added = b_updated = g_added = 0
+
+            # 1. Сжатый эпизодический итог дня
+            episode = str(data.get("episode") or "").strip()
+            episode = re.sub(r"^```\w*|```$", "", episode).strip()
+            if len(episode) >= 25 and russian(episode) and not is_refusal(episode):
+                self.store.run(
+                    "INSERT INTO diary(instance_id, conv_id, kind, day, text, ts) VALUES(?,?,?,?,?,?)",
+                    iid, None, "episode", day, episode[:1500], now,
+                )
+                ep_saved = True
+                applied = True
+
+            # 2. Новые/усиленные убеждения
+            add_items = data.get("beliefs_add")
+            if not isinstance(add_items, list):
+                add_items = data.get("lessons") if isinstance(data.get("lessons"), list) else []
+            for item in add_items[:5]:
+                if not isinstance(item, dict):
+                    continue
+                rule = str(item.get("rule") or item.get("text") or "").strip()
+                if len(rule) < 6 or not russian(rule) or is_refusal(rule):
+                    continue
+                domain = str(item.get("domain") or "general").strip().lower()[:32] or "general"
+                try:
+                    conf = max(0.05, min(0.98, float(item.get("confidence", 0.6))))
+                except (TypeError, ValueError):
+                    conf = 0.6
+                try:
+                    if beliefs_api is not None:
+                        beliefs_api.add_or_reinforce(iid, domain, rule[:300], confidence=conf, now=now)
+                    else:
+                        self._upsert_belief_direct(iid, domain, rule[:300], conf, now)
+                    b_added += 1
+                    applied = True
+                except Exception as e:
+                    log.warning("консолидация: не удалось добавить убеждение (%s)", str(e)[:160])
+
+            # 3. Обновление / ревизия существующих убеждений
+            upd_items = data.get("beliefs_update")
+            if isinstance(upd_items, list):
+                for item in upd_items[:5]:
+                    if not isinstance(item, dict):
+                        continue
+                    bid = self._parse_int_id(item.get("id"))
+                    if bid is None or bid not in beliefs_by_id:
+                        continue
+                    old_row = beliefs_by_id[bid]
+                    op = str(item.get("op") or item.get("action") or "").strip().lower()
+                    delta = None
+                    if item.get("delta") is not None:
+                        try:
+                            delta = float(item.get("delta"))
+                        except (TypeError, ValueError):
+                            delta = None
+                    rep_raw = str(item.get("replacement_rule") or item.get("new_rule")
+                                  or item.get("rule") or item.get("text") or "").strip()
+                    same_rule = " ".join(rep_raw.lower().split()) == " ".join((old_row.get("rule") or "").lower().split())
+                    replacement = (
+                        rep_raw[:300]
+                        if (op not in ("reinforce", "confirm") and not same_rule
+                            and len(rep_raw) >= 6 and russian(rep_raw) and not is_refusal(rep_raw))
+                        else None
+                    )
+                    try:
+                        if beliefs_api is not None:
+                            if replacement:
+                                beliefs_api.contradict(iid, bid, delta=abs(delta) if delta is not None else 0.15,
+                                                       replacement_rule=replacement, now=now)
+                                b_updated += 1
+                                applied = True
+                            elif op in ("contradict", "weaken", "drop") or (delta is not None and delta < 0):
+                                beliefs_api.contradict(iid, bid, delta=abs(delta) if delta is not None else 0.15,
+                                                       replacement_rule=None, now=now)
+                                b_updated += 1
+                                applied = True
+                            elif op in ("reinforce", "confirm") or (delta is not None and delta > 0):
+                                d = abs(delta) if delta is not None else 0.08
+                                new_c = min(0.98, max(0.05, float(old_row.get("confidence") or 0.6) + d))
+                                beliefs_api.add_or_reinforce(iid, old_row["domain"], old_row["rule"],
+                                                             confidence=new_c, now=now)
+                                b_updated += 1
+                                applied = True
+                        else:
+                            if self._update_belief_direct(iid, old_row, op, delta, replacement, now):
+                                b_updated += 1
+                                applied = True
+                    except Exception as e:
+                        log.warning("консолидация: не удалось обновить убеждение #%s (%s)", bid, str(e)[:160])
+
+            # 4. 0–2 семени новых целей на завтра (в пределах лимита < 5 активных)
+            seeds = data.get("goal_seeds")
+            if isinstance(seeds, list) and goals_api is not None and self._has_table("goals"):
+                active_rows = self.store.all("SELECT title FROM goals WHERE instance_id=? AND status='active'", iid)
+                active_cnt = len(active_rows)
+                active_titles = {(r["title"] or "").strip().lower() for r in active_rows}
+                for seed in seeds[:2]:
+                    if active_cnt >= 5:
+                        break
+                    if isinstance(seed, str):
+                        title = seed.strip()
+                        domain, why, prio, bias_act, bias_proj = "life", "", 2, "", ""
+                    elif isinstance(seed, dict):
+                        title = str(seed.get("title") or seed.get("text") or "").strip()
+                        domain = str(seed.get("domain") or "life").strip().lower()[:32] or "life"
+                        why = str(seed.get("why") or "").strip()[:200]
+                        try:
+                            prio = max(1, min(3, int(seed.get("priority") or 2)))
+                        except (TypeError, ValueError):
+                            prio = 2
+                        bias_act = str(seed.get("bias_act") or "").strip()[:40]
+                        bias_proj = str(seed.get("bias_project") or "").strip()[:40]
+                    else:
+                        continue
+                    if len(title) < 4 or not russian(title) or is_refusal(title) or title.lower() in active_titles:
+                        continue
+                    try:
+                        goals_api.add(iid, title[:160], domain=domain, why=why, priority=prio,
+                                      bias_act=bias_act, bias_project=bias_proj, now=now)
+                        active_titles.add(title.lower())
+                        active_cnt += 1
+                        g_added += 1
+                        applied = True
+                    except Exception as e:
+                        log.warning("консолидация: не удалось добавить цель (%s)", str(e)[:160])
+
+            if not applied:
+                return False
+
+            # Помечаем обработанные prediction_errors как resolved=1 и фиксируем consolidate_ts атомарно
+            if errors and self._has_table("prediction_errors"):
+                err_ids = [e["id"] for e in errors]
+                self.store.run(
+                    f"UPDATE prediction_errors SET resolved=1 WHERE instance_id=? "
+                    f"AND id IN ({','.join('?' * len(err_ids))})",
+                    iid, *err_ids,
+                )
+            self.store.patch_state("instances", iid, consolidate_ts=now)
+            log.info("консолидация #%s (%s): эпизод=%s, убеждений +%d/обн %d, целей +%d, ошибок закрыто %d",
+                     iid, day, "да" if ep_saved else "нет", b_added, b_updated, g_added, len(errors))
+            return True
+        finally:
+            self._consolidating.discard(iid)
