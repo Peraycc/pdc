@@ -1,12 +1,12 @@
 {
   "name": "pur-minecraft",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Тело Пур в Minecraft — человекоподобный компаньон, клиент ядра PUR",
   "main": "src/index.js",
   "type": "commonjs",
   "scripts": {
     "start": "node src/index.js",
-    "test": "node test/search.test.js && node test/nav.test.js && node test/replay.js test/cases && node test/modules.test.js"
+    "test": "node test/search.test.js && node test/nav.test.js && node test/replay.js test/cases && node test/modules.test.js && node test/agency.test.js && node test/combat.test.js && node test/work.test.js && node test/craft.test.js && node test/integration.test.js"
   },
   "engines": { "node": ">=18" },
   "dependencies": {

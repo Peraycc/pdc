@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import shutil
+import time
 import uuid
 
 from aiohttp import WSMsgType, web
@@ -19,7 +20,44 @@ from .base import Incoming, Platform
 
 log = logging.getLogger("mc")
 
-ALLOWED_CMDS = {"come", "rush", "follow", "stop", "explore", "goto"}
+ALLOWED_CMDS = {
+    "come", "rush", "follow", "stop", "explore", "goto",
+    "gather", "mine", "make", "smelt", "build",
+    "give", "deposit", "withdraw",
+    "attack", "hunt", "guard",
+    "eat", "equip", "sleep",
+    "set_place", "go_place", "recover",
+}
+
+EVENT_COOLDOWNS = {
+    "death": 15.0,
+    "low_hp": 45.0,
+    "task_done": 8.0,
+    "task_failed": 8.0,
+}
+IMPORTANT_EVENTS = {"death", "low_hp", "task_done", "task_failed"}
+
+DIM_RU = {
+    "overworld": "верхний мир",
+    "minecraft:overworld": "верхний мир",
+    "the_nether": "незер",
+    "minecraft:the_nether": "незер",
+    "nether": "незер",
+    "the_end": "энд",
+    "minecraft:the_end": "энд",
+    "end": "энд",
+}
+WEATHER_RU = {
+    "rain": "дождь",
+    "thunder": "гроза",
+    "thunderstorm": "гроза",
+}
+MODE_RU = {
+    "free": "свободно",
+    "follow": "за хозяином",
+    "stay": "ждёт на месте",
+    "guard": "охрана",
+}
 
 
 def _split_chunks(text: str, limit: int = 230) -> list[str]:
@@ -50,6 +88,7 @@ class MinecraftPlatform(Platform):
         self.port = config.MC_PORT if port is None else int(port)
         self.autostart = config.MC_AUTOSTART if autostart is None else bool(autostart)
         self.token = config.MC_TOKEN if token is None else token
+        self.mind = None  # заполняется в app.build()
         self.ready = asyncio.Event()
         self.ws = None
         self.in_world = False
@@ -57,6 +96,9 @@ class MinecraftPlatform(Platform):
         self.bot_name = config.MC_BOT_NAME
         self.state = {}
         self.reply_mode = {}  # chat_id -> ("dm"|"public", player_name)
+        self.last_events = []
+        self._event_cd = {}
+        self._handling_event = False
         self._proc = None
         self._sup_task = None
         self._stop = asyncio.Event()
@@ -160,6 +202,7 @@ class MinecraftPlatform(Platform):
             "bot": self.bot_name,
             "connected": self.ws is not None and not self.ws.closed,
             "state": self.state,
+            "events": self.last_events[-5:],
         })
 
     async def _handle_ws(self, request):
@@ -195,6 +238,109 @@ class MinecraftPlatform(Platform):
             log.info("Minecraft-клиент отключился от моста")
         return ws
 
+    def _now(self) -> float:
+        return float(self.mind.now()) if self.mind is not None else time.monotonic()
+
+    @staticmethod
+    def _format_pos(pos) -> str:
+        if isinstance(pos, (list, tuple)) and len(pos) >= 3:
+            return f"({int(round(pos[0]))}, {int(round(pos[1]))}, {int(round(pos[2]))})"
+        if isinstance(pos, dict) and all(k in pos for k in ("x", "y", "z")):
+            return f"({int(round(pos['x']))}, {int(round(pos['y']))}, {int(round(pos['z']))})"
+        return ""
+
+    def _format_event(self, d: dict) -> str:
+        kind = str(d.get("kind") or "").strip().lower()
+        summary = str(d.get("summary") or "").strip()
+        if summary:
+            return summary[:240]
+        pos_str = self._format_pos(d.get("pos"))
+        if kind == "death":
+            cause = str(d.get("cause") or "").strip()
+            extra = f" ({cause})" if cause else ""
+            where = f" на {pos_str}" if pos_str else ""
+            return f"ты погибла{extra}{where}"
+        if kind == "low_hp":
+            hp = d.get("health", d.get("hp", "?"))
+            return f"мало здоровья ({hp}/20), приходится отступать"
+        if kind == "task_done":
+            task = str(d.get("task") or d.get("cmd") or "задача").strip()
+            item = str(d.get("item") or "").strip()
+            cnt = d.get("count")
+            tail = f" ({item}{f' x{cnt}' if cnt else ''})" if item else ""
+            return f"задача выполнена: {task}{tail}"
+        if kind == "task_failed":
+            task = str(d.get("task") or d.get("cmd") or "задача").strip()
+            reason = str(d.get("reason") or "не вышло").strip()
+            return f"задача не удалась ({task}): {reason}"
+        return f"событие {kind}" + (f" {pos_str}" if pos_str else "")
+
+    def _owner_mc_conv(self):
+        if not self.mind:
+            return None
+        iid = self.mind.owner_instance()
+        owner_id = self.mind.ident.owner_id()
+        if config.OWNER_MC:
+            uid = self.mind.ident.user_for("minecraft", config.OWNER_MC, config.OWNER_MC)
+            chat_id = f"dm:{config.OWNER_MC}"
+            chat = self.mind.ident.chat("minecraft", chat_id, "dm", "", uid)
+            self.reply_mode.setdefault(chat_id, ("public", config.OWNER_MC))
+            return chat["conv_id"]
+        if iid and owner_id:
+            row = self.mind.store.one(
+                "SELECT id FROM convs WHERE instance_id=? AND kind='dm' AND user_id=?",
+                iid, owner_id,
+            )
+            if row:
+                return row["id"]
+        row = self.mind.store.one("SELECT conv_id FROM chats WHERE platform='minecraft' ORDER BY id DESC LIMIT 1")
+        return row["conv_id"] if row else None
+
+    async def _speak_event(self, cid: int, summary: str):
+        if not self.mind or self._handling_event:
+            return
+        self._handling_event = True
+        try:
+            sit = prompts.MC_EVENT.format(summary=summary)
+            await self.mind.speak(cid, sit)
+        except Exception:
+            log.exception("Minecraft: ошибка при реакции на событие")
+        finally:
+            self._handling_event = False
+
+    async def _on_event(self, d: dict):
+        kind = str(d.get("kind") or "").strip().lower()
+        if not kind:
+            return
+        if d.get("bot"):
+            self.bot_name = str(d["bot"])
+        if "world" in d and d.get("world"):
+            self.world_name = str(d["world"])
+        now = self._now()
+        cd = EVENT_COOLDOWNS.get(kind, 20.0)
+        prev = self._event_cd.get(kind)
+        if prev is not None and (now - prev) < cd:
+            return
+        self._event_cd[kind] = now
+
+        summary = self._format_event(d)
+        self.last_events.append({"kind": kind, "summary": summary, "ts": now})
+        if len(self.last_events) > 20:
+            self.last_events = self.last_events[-20:]
+
+        if kind not in IMPORTANT_EVENTS or not self.mind:
+            return
+        iid = self.mind.owner_instance()
+        if iid and kind in ("death", "task_done", "task_failed"):
+            sig = 2 if kind == "death" else 1
+            self.mind.store.run(
+                "INSERT INTO events(instance_id, ts, kind, text, significance, source, told) VALUES(?,?,?,?,?,?,1)",
+                iid, now, "minecraft", summary[:300], sig, "minecraft",
+            )
+        cid = self._owner_mc_conv()
+        if cid and not self._handling_event:
+            self.mind.spawn(self._speak_event(cid, summary))
+
     async def _on_packet(self, d: dict):
         t = d.get("type")
         if t in ("hello", "world_state"):
@@ -207,6 +353,9 @@ class MinecraftPlatform(Platform):
                 self.state = d["state"]
             elif not self.in_world:
                 self.state = {}
+            return
+        if t == "event":
+            await self._on_event(d)
             return
         if t != "chat":
             return
@@ -265,12 +414,16 @@ class MinecraftPlatform(Platform):
         if cmd not in ALLOWED_CMDS:
             log.warning("Minecraft: неизвестная команда действия %r", cmd)
             return False
+        if self._handling_event:
+            log.info("Minecraft: пропуск авто-действия mc:%s внутри реакции на событие", cmd)
+            return False
         payload = {"type": "command", "cmd": cmd}
-        if cmd == "explore" and action.get("radius") is not None:
+        if action.get("radius") is not None:
             try:
-                payload["radius"] = max(8, min(80, int(action["radius"])))
+                payload["radius"] = max(8, min(80, int(round(float(action["radius"])))))
             except (TypeError, ValueError):
-                pass
+                if cmd == "explore":
+                    pass
         if cmd == "goto":
             try:
                 payload["x"] = int(round(float(action["x"])))
@@ -278,6 +431,43 @@ class MinecraftPlatform(Platform):
                 payload["z"] = int(round(float(action["z"])))
             except (KeyError, TypeError, ValueError):
                 return False
+        else:
+            for coord in ("x", "y", "z"):
+                if action.get(coord) is not None:
+                    try:
+                        payload[coord] = int(round(float(action[coord])))
+                    except (TypeError, ValueError):
+                        pass
+        if action.get("count") is not None:
+            try:
+                payload["count"] = max(1, min(512, int(round(float(action["count"])))))
+            except (TypeError, ValueError):
+                pass
+        for key, max_len in (("item", 80), ("target", 80), ("place", 60), ("structure", 60)):
+            val = action.get(key)
+            if val is not None:
+                s = str(val).strip()[:max_len]
+                if s:
+                    payload[key] = s
+
+        if cmd in ("gather", "make", "smelt", "give", "withdraw") and "item" not in payload:
+            if "target" in payload:
+                payload["item"] = payload["target"]
+            else:
+                return False
+        if cmd in ("set_place", "go_place") and "place" not in payload:
+            fallback = payload.get("target") or payload.get("item")
+            if fallback:
+                payload["place"] = fallback[:60]
+            else:
+                return False
+        if cmd == "build" and "structure" not in payload:
+            fallback = payload.get("item") or payload.get("target")
+            if fallback:
+                payload["structure"] = fallback[:60]
+            else:
+                return False
+
         try:
             await self.ws.send_json(payload)
             return True
@@ -285,22 +475,97 @@ class MinecraftPlatform(Platform):
             log.warning("Minecraft: не удалось отправить команду %s: %s", cmd, e)
             return False
 
+    def describe_status(self) -> str:
+        st = self.state or {}
+        if not st:
+            return ""
+        bits = []
+        hp = st.get("health", st.get("hp"))
+        if hp is not None:
+            bits.append(f"здоровье {hp}/20")
+        if st.get("food") is not None:
+            bits.append(f"сытость {st['food']}/20")
+        pos_str = self._format_pos(st.get("pos"))
+        if pos_str:
+            bits.append(f"координаты {pos_str}")
+        dim_raw = str(st.get("dimension") or st.get("dim") or "").strip()
+        if dim_raw:
+            dim_ru = DIM_RU.get(dim_raw.lower(), dim_raw)
+            if dim_ru != "верхний мир" or "dimension" in st:
+                bits.append(f"мир: {dim_ru}")
+        if st.get("time"):
+            bits.append(str(st["time"]))
+        elif "isNight" in st:
+            bits.append("ночь" if st.get("isNight") else "день")
+        weather_raw = str(st.get("weather") or "").strip()
+        if weather_raw and weather_raw.lower() not in ("clear", "ясно"):
+            bits.append(WEATHER_RU.get(weather_raw.lower(), weather_raw))
+        mode_raw = str(st.get("mode") or "").strip().lower()
+        if mode_raw and mode_raw != "free":
+            bits.append(f"режим: {MODE_RU.get(mode_raw, mode_raw)}")
+        task = st.get("task")
+        if isinstance(task, dict) and (task.get("name") or task.get("detail")):
+            t_name = str(task.get("name") or "").strip()
+            t_det = str(task.get("detail") or "").strip()
+            bits.append(f"задача: {t_name}" + (f" ({t_det})" if t_det and t_det != t_name else ""))
+        elif isinstance(task, str) and task.strip():
+            bits.append(f"задача: {task.strip()}")
+        elif st.get("activity"):
+            bits.append(f"сейчас {st['activity']}")
+
+        eq = st.get("equipped")
+        if isinstance(eq, dict):
+            eq_parts = []
+            if eq.get("hand"):
+                eq_parts.append(f"в руке {eq['hand']}")
+            if eq.get("offhand"):
+                eq_parts.append(f"вторая рука {eq['offhand']}")
+            armor = eq.get("armor")
+            if isinstance(armor, list) and armor:
+                eq_parts.append("броня: " + ", ".join(str(a) for a in armor if a))
+            elif isinstance(armor, str) and armor:
+                eq_parts.append(f"броня: {armor}")
+            if eq_parts:
+                bits.append("экипировка (" + "; ".join(eq_parts) + ")")
+        elif isinstance(eq, list) and eq:
+            bits.append("экипировка: " + ", ".join(str(x) for x in eq[:6]))
+        elif isinstance(eq, str) and eq.strip():
+            bits.append(f"экипировка: {eq.strip()}")
+
+        inv = st.get("inventory")
+        if isinstance(inv, list) and inv:
+            inv_items = []
+            for it in inv[:10]:
+                if isinstance(it, dict) and it.get("name"):
+                    cnt = it.get("count", 1)
+                    inv_items.append(f"{it['name']} x{cnt}" if cnt and cnt != 1 else str(it["name"]))
+                elif it:
+                    inv_items.append(str(it))
+            if inv_items:
+                bits.append("инвентарь: " + ", ".join(inv_items))
+        elif isinstance(inv, dict) and inv:
+            inv_items = [f"{k} x{v}" if v != 1 else str(k) for k, v in list(inv.items())[:10] if v]
+            if inv_items:
+                bits.append("инвентарь: " + ", ".join(inv_items))
+
+        threats = st.get("threats")
+        if isinstance(threats, list) and threats:
+            bits.append("угрозы: " + ", ".join(str(x) for x in threats[:5]))
+        if st.get("nearby"):
+            bits.append("рядом: " + ", ".join(str(x) for x in st["nearby"][:6]))
+        places = st.get("places")
+        if isinstance(places, list) and places:
+            p_names = [str(p.get("name") if isinstance(p, dict) else p) for p in places[:8] if p]
+            if p_names:
+                bits.append("места: " + ", ".join(p_names))
+        rec = st.get("recoverableDeath")
+        if rec:
+            rec_pos = self._format_pos(rec.get("pos") if isinstance(rec, dict) else None)
+            bits.append("можно вернуть вещи со смерти" + (f" {rec_pos}" if rec_pos else ""))
+        return "; ".join(bits)
+
     def prompt_block(self) -> str:
         if not self.in_world:
             return ""
-        st = self.state or {}
-        bits = []
-        if st.get("hp") is not None:
-            bits.append(f"здоровье {st['hp']}/20")
-        if st.get("food") is not None:
-            bits.append(f"сытость {st['food']}/20")
-        if isinstance(st.get("pos"), list) and len(st["pos"]) == 3:
-            bits.append(f"координаты ({st['pos'][0]}, {st['pos'][1]}, {st['pos'][2]})")
-        if st.get("time"):
-            bits.append(str(st["time"]))
-        if st.get("activity"):
-            bits.append(f"сейчас {st['activity']}")
-        if st.get("nearby"):
-            bits.append("рядом: " + ", ".join(str(x) for x in st["nearby"][:6]))
         world = f" («{self.world_name}»)" if self.world_name else ""
-        return prompts.MC_RULES.format(world=world, state="; ".join(bits) or "в игре")
+        return prompts.MC_RULES.format(world=world, state=self.describe_status() or "в игре")

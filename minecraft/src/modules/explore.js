@@ -41,10 +41,21 @@ const plural = (n, one, few, many) => (n % 10 === 1 && n % 100 !== 11) ? one : (
 module.exports = {
   name: 'explore',
   deps: ['nav'],
-  init ({ bot, cfg, bus, log, modules }) {
+  init (ctx) {
+    const { bot, cfg, bus, log, modules } = ctx
     const nav = modules.nav.api
     const head = nav.head
     const { HOSTILE, PASSIVE } = require('./attention')
+
+    const getAgency = () => ctx.agency || (modules && modules.agency && modules.agency.api) || (bot && bot.pur && bot.pur.agency) || (bot && bot.agency) || null
+    const getMemory = () => {
+      const ag = getAgency()
+      return ctx.memory || (modules && modules.agency && modules.agency.memory) || (ag && ag.memory) || (bot && bot.pur && bot.pur.memory) || (bot && bot.memory) || null
+    }
+    const agencyBusy = () => {
+      const ag = getAgency()
+      return !!(ag && typeof ag.busy === 'function' && ag.busy())
+    }
 
     let active = false // режим «гуляй» включён
     let suppressed = false // «стой» — режим запрещён до нового поручения
@@ -85,34 +96,53 @@ module.exports = {
       log('изучение', 'закончила: ' + why)
     }
 
+    const startExplore = (rawRadius) => {
+      const pos = me()
+      if (!pos) return false
+      radius = Math.min(80, Math.max(8, rawRadius ? +rawRadius : 30))
+      anchor = pos.clone()
+      seen = new Set()
+      runId++
+      if (busy || nav.moving) nav.stop()
+      active = true
+      suppressed = false
+      busy = false
+      closeWin()
+      if (bot.entity) { try { bot.setControlState('sneak', false) } catch (_) {} }
+      nextWanderAt = 0
+      nextStationAt = 0
+      nextMobAt = Date.now() + rand(2000, 6000)
+      emitState()
+      log('изучение', 'гуляю и осматриваюсь в радиусе ' + radius)
+      return true
+    }
+
+    const pauseStepForAgency = () => {
+      if (!active || !busy) return
+      runId++
+      busy = false
+      closeWin()
+      if (bot.entity) { try { bot.setControlState('sneak', false) } catch (_) {} }
+      log('изучение', 'пауза шага — перехватила более важная задача')
+    }
+
+    const onAgencyBusy = (isBusy) => {
+      if (isBusy) pauseStepForAgency()
+    }
+    bot.on('agency_busy', onAgencyBusy)
+
     bus.on('owner_message', ({ text }) => {
       const t = String(text).toLowerCase().replace(/[.!,]/g, '').trim()
       let m
       if ((m = /^гуляй(?:\s+(\d+))?$/.exec(t))) {
-        const pos = me()
-        if (!pos) return
-        radius = Math.min(80, Math.max(8, m[1] ? +m[1] : 30))
-        anchor = pos.clone()
-        seen = new Set()
-        runId++
-        if (busy || nav.moving) nav.stop()
-        active = true
-        suppressed = false
-        busy = false
-        closeWin()
-        if (bot.entity) { try { bot.setControlState('sneak', false) } catch (_) {} }
-        nextWanderAt = 0
-        nextStationAt = 0
-        nextMobAt = Date.now() + rand(2000, 6000)
-        emitState()
-        log('изучение', 'гуляю и осматриваюсь в радиусе ' + radius)
+        startExplore(m[1] ? +m[1] : 30)
         return
       }
-      if (/^(стой|стоп|стоять)$/.test(t)) {
-        suppressed = true
-        stopAll('хозяин сказал стоять')
-      } else if (active && /^(ко мне|иди|сюда|беги|за мной|следуй)/.test(t)) {
-        stopAll('хозяин позвал')
+      if (/^(стой|стоп|стоять|отмена|отмени|хватит|прекрати|отбой)$/.test(t)) {
+        suppressed = /^(стой|стоп|стоять)$/.test(t)
+        stopAll('хозяин остановил')
+      } else if (active && /^(ко мне|иди|сюда|беги|за мной|следуй|домой|на базу|наруби|сруби|поруби|добудь|собери|накопай|копай|сделай|скрафти|переплавь|пожарь|приготовь|построй|поставь|убей|атакуй|бей|охоться|поохоться|защищай|охраняй|ложись|спи|дай|скинь|выброси|сложи|возьми|достань|забери|верни)/.test(t)) {
+        stopAll('новое поручение хозяина')
         suppressed = false
       } else if (!active) {
         suppressed = false
@@ -191,7 +221,8 @@ module.exports = {
       const name = NAMES.get(b.name)
       const prep = PREP.get(b.name) || ('в ' + name)
       const myRun = runId
-      const alive = () => active && runId === myRun && !!bot.entity
+      const alive = () => active && runId === myRun && !!bot.entity && !agencyBusy()
+      const waitMs = (a, bMs) => sleep(ctx.fastMode ? 15 : rand(a, bMs))
       busy = true
       emitState()
       try {
@@ -201,37 +232,48 @@ module.exports = {
         if (!alive()) return
         if (head.hold) head.hold(4.5)
         head.lookAtPoint(new Vec3(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5), 'calm')
-        await sleep(rand(600, 1100))
+        await waitMs(600, 1100)
         if (!alive()) return
         let msg = null
         const live = bot.blockAt(pos, false)
         if (!live || !NAMES.has(live.name)) return // пока шли, блок могли сломать
         if (FURNACES.has(live.name)) {
           const f = await bot.openFurnace(live)
-          await sleep(rand(900, 1600))
-          const inp = f.inputItem()
-          const fuel = f.fuelItem()
-          const out = f.outputItem()
-          if (out && out.count > 0) msg = 'а ' + prep + ' что-то приготовилось (' + out.name.replace(/_/g, ' ') + ')'
-          else if (inp && inp.count > 0) msg = prep + ' что-то готовит (' + inp.name.replace(/_/g, ' ') + ')'
-          else if (fuel && fuel.count > 0) msg = prep + ' есть топливо, но пусто'
-          else msg = 'пусто, печку можно затопить'
-          f.close()
+          try {
+            await waitMs(900, 1600)
+            const inp = f.inputItem()
+            const fuel = f.fuelItem()
+            const out = f.outputItem()
+            if (out && out.count > 0) msg = 'а ' + prep + ' что-то приготовилось (' + out.name.replace(/_/g, ' ') + ')'
+            else if (inp && inp.count > 0) msg = prep + ' что-то готовит (' + inp.name.replace(/_/g, ' ') + ')'
+            else if (fuel && fuel.count > 0) msg = prep + ' есть топливо, но пусто'
+            else msg = 'пусто, печку можно затопить'
+          } finally {
+            try { f.close() } catch (_) {}
+          }
         } else if (CHESTS.has(live.name)) {
           const c = await bot.openContainer(live)
-          await sleep(rand(1200, 2200))
-          const items = c.items() || []
-          msg = items.length
-            ? (items.length + ' ' + plural(items.length, 'предмет', 'предмета', 'предметов') + ' ' + prep)
-            : 'пусто ' + prep
-          c.close()
+          try {
+            await waitMs(1200, 2200)
+            const items = c.items() || []
+            const mem = getMemory()
+            if (mem && typeof mem.recordChest === 'function') {
+              const dim = (bot.game && bot.game.dimension) || 'overworld'
+              mem.recordChest(live.position || pos, dim, items.map(it => ({ name: it.name, count: it.count })))
+            }
+            msg = items.length
+              ? (items.length + ' ' + plural(items.length, 'предмет', 'предмета', 'предметов') + ' ' + prep)
+              : 'пусто ' + prep
+          } finally {
+            try { c.close() } catch (_) {}
+          }
         } else {
           // верстак/наковальня/кафедра/полки: просто поглядеть и пойти дальше
-          await sleep(rand(800, 1500))
+          await waitMs(800, 1500)
         }
         if (!alive()) return
         if (msg) say(msg)
-        await sleep(rand(500, 1200))
+        await waitMs(500, 1200)
         if (!alive()) return
         head.aim(head.yaw + (Math.random() < 0.5 ? -1 : 1) * rand(0.6, 1.3), rand(-0.2, 0.4), 'calm')
       } catch (e) {
@@ -255,7 +297,7 @@ module.exports = {
       const who = ru ? ru[0] : e.name.replace(/_/g, ' ')
       const whom = ru ? ru[1] : ('на ' + e.name.replace(/_/g, ' '))
       const myRun = runId
-      const alive = () => active && runId === myRun && !!bot.entity
+      const alive = () => active && runId === myRun && !!bot.entity && !agencyBusy()
       busy = true
       emitState()
       try {
@@ -337,22 +379,23 @@ module.exports = {
       if (!active || busy) return
       if (++ticks % 10 !== 0) return // раз в полсекунды
       if (suppressed) return
+      if (agencyBusy()) return // приоритетная задача (бой/рефлекс/работа) заняла управление
       if (nav.moving) return // nav сам доведёт до точки
       try {
         const now = Date.now()
         if (now >= nextMobAt) {
-          nextMobAt = now + rand(20000, 40000)
+          nextMobAt = now + (ctx.fastMode ? 250 : rand(20000, 40000))
           const m = findMob()
           if (m) { inspectMob(m).catch(() => {}); return }
         }
         if (now >= nextStationAt) {
-          nextStationAt = now + rand(12000, 25000)
+          nextStationAt = now + (ctx.fastMode ? 60 : rand(12000, 25000))
           const pos = findStation()
           if (pos) { inspectStation(pos).catch(() => {}); return }
         }
         if (now >= nextWanderAt) {
-          nextWanderAt = now + rand(25000, 50000)
-          if (!wander()) nextWanderAt = now + rand(6000, 12000) // вокруг не нашлось точки — скоро снова
+          nextWanderAt = now + (ctx.fastMode ? 300 : rand(25000, 50000))
+          if (!wander()) nextWanderAt = now + (ctx.fastMode ? 120 : rand(6000, 12000)) // вокруг не нашлось точки — скоро снова
         }
       } catch (e) {
         log('ошибка', 'изучение: ' + (e.stack || e.message))
@@ -360,6 +403,20 @@ module.exports = {
     }
 
     bot.on('physicsTick', onTick)
-    return { stop: () => { stopAll('модуль остановлен'); bot.removeListener('physicsTick', onTick) } }
+    const api = {
+      start: startExplore,
+      stop: stopAll,
+      isActive: () => active,
+      isBusy: () => busy
+    }
+    if (bot) bot.explore = api
+    return {
+      api,
+      stop: () => {
+        stopAll('модуль остановлен')
+        bot.removeListener('physicsTick', onTick)
+        bot.removeListener('agency_busy', onAgencyBusy)
+      }
+    }
   }
 }

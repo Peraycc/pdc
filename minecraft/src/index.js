@@ -47,7 +47,20 @@ protocolFix.probe(dataDir)
 const bridge = new CoreBridge(cfg, log)
 bridge.start()
 
+let activeBot = null
+let activeMods = new Map()
+
+const flushMemory = (bot, mods) => {
+  try {
+    const ag = mods && mods.get && mods.get('agency')
+    const mem = (ag && ag.memory) || (bot && bot.pur && bot.pur.memory) || (bot && bot.memory)
+    if (mem && typeof mem.flush === 'function') mem.flush()
+  } catch (e) {}
+}
+
 const shutdown = () => {
+  for (const m of activeMods.values()) { try { if (m.stop) m.stop() } catch (e) {} }
+  flushMemory(activeBot, activeMods)
   bridge.stop()
   removePid()
   process.exit(0)
@@ -86,11 +99,16 @@ async function start () {
 
   const bot = mineflayer.createBot({ host, port, username: cfg.username, auth: 'offline', version: cfg.version })
   const bus = new EventEmitter()
+  if (typeof bot.setMaxListeners === 'function') bot.setMaxListeners(32)
+  bus.setMaxListeners(32)
   let mods = new Map()
+  activeBot = bot
+  activeMods = mods
 
   bot.once('spawn', () => {
     log('пур', `запускаю Пур ${version}, вошла как ${bot.username}`)
     mods = loadAll({ bot, cfg, bus, log, bridge })
+    activeMods = mods
     bridge.attachBot(bot, bus, mods)
     log('пур', 'модули:', [...mods.keys()].join(', ') || 'нет')
   })
@@ -105,6 +123,7 @@ async function start () {
     log('пур', 'отключилась:', r)
     bridge.detachBot()
     for (const m of mods.values()) { try { if (m.stop) m.stop() } catch (e) { /* модуль уже мёртв */ } }
+    flushMemory(bot, mods)
     retry()
   })
 }
