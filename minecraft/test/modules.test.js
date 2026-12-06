@@ -49,7 +49,7 @@ async function run () {
     let fakeNow = origNow() + 100000
     Date.now = () => fakeNow
     try {
-      for (let i = 0; i < 10; i++) bot.emit('physicsTick')
+      withMockedRandom(0, () => { for (let i = 0; i < 10; i++) bot.emit('physicsTick') })
       assert.strictEqual(bot.controls.sneak, true, 'posture должен включать sneak при приседе')
       fakeNow += 10000
       bot.emit('physicsTick')

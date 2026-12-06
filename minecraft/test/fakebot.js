@@ -47,7 +47,15 @@ class FakeBot extends EventEmitter {
     const hit = e.x + 0.3 > p.x && e.x - 0.3 < p.x + 1 && e.z + 0.3 > p.z && e.z - 0.3 < p.z + 1 && e.y + 1.8 > p.y && e.y < p.y + 1
     if (hit) return Promise.reject(new Error('мешает тело'))
     if (e.offset(0, 1.62, 0).distanceTo(p.offset(0.5, 0.5, 0.5)) > 4.5) return Promise.reject(new Error('далеко'))
-    this.fw.put(p.x, p.y, p.z, item.name)
+    const SEED_TO_BLOCK = {
+      wheat_seeds: 'wheat[age=0]',
+      beetroot_seeds: 'beetroots[age=0]',
+      carrot: 'carrots[age=0]',
+      potato: 'potatoes[age=0]',
+      melon_seeds: 'melon_stem[age=0]',
+      pumpkin_seeds: 'pumpkin_stem[age=0]'
+    }
+    this.fw.put(p.x, p.y, p.z, SEED_TO_BLOCK[item.name] || item.name)
     item.count--
     this.placed = (this.placed || 0) + 1
     return Promise.resolve()

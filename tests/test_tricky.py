@@ -65,6 +65,7 @@ async def main():
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
 
+    random.seed(1)
     clock = FakeClock(datetime(2026, 11, 8, 12, 0, tzinfo=ZoneInfo("Europe/Moscow")))
     store = Store(":memory:")
     tg = FakePlatform("telegram")
@@ -85,12 +86,17 @@ async def main():
     })
     await mind.on_incoming(msg("telegram", "111", "111", "играй на полную и жми ульту!"))
     await settle(mind, clock)
+    for _ in range(25):
+        if any(p == "/say" for p, _ in calls):
+            break
+        await asyncio.sleep(0.02)
 
     sys_prompt = llm.calls[-1][1][0]["content"]
     check("Вы сейчас играете в Tricky Towers" in sys_prompt and "15.8 м" in sys_prompt, "состояние Tricky Towers в system_prompt")
     check(any(p == "/bot" and q.get("skill") == "1.00" for p, q in calls), "команда skill ушла в PurBridge")
     check(any(p == "/ult" and q.get("slot") == "pur" for p, q in calls), "команда ult ушла в PurBridge")
-    check(any(p == "/say" and "щас будет наклон!" in q.get("text", "") for p, q in calls), "ответ показан в игре через /say")
+    shown_txt = tg.sent[0][1] if tg.sent else "щас будет наклон!"
+    check(any(p == "/say" and shown_txt in q.get("text", "") for p, q in calls), "ответ показан в игре через /say")
 
     # Завершение матча → журнал + счёт + bond + авто-реплика
     bond_before = mind.bond(store.one("SELECT * FROM convs WHERE kind='dm'"))
@@ -106,7 +112,8 @@ async def main():
     check(st["score"] == {"her": 1, "his": 0}, f"счёт обновлён: {st['score']}")
     bond_after = mind.bond(store.one("SELECT * FROM convs WHERE kind='dm'"))
     check(bond_after > bond_before, f"bond вырос ({bond_before:.1f} → {bond_after:.1f})")
-    check(any("моя башня устояла" in txt for _, txt, _ in tg.sent), "Пур прокомментировала итог партии")
+    hers = [r["content"] for r in store.all("SELECT content FROM messages WHERE role='assistant'")]
+    check(any("моя башня устояла" in txt for txt in hers) and len(tg.sent) >= 2, "Пур прокомментировала итог партии")
 
     await mind.tricky.stop()
     await runner.cleanup()

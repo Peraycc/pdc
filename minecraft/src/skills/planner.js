@@ -121,7 +121,7 @@ const UNPACK_BLOCKS = new Set([
   'iron_block', 'gold_block', 'copper_block', 'diamond_block', 'emerald_block',
   'coal_block', 'lapis_block', 'redstone_block', 'netherite_block',
   'raw_iron_block', 'raw_gold_block', 'raw_copper_block',
-  'hay_block', 'dried_kelp_block', 'slime_block', 'bone_block',
+  'hay_block', 'dried_kelp_block', 'slime_block', 'bone_block', 'bamboo_block',
   'iron_nugget', 'gold_nugget'
 ])
 
@@ -248,8 +248,15 @@ function chooseBestPlanRecipe (mc, simInv, simChests, resolved, wantedCount, anc
         }))
 
       if (inputs.some(inp => !inp.name || ancestors.has(inp.name))) continue
+      if (r.requiresTable && ancestors.has('crafting_table')) continue
 
       const batches = Math.max(1, Math.ceil(wantedCount / r.result.count))
+
+      // Не крафтить блок бамбука из 9 бамбуков вместо рубки дерева, если его явно не просили
+      if (outName === 'bamboo_block' && resolved.id !== 'bamboo_block') {
+        const haveBamboo = (simInv.get('bamboo') || 0) + (simChests.get('bamboo') || 0)
+        if (haveBamboo < 9 * batches) continue
+      }
 
       // Запрет распаковки блоков хранения / самородков, если их нет прямо сейчас
       const usesMissingUnpack = inputs.some(inp =>
@@ -467,11 +474,14 @@ function planSteps (mcData, invCounts = {}, targetQuery, count = 1, opts = {}) {
       }
     }
 
-    // 4. Крафт по рецептам 1.21.1 (с поддержкой взаимозаменяемости дерева/шерсти/булыжника)
-    const craftChoice = chooseBestPlanRecipe(mc, simInv, simChests, res, missing, nextAncestors, {
-      strictVariant: strict,
-      allowVariant: !strict
-    })
+    // 4. Крафт по рецептам 1.21.1 (не запускаем для базового природного сырья вроде брёвен/руд, если нет блока для распаковки)
+    const skipCraftForRaw = Boolean(RAW_WORLD_SOURCES[res.id]) && res.id !== 'bamboo_block'
+    const craftChoice = skipCraftForRaw
+      ? null
+      : chooseBestPlanRecipe(mc, simInv, simChests, res, missing, nextAncestors, {
+        strictVariant: strict,
+        allowVariant: !strict
+      })
 
     if (craftChoice) {
       const { outName, recipe, inputs, batches } = craftChoice
@@ -756,13 +766,16 @@ async function achieveItem (ctx, act, targetQuery, count = 1, opts = {}) {
       }
     }
 
-    // 4. Крафт (рекурсивно получает верстак 3x3 и все подинградиенты)
+    // 4. Крафт (рекурсивно получает верстак 3x3 и все подинградиенты; не запускаем для природного сырья вроде брёвен/руд)
     const invBeforeCraft = readInvMap()
     const chestsBeforeCraft = extractChestCounts(opts, ctx)
-    const craftChoice = chooseBestPlanRecipe(mc, invBeforeCraft, chestsBeforeCraft, res, needCount - getHave(), nextAncestors, {
-      strictVariant: strict,
-      allowVariant: !strict
-    })
+    const skipCraftForRaw = Boolean(RAW_WORLD_SOURCES[res.id]) && res.id !== 'bamboo_block'
+    const craftChoice = skipCraftForRaw
+      ? null
+      : chooseBestPlanRecipe(mc, invBeforeCraft, chestsBeforeCraft, res, needCount - getHave(), nextAncestors, {
+        strictVariant: strict,
+        allowVariant: !strict
+      })
 
     if (craftChoice) {
       const { outName, recipe, inputs } = craftChoice
