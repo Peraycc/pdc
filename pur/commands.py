@@ -16,6 +16,10 @@ HELP = """/status — что с ней, отношение, модели
 /mind — сводка «Разума»: рабочая память, цели, убеждения, тумблеры
 /goals [add <текст>|done <id>|pause <id>] — список и управление целями
 /beliefs [домен] — усвоенные убеждения и уроки
+/learn [тема] — граф понятий (SM-2, пробелы) или учебная сессия по теме
+/skills [домен] — библиотека процедурных навыков и их надёжность
+/tom — модель собеседника (настрой, потребности, стиль общения)
+/hypotheses — открытые, подтверждённые и опровергнутые гипотезы
 /think — запустить фоновую мысль прямо сейчас
 /recall <запрос> — гибридный поиск по памяти (FTS5 + векторы)
 /model [роль] [модели] — посмотреть или сменить модели (роли: chat, smart, vision, audio, tts, embed)
@@ -38,6 +42,10 @@ _TOGGLE_SHORT = (
     ("agi.embeddings", "векторы"),
     ("agi.metacog", "метакогниция"),
     ("agi.mc_autonomy", "mc"),
+    ("agi.learning", "учёба"),
+    ("agi.skills", "навыки"),
+    ("agi.tom", "tom"),
+    ("agi.reasoning", "гипотезы"),
 )
 
 
@@ -304,6 +312,16 @@ class Commands:
             f"целей: {cnt['active_goals']}, убеждений: {cnt['active_beliefs']}, "
             f"ошибок ожидания: {cnt['unresolved_errors']}, поисков: {cnt['searches_today']}/{cnt['max_search_day']}",
         ]
+        ls = snap.get("learning_stats") or {}
+        if ls or "skills" in snap or "hypotheses" in snap:
+            avg_m = int(round(float(ls.get("avg_mastery") or 0.0) * 100))
+            act_sk = sum(1 for s in (snap.get("skills") or []) if s.get("status") == "active")
+            open_h = sum(1 for h in (snap.get("hypotheses") or []) if h.get("status") == "open")
+            lines.append(
+                f"учёба и навыки: понятий {ls.get('total', 0)} (ср. {avg_m}%, к повтору {ls.get('due', 0)}, "
+                f"пробелов {ls.get('with_gaps', 0)}, сессий {ls.get('studied_today', 0)}/{cnt.get('max_study_day', 3)}), "
+                f"навыков {act_sk}, гипотез {open_h}"
+            )
         ws = snap.get("workspace") or []
         if ws:
             lines.append("рабочая память:")
@@ -385,6 +403,170 @@ class Commands:
             f"#{b['id']} [{b['domain']} · {b['confidence']:.2f} · ×{b.get('evidence', 1)}] {b['rule']}"
             for b in rows
         ]
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_learn(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        learning = getattr(cog, "learning", None) if cog is not None else None
+        if learning is None:
+            await self.say(m, "модуль самообучения недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        now = self.mind.now()
+        topic = args.strip()
+        if topic:
+            res = await learning.study_step(iid, self.mind, now=now, topic=topic, force=True)
+            if not res:
+                await self.say(m, f"не удалось провести учебную сессию по теме «{topic}»")
+                return
+            pct = int(round(float(res.get("mastery") or 0.0) * 100))
+            lines = [
+                f"📚 Учёба [{res.get('mode', 'study')}]: {res['name']} — владение {pct}% (качество {res.get('quality', '?')}/5)",
+            ]
+            if res.get("workspace_note"):
+                lines.append(res["workspace_note"])
+            row = self.store.one(
+                "SELECT summary FROM concepts WHERE id=? AND instance_id=?",
+                res["concept_id"], iid,
+            )
+            if row and row.get("summary"):
+                lines.append(f"понимание: {row['summary'][:300]}")
+            if res.get("closed_gaps"):
+                lines.append(f"закрыто пробелов: {res['closed_gaps']}")
+            open_gaps = res.get("open_gaps") or []
+            if open_gaps:
+                lines.append("открытые пробелы: " + "; ".join(open_gaps[:4]))
+            extras = []
+            if res.get("links_added"):
+                extras.append(f"связей +{res['links_added']}")
+            if res.get("hypothesis_id"):
+                extras.append(f"гипотеза #{res['hypothesis_id']}")
+            if res.get("searched"):
+                extras.append("с поиском")
+            if extras:
+                lines.append("дополнительно: " + ", ".join(extras))
+            await self.say(m, "\n".join(lines))
+            return
+
+        st = learning.stats(iid, now=now)
+        concepts = learning.list_all(iid, limit=12, now=now)
+        due = learning.due_for_review(iid, now=now, limit=5)
+        gapped = learning.with_gaps(iid, limit=5, now=now)
+        if not concepts:
+            await self.say(m, "понятий пока нет\nизучить тему: /learn <тема>")
+            return
+        avg_pct = int(round(float(st.get("avg_mastery") or 0.0) * 100))
+        lines = [
+            f"Понятий: {st['total']} · ср. владение {avg_pct}% · к повтору: {st['due']} · "
+            f"с пробелами: {st['with_gaps']} · связей: {st['links']} · сессий сегодня: {st['studied_today']}",
+            "топ понятий:",
+        ]
+        for c in concepts[:10]:
+            pct = int(round(float(c.get("effective_mastery", c.get("mastery", 0))) * 100))
+            due_s = " [повтор]" if (c.get("next_review") is not None and float(c["next_review"]) <= now) else ""
+            gap_s = f" · пробел: {c['gaps'][0][:50]}" if c.get("gaps") else ""
+            lines.append(f"  #{c['id']} [{c['domain']}] {c['name']} — {pct}%{due_s}{gap_s}")
+        if due:
+            lines.append("к повтору по SM-2: " + ", ".join(d["name"] for d in due[:5]))
+        if gapped:
+            gap_items = [f"{g['name']}: {g['gaps'][0][:60]}" for g in gapped[:4] if g.get("gaps")]
+            if gap_items:
+                lines.append("открытые пробелы:\n  " + "\n  ".join(gap_items))
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_skills(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        sk_lib = getattr(cog, "skills", None) if cog is not None else None
+        if sk_lib is None:
+            await self.say(m, "библиотека навыков недоступна")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        domain = args.strip().lower() or None
+        rows = sk_lib.list_all(iid, domain=domain, limit=25)
+        active = [s for s in rows if s.get("status") == "active"]
+        if not active:
+            await self.say(m, f"активных навыков в домене «{domain}» нет" if domain else "активных навыков пока нет")
+            return
+        lines = [f"Навыки ({domain or 'все домены'}): {len(active)} акт."]
+        for s in active[:15]:
+            pct = int(round(float(s.get("mastery") or 0.0) * 100))
+            ok_c = int(s.get("success_count") or 0)
+            fail_c = int(s.get("fail_count") or 0)
+            lines.append(
+                f"#{s['id']} [{s['domain']}] {s['name']} (v{s.get('version', 1)} · {pct}% · {ok_c}/{fail_c} ок/сбоев)"
+            )
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_tom(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        tom = getattr(cog, "tom", None) if cog is not None else None
+        if tom is None:
+            await self.say(m, "модуль Theory of Mind недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        target_uid = (
+            conv["user_id"]
+            if (conv["kind"] == "dm" and conv.get("user_id"))
+            else (self.ident.owner_id() or uid)
+        )
+        model = tom.get(iid, target_uid, now=self.mind.now())
+        who_name = self.ident.name(target_uid) or f"id={target_uid}"
+        conf_pct = int(round(float(model.get("mood_confidence") or 0.0) * 100))
+        style = model.get("comm_style") or {}
+        lines = [
+            f"Модель собеседника ({who_name}):",
+            f"настрой: {model.get('inferred_mood', 'neutral')} (уверенность {conf_pct}%)",
+        ]
+        if model.get("current_needs"):
+            lines.append(f"потребности: {model['current_needs']}")
+        style_parts = []
+        if style.get("msg_count"):
+            style_parts.append(f"сообщений {style['msg_count']}, ср. длина {style.get('avg_len', 0)}")
+        if style.get("prefers_short"):
+            style_parts.append("предпочитает коротко")
+        if style.get("humor_rate"):
+            style_parts.append(f"юмор {int(round(float(style['humor_rate']) * 100))}%")
+        if style.get("emoji_rate"):
+            style_parts.append(f"эмодзи {int(round(float(style['emoji_rate']) * 100))}%")
+        if style.get("question_rate"):
+            style_parts.append(f"вопросы {int(round(float(style['question_rate']) * 100))}%")
+        notes = style.get("style_notes") or []
+        if notes:
+            style_parts.append("заметки: " + "; ".join(str(x) for x in notes[-3:]))
+        lines.append("стиль: " + (", ".join(style_parts) if style_parts else "пока мало данных"))
+        if model.get("shared_context"):
+            lines.append("общее: " + "; ".join(model["shared_context"][:5]))
+        if model.get("trust_notes"):
+            lines.append(f"доверие: {model['trust_notes']}")
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_hypotheses(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        reas = getattr(cog, "reasoning", None) if cog is not None else None
+        if reas is None:
+            await self.say(m, "модуль гипотез недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        st_arg = args.strip().lower() or None
+        rows = reas.list_all(iid, status=st_arg, limit=25)
+        if st_arg is None:
+            rows = [h for h in rows if h.get("status") in ("open", "confirmed", "refuted")]
+        if not rows:
+            await self.say(m, f"гипотез со статусом «{st_arg}» нет" if st_arg else "гипотез пока нет")
+            return
+        lines = [f"Гипотезы ({len(rows)}):"]
+        for h in rows[:15]:
+            pct = int(round(float(h.get("confidence") or 0.5) * 100))
+            ev_for = int(h.get("evidence_for") or 0)
+            ev_ag = int(h.get("evidence_against") or 0)
+            pred = f" → {h['prediction'][:80]}" if h.get("prediction") else ""
+            lines.append(
+                f"#{h['id']} [{h['status']} · {h['domain']} · {pct}% · +{ev_for}/-{ev_ag}] {h['statement'][:140]}{pred}"
+            )
         await self.say(m, "\n".join(lines))
 
     async def cmd_think(self, m, uid, args):

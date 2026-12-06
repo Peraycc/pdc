@@ -117,6 +117,7 @@ class McGoalExecutor:
         workspace: Any = None,
         beliefs: Any = None,
         metacog: Any = None,
+        skills: Any = None,
         mc: Any = None,
         wall_timeout: float = 120.0,
         skill_timeout: float = 25.0,
@@ -128,6 +129,7 @@ class McGoalExecutor:
         self._workspace = workspace
         self._beliefs = beliefs
         self._metacog = metacog
+        self._skills = skills
         self._mc = mc
         self.wall_timeout = max(1.0, float(wall_timeout))
         self.skill_timeout = max(0.2, float(skill_timeout))
@@ -168,6 +170,49 @@ class McGoalExecutor:
             return self._metacog
         cog = getattr(self.mind, "cognition", None)
         return getattr(cog, "metacog", None)
+
+    def _get_skills(self) -> Any:
+        if self._skills is not None:
+            return self._skills
+        cog = getattr(self.mind, "cognition", None)
+        return getattr(cog, "skills", None)
+
+    def _record_skill_experience(
+        self,
+        iid: int,
+        goal: str,
+        history: list[dict[str, Any]],
+        completed: bool,
+        matched_skill_ids: list[int],
+    ) -> int | None:
+        if not iid or not history:
+            return None
+        executed = [h for h in history if str(h.get("skill") or "").lower() in AVAILABLE_SKILLS]
+        if not executed:
+            return None
+        skills_lib = self._get_skills()
+        if skills_lib is None or not is_agi_enabled(self.store, "agi.skills"):
+            return None
+        now = self._now()
+        distilled_id: int | None = None
+        try:
+            if hasattr(skills_lib, "distill_from_trace"):
+                distilled_id = skills_lib.distill_from_trace(
+                    iid, "mc", goal, history, ok=bool(completed), now=now
+                )
+        except Exception:
+            log.exception("mc_planner: ошибка дистилляции навыка из трассы")
+        if hasattr(skills_lib, "record_outcome"):
+            seen: set[int] = set()
+            for sid in matched_skill_ids:
+                if sid is None or sid == distilled_id or sid in seen:
+                    continue
+                seen.add(sid)
+                try:
+                    skills_lib.record_outcome(iid, sid, ok=bool(completed), now=now)
+                except Exception:
+                    log.exception("mc_planner: ошибка обновления мастерства навыка #%s", sid)
+        return distilled_id
 
     def active_state(self) -> dict[str, Any] | None:
         return dict(self._active) if self._active is not None else None
@@ -323,6 +368,20 @@ class McGoalExecutor:
         history: list[dict[str, Any]] = []
         steps_run = 0
         parse_failures = 0
+        outcome_ok: bool | None = None
+        matched_skill_ids: list[int] = []
+
+        skills_lib = self._get_skills()
+        if skills_lib is not None and iid and is_agi_enabled(self.store, "agi.skills"):
+            try:
+                if hasattr(skills_lib, "match"):
+                    matched_skill_ids = [
+                        int(sk["id"])
+                        for sk in skills_lib.match(iid, goal, domain="mc", limit=2)
+                        if sk.get("id") is not None
+                    ]
+            except Exception:
+                log.exception("mc_planner: ошибка подбора навыков из SkillLibrary")
 
         try:
             sys_prompt = getattr(prompts, "MC_PLAN_SYS", _FALLBACK_MC_PLAN_SYS)
@@ -331,10 +390,13 @@ class McGoalExecutor:
 
             for step in range(1, max_steps + 1):
                 if self._abort_reason:
+                    outcome_ok = False
                     return self._finish_abort(iid, goal, self._abort_reason, steps_run, history)
                 if not getattr(mc, "in_world", False) or (hasattr(mc, "can_deliver") and not mc.can_deliver()):
+                    outcome_ok = False
                     return self._finish_abort(iid, goal, "disconnect", steps_run, history)
                 if self._now() - started_ts >= self.wall_timeout:
+                    outcome_ok = False
                     summary = f"план «{goal}» прерван по общему лимиту времени"
                     self._record_error(iid, f"выполнить «{goal}» за {int(self.wall_timeout)}с", "истекло общее время плана", surprise=0.6)
                     self._put_workspace(iid, summary, salience=0.6)
@@ -345,13 +407,23 @@ class McGoalExecutor:
 
                 beliefs_obj = self._get_beliefs()
                 beliefs_list = beliefs_obj.top_for(iid, domains=("mc",), limit=6) if beliefs_obj is not None and iid else []
+                beliefs_block = _format_beliefs(beliefs_list)
+
+                skills_lib = self._get_skills()
+                if skills_lib is not None and iid and is_agi_enabled(self.store, "agi.skills"):
+                    try:
+                        playbooks = skills_lib.render_for_planner(iid, goal, domain="mc", limit=2)
+                        if playbooks:
+                            beliefs_block = f"{beliefs_block}\n\n{playbooks}" if beliefs_block != "(нет)" else playbooks
+                    except Exception:
+                        log.exception("mc_planner: ошибка рендера SkillLibrary")
 
                 user_prompt = plan_tpl.format(
                     goal=goal,
                     state=self._describe_world(mc),
                     events=_format_events(getattr(mc, "last_events", []) or []),
                     history=_format_history(history),
-                    beliefs=_format_beliefs(beliefs_list),
+                    beliefs=beliefs_block,
                     skills=skills_text,
                     step=step,
                     max_steps=max_steps,
@@ -373,13 +445,16 @@ class McGoalExecutor:
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
+                    outcome_ok = False
                     log.warning("mc_planner: ошибка LLM на шаге %d: %s", step, e)
                     summary = f"ошибка планировщика: {e}"
                     self._put_workspace(iid, f"Minecraft: {summary}", salience=0.55)
                     return {"ok": False, "status": "failed", "reason": "llm_error", "goal": goal, "steps": steps_run, "summary": summary, "history": history}
                 if aborted or self._abort_reason:
+                    outcome_ok = False
                     return self._finish_abort(iid, goal, self._abort_reason or "owner_stop", steps_run, history)
                 if not getattr(mc, "in_world", False) or (hasattr(mc, "can_deliver") and not mc.can_deliver()):
+                    outcome_ok = False
                     return self._finish_abort(iid, goal, "disconnect", steps_run, history)
 
                 data = parse_json(raw)
@@ -388,6 +463,7 @@ class McGoalExecutor:
                     self._record_error(iid, "валидный JSON плана Minecraft", f"некорректный ответ модели: {str(raw)[:120]}", surprise=0.5)
                     history.append({"step": step, "skill": "plan", "params": {}, "status": "failed", "summary": "некорректный JSON плана"})
                     if parse_failures >= 2:
+                        outcome_ok = False
                         summary = f"не удалось разобрать план для «{goal}»"
                         self._put_workspace(iid, summary, salience=0.55)
                         return {"ok": False, "status": "failed", "reason": "bad_plan_json", "goal": goal, "steps": steps_run, "summary": summary, "history": history}
@@ -399,6 +475,7 @@ class McGoalExecutor:
                 expected = str(data.get("expected") or "").strip()
 
                 if data.get("done"):
+                    outcome_ok = True
                     final_summary = summary or f"цель выполнена: {goal}"
                     if lesson:
                         self._save_lesson(iid, lesson, confidence=0.65)
@@ -414,6 +491,7 @@ class McGoalExecutor:
                     }
 
                 if data.get("abort"):
+                    outcome_ok = False
                     final_summary = summary or f"отказ от цели: {goal}"
                     if lesson:
                         self._save_lesson(iid, lesson, confidence=0.6)
@@ -443,6 +521,7 @@ class McGoalExecutor:
                 steps_run += 1
 
                 if aborted or self._abort_reason:
+                    outcome_ok = False
                     try:
                         await mc.cancel_skill()
                     except Exception:
@@ -466,6 +545,7 @@ class McGoalExecutor:
 
                 # Отмена / смерть / разрыв соединения -> немедленный abort всего плана БЕЗ replan!
                 if st_code == "cancelled" or not getattr(mc, "in_world", False):
+                    outcome_ok = False
                     reason = self._abort_reason or ("disconnect" if not getattr(mc, "in_world", False) else "cancelled")
                     return self._finish_abort(iid, goal, reason, steps_run, history, extra_summary=res_summary)
 
@@ -481,6 +561,7 @@ class McGoalExecutor:
                 self._put_workspace(iid, f"Minecraft ({goal}): шаг {step}/{max_steps} — {skill}: {res_summary}", salience=0.6)
 
             # Вышли по лимиту шагов
+            outcome_ok = False
             final_summary = f"достигнут лимит шагов ({max_steps}) для цели «{goal}»"
             self._record_error(iid, f"выполнить цель «{goal}» за {max_steps} шагов", "достигнут лимит шагов", surprise=0.55)
             self._put_workspace(iid, f"Minecraft: {final_summary}", salience=0.6)
@@ -495,6 +576,8 @@ class McGoalExecutor:
                 "history": history,
             }
         finally:
+            if outcome_ok is not None and steps_run >= 1:
+                self._record_skill_experience(iid, goal, history, outcome_ok, matched_skill_ids)
             self._running = False
             self._active = None
             self._abort_event = None

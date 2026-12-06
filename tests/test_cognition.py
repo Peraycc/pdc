@@ -38,8 +38,12 @@ from pur.cognition import (  # noqa: E402
     GlobalWorkspaceProto,
     GoalManager,
     GoalManagerProto,
+    LearningEngineProto,
     Metacognition,
     MetacognitionProto,
+    ReasoningEngineProto,
+    SkillLibraryProto,
+    TheoryOfMindProto,
     clamp_mind_config,
     get_mind_config,
     is_agi_enabled,
@@ -55,8 +59,12 @@ class StubLLM:
         self.calls: list[tuple[str, list[dict]]] = []
         self.bg_calls: list[list[dict]] = []
         self.goal_calls: list[list[dict]] = []
+        self.study_calls: list[list[dict]] = []
+        self.reflect_calls: list[list[dict]] = []
         self.bg_queue: list[object] = []
         self.goal_queue: list[object] = []
+        self.study_queue: list[object] = []
+        self.reflect_queue: list[object] = []
 
     def chain(self, role):
         class P:
@@ -66,12 +74,19 @@ class StubLLM:
     async def chat(self, role, messages, **kw):
         self.calls.append((role, messages))
         sys_txt = messages[0]["content"] if messages else ""
+        usr_txt = messages[-1]["content"] if messages else ""
         if "[BG_THOUGHT]" in sys_txt:
             self.bg_calls.append(messages)
             queue = self.bg_queue
         elif "[GOAL_REVIEW]" in sys_txt:
             self.goal_calls.append(messages)
             queue = self.goal_queue
+        elif "[STUDY_STEP]" in sys_txt or "[STUDY_STEP]" in usr_txt:
+            self.study_calls.append(messages)
+            queue = self.study_queue
+        elif "ИЗВЕСТНЫЕ ФАКТЫ" in usr_txt:
+            self.reflect_calls.append(messages)
+            queue = self.reflect_queue
         else:
             return "{}"
         if queue:
@@ -136,6 +151,13 @@ async def main() -> bool:
     check(isinstance(engine.beliefs, BeliefStoreProto), "BeliefStore соответствует BeliefStoreProto")
     check(isinstance(engine.goals, GoalManagerProto), "GoalManager соответствует GoalManagerProto")
     check(isinstance(engine.metacog, MetacognitionProto), "Metacognition соответствует MetacognitionProto")
+    check(
+        isinstance(engine.learning, LearningEngineProto)
+        and isinstance(engine.skills, SkillLibraryProto)
+        and isinstance(engine.tom, TheoryOfMindProto)
+        and isinstance(engine.reasoning, ReasoningEngineProto),
+        "CognitiveEngine подключает learning, skills, tom и reasoning по Protocol-контрактам",
+    )
     check(
         clamp_mind_config("agi.max_thoughts_hour", 999) == MIND_CONFIG_BOUNDS["agi.max_thoughts_hour"][1]
         and clamp_mind_config("agi.thought_min", 1) == MIND_CONFIG_BOUNDS["agi.thought_min"][0],
@@ -711,21 +733,204 @@ async def main() -> bool:
     )
 
     # ------------------------------------------------------------------
-    # 7. CognitiveEngine.snapshot(iid)
+    # 7. Wave B: study_step в CognitiveEngine.tick(), sleep-gating, reflect routing и SkillLibrary в McGoalExecutor
     # ------------------------------------------------------------------
-    snap = engine.snapshot(iid)
+    mind_s, life_s, eng_s, st_s, clk_s, llm_s, srch_s, uid_s, cid_s, iid_s = make_env(
+        datetime(2026, 11, 7, 13, 0, tzinfo=TZ)
+    )
+    # 7a. _last_study инициализируется от clock.time() -> короткий тик не запускает study_step
+    check(
+        eng_s._last_study.get(iid_s, 0) >= clk_s.time() - 1.0,
+        "CognitiveEngine._last_study инициализируется текущим clock.time(), а не 0",
+    )
+    eng_s.learning.learn_concept(
+        iid_s, "Фильтр нижних частот", summary="Срезает ВЧ-помехи", domain="tech",
+        gaps=["формула частоты среза"], now=clk_s.time(),
+    )
+    clk_s.advance(60)
+    res_short = eng_s.tick(clk_s.time())
+    await drain(mind_s)
+    check(("study", iid_s) not in res_short["spawned"] and len(llm_s.study_calls) == 0,
+          "короткий тик не запускает неожиданный smart-запрос study_step")
+
+    # 7b. Ворота сна полностью блокируют study_step ночью (02:30)
+    clk_s.t = datetime(2026, 11, 8, 2, 30, tzinfo=TZ).timestamp()
+    mind_s.sim.step(iid_s)
+    await drain(mind_s)
+    eng_s._last_study[iid_s] = clk_s.time() - 10 * 3600
+    res_sleep = eng_s.tick(clk_s.time())
+    await drain(mind_s)
+    check(
+        mind_s.sim.asleep(iid_s) and ("study", iid_s) not in res_sleep["spawned"] and len(llm_s.study_calls) == 0,
+        "ворота сна блокируют автономный study_step во время sleep",
+    )
+
+    # 7c. Днём после study_min: активный чат блокирует, без чата запускается study_step и соблюдается max_study_day
+    clk_s.t = datetime(2026, 11, 8, 12, 0, tzinfo=TZ).timestamp()
+    mind_s.sim.step(iid_s)
+    await drain(mind_s)
+    eng_s._last_thought[iid_s] = clk_s.time()
+    eng_s._last_goal_review[iid_s] = clk_s.time()
+    eng_s._last_backfill[iid_s] = clk_s.time()
+    eng_s._last_study[iid_s] = clk_s.time() - 3 * 3600
+    mind_s.patch_conv(cid_s, last_bot_ts=clk_s.time() - 20)
+    res_chat = eng_s.tick(clk_s.time())
+    await drain(mind_s)
+    check(("study", iid_s) not in res_chat["spawned"], "активный чат блокирует автономный study_step")
+
+    mind_s.patch_conv(cid_s, last_bot_ts=clk_s.time() - 600)
+    llm_s.study_queue.append({
+        "summary": "ФНЧ на RC-цепочке имеет частоту среза f = 1 / (2*pi*R*C).",
+        "closed_gaps": ["формула частоты среза"],
+        "new_gaps": [],
+        "recall_quality": 5,
+        "links": [],
+        "hypothesis": {"statement": "Удвоение ёмкости C вдвое снизит частоту среза ФНЧ", "prediction": "ВЧ ослабнет раньше"},
+        "workspace_note": "закрыла пробел по частоте среза RC-фильтра",
+    })
+    res_st = eng_s.tick(clk_s.time())
+    await drain(mind_s)
+    check(
+        ("study", iid_s) in res_st["spawned"]
+        and len(llm_s.study_calls) == 1
+        and st_s.val("SELECT COUNT(*) FROM thoughts WHERE instance_id=? AND kind='study'", iid_s) == 1
+        and st_s.val("SELECT COUNT(*) FROM hypotheses WHERE instance_id=? AND status='open'", iid_s) >= 1,
+        "tick() днём спавнит learning.study_step, обновляет SM-2 и пишет thought(kind='study')",
+    )
+
+    # Дневной лимит и тумблер agi.learning
+    st_s.set_setting("agi.max_study_day", "1")
+    eng_s._last_study[iid_s] = clk_s.time() - 4 * 3600
+    res_cap = eng_s.tick(clk_s.time())
+    await drain(mind_s)
+    check(("study", iid_s) not in res_cap["spawned"], "дневной лимит agi.max_study_day блокирует лишний study_step")
+    st_s.set_setting("agi.max_study_day", "3")
+    st_s.set_setting("agi.learning", "0")
+    res_off_l = eng_s.tick(clk_s.time())
+    await drain(mind_s)
+    check(("study", iid_s) not in res_off_l["spawned"], "тумблер agi.learning=0 отключает автономный study_step")
+    st_s.set_setting("agi.learning", "1")
+
+    # 7d. Keeper._reflect() маршрутизирует concepts_learned, user_mental_model и hypotheses в когницию
+    mind_s.add_message(cid_s, "user", "кстати, транзистор в ключевом режиме почти не греется", "telegram", "111", "m1", uid_s, "Алекс")
+    mind_s.add_message(cid_s, "assistant", "ого, запомню!", "telegram", "111", "m2")
+    mind_s.patch_conv(cid_s, since_reflect=6)
+    llm_s.reflect_queue.append({
+        "summary": "Обсудили ключевой режим транзистора, он был уставшим после работы.",
+        "mood": "спокойная",
+        "facts": [],
+        "loops": [],
+        "people": {},
+        "concepts_learned": [
+            {"name": "Транзистор", "domain": "tech", "summary": "В ключевом режиме рассеивает минимум тепла", "gaps": ["расчёт базового резистора"]},
+            {"name": "Фильтр нижних частот", "domain": "tech", "misconception": "не вносит фазовый сдвиг", "correction": "RC-фильтр даёт фазовый сдвиг до 90 градусов"},
+        ],
+        "user_mental_model": {
+            "mood": "tired",
+            "needs": "спокойная беседа без сложных вопросов",
+            "style_note": "ценит технические детали кратко",
+            "shared_topic": "схемотехника и пайка",
+        },
+        "hypotheses": [
+            {"statement": "Короткие схемы с примерами помогают ему быстрее отдохнуть", "prediction": "ответит теплее", "domain": "social"},
+        ],
+    })
+    await mind_s.memory.reflect(cid_s)
+    mm_s = eng_s.tom.get(iid_s, uid_s, now=clk_s.time())
+    check(
+        st_s.val("SELECT COUNT(*) FROM concepts WHERE instance_id=? AND name='Транзистор'", iid_s) == 1
+        and st_s.val("SELECT lapses FROM concepts WHERE instance_id=? AND name='Фильтр нижних частот'", iid_s) >= 1
+        and mm_s["inferred_mood"] == "tired"
+        and "схемотехника и пайка" in mm_s["shared_context"]
+        and st_s.val("SELECT COUNT(*) FROM hypotheses WHERE instance_id=? AND domain='social'", iid_s) >= 1,
+        "Keeper._reflect() чисто направил concepts_learned (вкл. correction), user_mental_model (вкл. shared_topic) и hypotheses",
+    )
+
+    # 7e. McGoalExecutor <-> SkillLibrary: render_for_planner перед шагом и distill_from_trace / record_outcome после плана
+    from pur.cognition.mc_planner import McGoalExecutor
+
+    class MiniMC:
+        in_world = True
+        _handling_event = False
+        last_events: list[dict] = []
+        state = {"hp": 20, "food": 20}
+
+        def can_deliver(self):
+            return True
+
+        def describe_status(self):
+            return "в лесу, HP 20/20"
+
+        def log_milestone(self, text, significance=1):
+            return False
+
+        async def send_skill(self, skill, params=None, timeout=10.0):
+            return {"ok": True, "status": "done", "summary": f"выполнен {skill}", "obs": {}}
+
+        async def cancel_skill(self):
+            return True
+
+    class MiniPlanLLM:
+        def __init__(self, answers):
+            self.answers = list(answers)
+            self.prompts: list[str] = []
+
+        async def chat(self, role, messages, **kw):
+            self.prompts.append(messages[-1]["content"])
+            return json.dumps(self.answers.pop(0), ensure_ascii=False)
+
+    mini_mc = MiniMC()
+    plan_llm_ok = MiniPlanLLM([
+        {"done": False, "abort": False, "skill": "gather_block", "params": {"block": "oak_log", "count": 4}, "expected": "добыть 4 дуба"},
+        {"done": False, "abort": False, "skill": "craft_item", "params": {"item": "crafting_table"}, "expected": "скрафтить верстак"},
+        {"done": True, "abort": False, "summary": "верстак готов", "skill": "", "params": {}},
+    ])
+    mc_exec = McGoalExecutor(mind=mind_s, store=st_s, llm=plan_llm_ok, clock=clk_s, mc=mini_mc)
+    r_ok = await mc_exec.run_goal(cid_s, iid_s, "Собрать дерево и сделать верстак")
+    sk_rows = eng_s.skills.list_all(iid_s, domain="mc")
+    check(
+        r_ok["ok"] and len(sk_rows) == 1 and sk_rows[0]["success_count"] == 1 and len(sk_rows[0]["steps"]) == 2,
+        "McGoalExecutor после успешной цели дистиллировал многошаговый playbook в SkillLibrary",
+    )
+
+    # Второй запуск похожей цели: playbook попадает в промпт планировщика, а провал снижает mastery!
+    m_before_fail = sk_rows[0]["mastery"]
+    plan_llm_fail = MiniPlanLLM([
+        {"done": False, "abort": False, "skill": "gather_block", "params": {"block": "oak_log", "count": 4}, "expected": "дуб"},
+        {"done": False, "abort": True, "summary": "темно и опасно", "skill": "", "params": {}},
+    ])
+    mc_exec2 = McGoalExecutor(mind=mind_s, store=st_s, llm=plan_llm_fail, clock=clk_s, mc=mini_mc)
+    r_fail = await mc_exec2.run_goal(cid_s, iid_s, "Собрать дерево и сделать верстак")
+    m_after_fail = st_s.val("SELECT mastery FROM skills WHERE id=?", sk_rows[0]["id"])
+    check(
+        not r_fail["ok"]
+        and any("ПРОВЕРЕННЫЕ ПРИЁМЫ" in pr and "gather_block" in pr for pr in plan_llm_fail.prompts)
+        and m_after_fail < m_before_fail,
+        f"McGoalExecutor подставил playbook в промпт и снизил mastery при провале ({m_before_fail:.3f} -> {m_after_fail:.3f})",
+    )
+
+    # ------------------------------------------------------------------
+    # 8. CognitiveEngine.snapshot(iid)
+    # ------------------------------------------------------------------
+    snap = eng_s.snapshot(iid_s)
     dumped = json.dumps(snap, ensure_ascii=False)
     required_keys = {
         "enabled", "workspace", "goals", "thoughts", "beliefs",
-        "prediction_errors", "toggles", "config", "bounds", "counters",
+        "prediction_errors", "concepts", "learning_stats", "skills",
+        "mental_models", "hypotheses", "toggles", "config", "bounds", "counters",
     }
     check(
         required_keys.issubset(snap.keys())
         and all(k in snap["toggles"] for k in AGI_TOGGLES)
         and all(k in snap["config"] for k in MIND_CONFIG_BOUNDS)
         and all(k in snap["bounds"] for k in MIND_CONFIG_BOUNDS)
+        and len(snap["concepts"]) >= 2
+        and snap["learning_stats"]["total"] >= 2
+        and len(snap["skills"]) >= 1
+        and len(snap["mental_models"]) >= 1
+        and len(snap["hypotheses"]) >= 1
         and len(dumped) > 100,
-        "CognitiveEngine.snapshot(iid) возвращает полную JSON-сериализуемую сводку для Пульта и /mind",
+        "CognitiveEngine.snapshot(iid) возвращает concepts, learning_stats, skills, mental_models, hypotheses (JSON-сериализуемо)",
     )
 
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")

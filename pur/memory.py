@@ -10,6 +10,7 @@ import re
 from datetime import datetime
 
 from . import prompts
+from .cognition.contracts import is_agi_enabled
 from .textutil import day_label, parse_json
 
 log = logging.getLogger("memory")
@@ -194,8 +195,21 @@ class Keeper:
                 delta = mind.add_bond(iid, conv["user_id"], max(-step, min(step, float(data["bond"]))), "reflect")
             except (TypeError, ValueError):
                 pass
-        n_lessons, n_errors = self._apply_reflect_cognition(iid, conv, data, speakers, now)
-        extra = f", уроков +{n_lessons}, ошибок +{n_errors}" if (n_lessons or n_errors) else ""
+        n_lessons, n_errors, n_concepts, n_hyps, tom_upd = self._apply_reflect_cognition(
+            iid, conv, data, speakers, now
+        )
+        extra_parts = []
+        if n_lessons:
+            extra_parts.append(f"уроков +{n_lessons}")
+        if n_errors:
+            extra_parts.append(f"ошибок +{n_errors}")
+        if n_concepts:
+            extra_parts.append(f"понятий +{n_concepts}")
+        if n_hyps:
+            extra_parts.append(f"гипотез +{n_hyps}")
+        if tom_upd:
+            extra_parts.append("ToM обновлён")
+        extra = (", " + ", ".join(extra_parts)) if extra_parts else ""
         log.info("рефлексия #%s: фактов +%d (заменено %d), петель +%d (закрыто %d), отношение %+.1f, настроение «%s»%s",
                  cid, added, replaced, new_loops, closed, delta, mood, extra)
 
@@ -211,14 +225,18 @@ class Keeper:
             return None
 
     def _apply_reflect_cognition(self, iid, conv, data, speakers, now):
-        """Применить опциональные lessons и prediction_errors из JSON рефлексии (без доп. вызовов LLM)."""
+        """Применить опциональные lessons, prediction_errors, concepts_learned, user_mental_model и hypotheses из JSON рефлексии."""
         cog = getattr(self.mind, "cognition", None)
         if cog is None:
-            return 0, 0
+            return 0, 0, 0, 0, False
         dm = conv["kind"] == "dm"
         beliefs_api = getattr(cog, "beliefs", None)
         metacog_api = getattr(cog, "metacog", None)
-        n_lessons = n_errors = 0
+        learning_api = getattr(cog, "learning", None)
+        tom_api = getattr(cog, "tom", None)
+        reasoning_api = getattr(cog, "reasoning", None)
+        n_lessons = n_errors = n_concepts = n_hyps = 0
+        tom_upd = False
 
         raw_lessons = data.get("lessons")
         if isinstance(raw_lessons, list) and beliefs_api is not None:
@@ -280,7 +298,109 @@ class Keeper:
                     n_errors += 1
                 except Exception as e:
                     log.warning("рефлексия: не удалось записать ошибку предсказания (%s)", str(e)[:160])
-        return n_lessons, n_errors
+
+        raw_concepts = data.get("concepts_learned")
+        if (
+            isinstance(raw_concepts, list)
+            and learning_api is not None
+            and is_agi_enabled(self.store, "agi.learning")
+        ):
+            for item in raw_concepts[:6]:
+                if not isinstance(item, dict):
+                    continue
+                cname = str(item.get("name") or item.get("topic") or "").strip()
+                if len(cname) < 2 or is_refusal(cname):
+                    continue
+                domain = str(item.get("domain") or "general").strip().lower()[:32] or "general"
+                summary = str(item.get("summary") or "").strip()
+                if summary and is_refusal(summary):
+                    summary = ""
+                correction = str(item.get("correction") or "").strip()
+                if correction and is_refusal(correction):
+                    correction = ""
+                misconception = str(item.get("misconception") or "").strip()
+                if misconception and is_refusal(misconception):
+                    misconception = ""
+                gaps = item.get("gaps") if item.get("gaps") is not None else item.get("gap")
+                try:
+                    if correction:
+                        if gaps or domain != "general":
+                            learning_api.learn_concept(
+                                iid, cname, summary="", domain=domain, gaps=gaps, source="reflect", now=now,
+                            )
+                        if learning_api.record_correction(
+                            iid, cname, misconception=misconception, correction=correction, now=now,
+                        ):
+                            n_concepts += 1
+                    elif summary or gaps:
+                        if learning_api.learn_concept(
+                            iid, cname, summary=summary, domain=domain, gaps=gaps, source="reflect", now=now,
+                        ):
+                            n_concepts += 1
+                except Exception as e:
+                    log.warning("рефлексия: не удалось сохранить понятие «%s» (%s)", cname[:40], str(e)[:160])
+
+        raw_tom = data.get("user_mental_model")
+        if (
+            isinstance(raw_tom, dict)
+            and raw_tom
+            and tom_api is not None
+            and is_agi_enabled(self.store, "agi.tom")
+        ):
+            target_uid = conv["user_id"] if dm else self._parse_int_id(raw_tom.get("user_id", raw_tom.get("about")))
+            if not dm and target_uid not in speakers:
+                target_uid = None
+            if target_uid is not None:
+                tom_payload = dict(raw_tom)
+                shared_topic = tom_payload.get("shared_topic")
+                if shared_topic:
+                    extra_st = [shared_topic] if isinstance(shared_topic, str) else list(shared_topic)
+                    cur_sc = tom_payload.get("shared_context")
+                    if isinstance(cur_sc, list):
+                        tom_payload["shared_context"] = list(cur_sc) + extra_st
+                    elif isinstance(cur_sc, str) and cur_sc.strip():
+                        tom_payload["shared_context"] = [cur_sc.strip()] + extra_st
+                    else:
+                        tom_payload["shared_context"] = extra_st
+                for field in ("needs", "current_needs", "style_note", "trust_notes"):
+                    val = tom_payload.get(field)
+                    if isinstance(val, str) and is_refusal(val):
+                        tom_payload.pop(field, None)
+                try:
+                    tom_api.update_from_reflection(iid, target_uid, tom_payload, now=now)
+                    tom_upd = True
+                except Exception as e:
+                    log.warning("рефлексия: не удалось обновить TheoryOfMind (%s)", str(e)[:160])
+
+        raw_hyps = data.get("hypotheses")
+        if (
+            isinstance(raw_hyps, list)
+            and reasoning_api is not None
+            and is_agi_enabled(self.store, "agi.reasoning")
+        ):
+            for item in raw_hyps[:4]:
+                if not isinstance(item, dict):
+                    continue
+                stmt = str(item.get("statement") or item.get("text") or "").strip()
+                if len(stmt) < 6 or not russian(stmt) or is_refusal(stmt):
+                    continue
+                pred = str(item.get("prediction") or "").strip()
+                if pred and is_refusal(pred):
+                    pred = ""
+                domain = str(item.get("domain") or "general").strip().lower()[:32] or "general"
+                try:
+                    conf = max(0.05, min(0.98, float(item.get("confidence", 0.5))))
+                except (TypeError, ValueError):
+                    conf = 0.5
+                try:
+                    if reasoning_api.propose(
+                        iid, domain, stmt[:300], prediction=pred[:240], confidence=conf, now=now,
+                    ):
+                        n_hyps += 1
+                except Exception as e:
+                    log.warning("рефлексия: не удалось сохранить гипотезу (%s)", str(e)[:160])
+
+        return n_lessons, n_errors, n_concepts, n_hyps, tom_upd
 
     KINDS = {"fact", "like", "dislike", "person", "work", "plan", "health", "self", "shared"}
 

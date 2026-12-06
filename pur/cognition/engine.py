@@ -1,9 +1,10 @@
 """CognitiveEngine: фасад когнитивной архитектуры PUR («Разум Пур»).
 
-Агрегирует `GlobalWorkspace`, `BeliefStore`, `GoalManager`, `Metacognition` и опциональный
-`McGoalExecutor`. Обеспечивает фоновый поток мыслей (`smart`), анти-руминацию через выделенный
-`Repeats` без чат-гиммиков, контроль почасового бюджета по SQLite, сон/чат-ворота, O(1) слушатели
-событий симуляции и полную сводку `snapshot(iid)` для Пульта и `/mind`.
+Агрегирует `GlobalWorkspace`, `BeliefStore`, `GoalManager`, `Metacognition`, `LearningEngine`,
+`SkillLibrary`, `TheoryOfMind`, `ReasoningEngine` и опциональный `McGoalExecutor`. Обеспечивает
+фоновый поток мыслей (`smart`), анти-руминацию через выделенный `Repeats` без чат-гиммиков,
+контроль почасового бюджета по SQLite, автономное самообучение по SM-2, сон/чат-ворота,
+O(1) слушатели событий симуляции и полную сводку `snapshot(iid)` для Пульта и `/mind`.
 """
 from __future__ import annotations
 
@@ -25,7 +26,11 @@ from .contracts import (
     is_agi_enabled,
 )
 from .goals import GoalManager
+from .learning import LearningEngine
 from .metacog import Metacognition
+from .reasoning import ReasoningEngine
+from .skills_lib import SkillLibrary
+from .tom import TheoryOfMind
 from .workspace import GlobalWorkspace
 
 log = logging.getLogger("cognition.engine")
@@ -119,6 +124,14 @@ class CognitiveEngine:
         self.metacog = Metacognition(
             self.store, self.clock, workspace=self.workspace, beliefs=self.beliefs
         )
+        self.reasoning = ReasoningEngine(
+            self.store, self.clock, beliefs=self.beliefs, metacog=self.metacog
+        )
+        self.learning = LearningEngine(
+            self.store, self.clock, workspace=self.workspace, reasoning=self.reasoning
+        )
+        self.skills = SkillLibrary(self.store, self.clock)
+        self.tom = TheoryOfMind(self.store, self.clock)
         self.mc_planner = _build_mc_planner(mind)
 
         # Выделенный детектор анти-руминации: без чат-гиммиков из карточки персонажа.
@@ -133,10 +146,14 @@ class CognitiveEngine:
         self._last_attempt: dict[int, float] = {}
         self._last_goal_review: dict[int, float] = {}
         self._last_backfill: dict[int, float] = {}
+        self._last_study: dict[int, float] = {}
+        self._last_study_attempt: dict[int, float] = {}
         self._backoff_n: dict[int, int] = {}
+        self._study_backoff_n: dict[int, int] = {}
         self._busy_inst: set[int] = set()
         self._busy_goal: set[int] = set()
         self._busy_backfill: set[int] = set()
+        self._study_busy: set[int] = set()
         self._urgent_thought: dict[int, bool] = {}
 
         try:
@@ -146,6 +163,8 @@ class CognitiveEngine:
                 self._last_attempt[iid] = t0
                 self._last_goal_review[iid] = t0
                 self._last_backfill[iid] = t0
+                self._last_study[iid] = t0
+                self._last_study_attempt[iid] = t0
         except Exception:
             pass
 
@@ -165,6 +184,24 @@ class CognitiveEngine:
     def _record_fail(self, iid: int, t: float) -> None:
         self._backoff_n[iid] = min(MAX_BACKOFF_POW, self._backoff_n.get(iid, 0) + 1)
         self._last_attempt[iid] = t
+
+    def _study_backoff_sec(self, iid: int) -> float:
+        n = self._study_backoff_n.get(iid, 0)
+        if n <= 0:
+            return 0.0
+        return min(MAX_BACKOFF_SEC, BASE_BACKOFF_SEC * (2 ** (n - 1)))
+
+    def _record_study_fail(self, iid: int, t: float) -> None:
+        self._study_backoff_n[iid] = min(MAX_BACKOFF_POW, self._study_backoff_n.get(iid, 0) + 1)
+        self._last_study_attempt[iid] = t
+
+    def _daily_study_count(self, iid: int, now: float) -> int:
+        return int(
+            self.store.val(
+                "SELECT COUNT(*) FROM thoughts WHERE instance_id=? AND kind='study' AND ts>?",
+                iid, now - 86400.0,
+            ) or 0
+        )
 
     def _is_asleep(self, iid: int) -> bool:
         sim = getattr(self.mind, "sim", None)
@@ -212,11 +249,14 @@ class CognitiveEngine:
         cfg = get_mind_config(self.store)
         thought_interval = cfg["agi.thought_min"] * 60.0
         goal_interval = cfg["agi.goal_min"] * 60.0
+        study_interval = cfg["agi.study_min"] * 60.0
         max_thoughts_hour = cfg["agi.max_thoughts_hour"]
+        max_study_day = cfg["agi.max_study_day"]
 
         bg_enabled = is_agi_enabled(self.store, "agi.bg_thoughts")
         goals_enabled = is_agi_enabled(self.store, "agi.goals")
         emb_enabled = is_agi_enabled(self.store, "agi.embeddings")
+        learning_enabled = is_agi_enabled(self.store, "agi.learning")
 
         spawned: list[tuple[str, int]] = []
         instances = self.store.all("SELECT id, created FROM instances")
@@ -293,6 +333,27 @@ class CognitiveEngine:
                     self.mind.spawn(self._run_backfill(iid))
                     spawned.append(("backfill", iid))
 
+            # 5. Автономное самообучение по SM-2 (повторение, закрытие пробелов, новые темы).
+            if iid not in self._last_study:
+                self._last_study[iid] = base_ts
+            if (
+                learning_enabled
+                and not asleep
+                and not chatting
+                and max_study_day > 0
+                and iid not in self._study_busy
+            ):
+                last_st = self._last_study[iid]
+                last_st_att = self._last_study_attempt.get(iid, base_ts)
+                st_backoff = self._study_backoff_sec(iid)
+                st_backoff_ok = st_backoff <= 0.0 or (t - last_st_att) >= st_backoff
+                if st_backoff_ok and (t - last_st) >= study_interval:
+                    if self._daily_study_count(iid, t) < max_study_day:
+                        self._study_busy.add(iid)
+                        self._last_study_attempt[iid] = t
+                        self.mind.spawn(self._run_study(iid, t))
+                        spawned.append(("study", iid))
+
         return {"enabled": True, "spawned": spawned}
 
     async def _run_think(self, iid: int, trigger: str = "tick") -> dict[str, Any] | None:
@@ -325,6 +386,26 @@ class CognitiveEngine:
             return 0
         finally:
             self._busy_backfill.discard(iid)
+
+    async def _run_study(self, iid: int, now: float) -> dict[str, Any] | None:
+        try:
+            if self._is_asleep(iid) or self._has_active_chat(iid):
+                return None
+            res = await self.learning.study_step(iid, self.mind, now=now)
+            t_done = max(now, float(self.clock.time()))
+            if res is not None:
+                self._study_backoff_n[iid] = 0
+                self._last_study[iid] = t_done
+                self._last_study_attempt[iid] = t_done
+            else:
+                self._record_study_fail(iid, t_done)
+            return res
+        except Exception:
+            log.exception("учебная сессия #%s упала", iid)
+            self._record_study_fail(iid, float(self.clock.time()))
+            return None
+        finally:
+            self._study_busy.discard(iid)
 
     async def think_once(
         self,
@@ -568,6 +649,11 @@ class CognitiveEngine:
         )
         beliefs = self.beliefs.list_all(iid, include_inactive=True, limit=60)
         pred_errors = self.metacog.recent_errors(iid, limit=20)
+        concepts = self.learning.list_all(iid, limit=30, now=t)
+        learning_stats = self.learning.stats(iid, now=t)
+        skills_list = self.skills.list_all(iid, limit=30)
+        mental_models = self.tom.list_all(iid, limit=15, now=t)
+        hypotheses = self.reasoning.list_all(iid, limit=25)
 
         day_start = self.clock.local(t).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         bg_hour = self._hourly_bg_count(iid, t)
@@ -586,6 +672,8 @@ class CognitiveEngine:
         active_goals_count = sum(1 for g in goals if g["status"] == "active")
         active_beliefs_count = sum(1 for b in beliefs if b["status"] == "active")
         unresolved_errors = sum(1 for e in pred_errors if not e["resolved"])
+        active_skills_count = sum(1 for s in skills_list if s.get("status") == "active")
+        open_hypotheses_count = sum(1 for h in hypotheses if h.get("status") == "open")
         search_today = self.goals.search_count_today(iid, t)
         bias = (self.store.get_state("instances", iid) or {}).get(COGNITION_BIAS_KEY) or {}
 
@@ -605,6 +693,11 @@ class CognitiveEngine:
             "thoughts": thoughts,
             "beliefs": beliefs,
             "prediction_errors": pred_errors,
+            "concepts": concepts,
+            "learning_stats": learning_stats,
+            "skills": skills_list,
+            "mental_models": mental_models,
+            "hypotheses": hypotheses,
             "toggles": toggles,
             "config": cfg,
             "bounds": {k: list(v) for k, v in MIND_CONFIG_BOUNDS.items()},
@@ -621,5 +714,12 @@ class CognitiveEngine:
                 "searches_today": search_today,
                 "max_search_day": cfg["agi.max_search_day"],
                 "workspace_items": len(ws),
+                "concepts": learning_stats["total"],
+                "due_reviews": learning_stats["due"],
+                "studied_today": learning_stats["studied_today"],
+                "max_study_day": cfg["agi.max_study_day"],
+                "active_skills": active_skills_count,
+                "open_hypotheses": open_hypotheses_count,
+                "mental_models": len(mental_models),
             },
         }

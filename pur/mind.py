@@ -15,6 +15,7 @@ import re
 from dataclasses import dataclass, field
 
 from . import config, prompts
+from .cognition.contracts import is_agi_enabled
 from .humanize import add_glitch, add_typo, humanize
 from .repeats import Repeats
 from .textutil import ago, date_line, human_gap, parse_json, plural
@@ -469,18 +470,30 @@ class Mind:
 
         (self.careful.add if urgent else self.careful.discard)(cid)
         last_user = self.last_user_id(cid)
-        if self.cognition and getattr(self.cognition, "metacog", None):
-            try:
-                prev_ans = st.get("answered_id", 0)
-                fresh_rows = self.store.all(
-                    "SELECT content FROM messages WHERE conv_id=? AND role='user' AND id>? ORDER BY id",
-                    cid, prev_ans,
-                )
-                user_texts = [r["content"] for r in fresh_rows if r.get("content")]
-                if user_texts:
-                    self.cognition.metacog.evaluate_turn_outcome(iid, cid, user_texts, self.now())
-            except Exception:
-                log.exception("метакогниция: ошибка оценки исхода хода")
+        if self.cognition and (getattr(self.cognition, "metacog", None) or getattr(self.cognition, "tom", None)):
+            prev_ans = st.get("answered_id", 0)
+            fresh_rows = self.store.all(
+                "SELECT content FROM messages WHERE conv_id=? AND role='user' AND id>? ORDER BY id",
+                cid, prev_ans,
+            )
+            user_texts = [r["content"] for r in fresh_rows if r.get("content")]
+            if user_texts:
+                now_ts = self.now()
+                if getattr(self.cognition, "metacog", None):
+                    try:
+                        self.cognition.metacog.evaluate_turn_outcome(iid, cid, user_texts, now_ts)
+                    except Exception:
+                        log.exception("метакогниция: ошибка оценки исхода хода")
+                if (
+                    conv["kind"] == "dm"
+                    and conv.get("user_id")
+                    and getattr(self.cognition, "tom", None)
+                    and is_agi_enabled(self.store, "agi.tom")
+                ):
+                    try:
+                        self.cognition.tom.observe_user_messages(iid, conv["user_id"], user_texts, now_ts)
+                    except Exception:
+                        log.exception("theory of mind: ошибка наблюдения за сообщениями")
         history = self.recent(cid)
         rep = await self.think(cid, history, situation)
         st = self.conv_state(cid)
@@ -1019,6 +1032,45 @@ class Mind:
                             bel_store.touch_used(iid, used_ids, now=now)
             except Exception:
                 log.exception("ошибка подбора убеждений для промпта")
+            learning_eng = getattr(self.cognition, "learning", None)
+            if learning_eng is not None and query and is_agi_enabled(self.store, "agi.learning"):
+                try:
+                    learn_block = learning_eng.render_prompt(iid, query, now=now, max_chars=360)
+                    if learn_block:
+                        parts.append(learn_block)
+                except Exception:
+                    log.exception("ошибка рендера LearningEngine для промпта")
+            tom_eng = getattr(self.cognition, "tom", None)
+            if (
+                conv["kind"] == "dm"
+                and conv.get("user_id")
+                and tom_eng is not None
+                and is_agi_enabled(self.store, "agi.tom")
+            ):
+                try:
+                    tom_block = tom_eng.render_prompt(iid, conv["user_id"], now=now, max_chars=260)
+                    if tom_block:
+                        parts.append(tom_block)
+                except Exception:
+                    log.exception("ошибка рендера TheoryOfMind для промпта")
+            reas_eng = getattr(self.cognition, "reasoning", None)
+            if reas_eng is not None and query and is_agi_enabled(self.store, "agi.reasoning"):
+                try:
+                    reas_block = reas_eng.render_prompt(iid, query, max_chars=240)
+                    if reas_block:
+                        parts.append(reas_block)
+                except Exception:
+                    log.exception("ошибка рендера ReasoningEngine для промпта")
+            skills_eng = getattr(self.cognition, "skills", None)
+            if skills_eng is not None and query and is_agi_enabled(self.store, "agi.skills"):
+                try:
+                    sk_block = skills_eng.render_for_planner(iid, query, domain=None, limit=2)
+                    if sk_block:
+                        if len(sk_block) > 220:
+                            sk_block = sk_block[:219].rstrip() + "…"
+                        parts.append(sk_block)
+                except Exception:
+                    log.exception("ошибка рендера SkillLibrary для промпта")
         chat = self.target_chat(cid)
         if chat:
             parts.append(prompts.PLATFORM.get(chat["platform"], ""))
@@ -1191,6 +1243,54 @@ class Mind:
                             log.info("цель #%s → %s", gid, status)
                 except Exception:
                     log.exception("действие goal не выполнилось")
+            elif (
+                kind == "learn"
+                and self.cognition
+                and getattr(self.cognition, "learning", None)
+                and is_agi_enabled(self.store, "agi.learning")
+            ):
+                topic = str(a.get("topic") or a.get("name") or text).strip()
+                summary = str(a.get("summary") or "").strip()
+                correction = str(a.get("correction") or "").strip()
+                misconception = str(a.get("misconception") or "").strip()
+                domain = str(a.get("domain") or "general").strip() or "general"
+                gaps = a.get("gaps") if a.get("gaps") is not None else a.get("gap")
+                if topic:
+                    try:
+                        if correction:
+                            if gaps or domain.lower() != "general":
+                                self.cognition.learning.learn_concept(
+                                    iid, topic, summary="", domain=domain, gaps=gaps, source="chat", now=self.now(),
+                                )
+                            cid_c = self.cognition.learning.record_correction(
+                                iid, topic, misconception=misconception, correction=correction, now=self.now(),
+                            )
+                            log.info("поправка знания #%s: %s", cid_c, topic)
+                        else:
+                            cid_c = self.cognition.learning.learn_concept(
+                                iid, topic, summary=summary, domain=domain, gaps=gaps, source="chat", now=self.now(),
+                            )
+                            log.info("усвоено понятие #%s: %s", cid_c, topic)
+                    except Exception:
+                        log.exception("действие learn не выполнилось")
+            elif (
+                kind == "hypothesis"
+                and self.cognition
+                and getattr(self.cognition, "reasoning", None)
+                and is_agi_enabled(self.store, "agi.reasoning")
+            ):
+                statement = str(a.get("statement") or text).strip()
+                prediction = str(a.get("prediction") or "").strip()
+                domain = str(a.get("domain") or "general").strip() or "general"
+                conf = a.get("confidence", 0.5)
+                if statement:
+                    try:
+                        hid = self.cognition.reasoning.propose(
+                            iid, domain, statement, prediction=prediction, confidence=conf, now=self.now(),
+                        )
+                        log.info("гипотеза #%s: %s", hid, statement[:80])
+                    except Exception:
+                        log.exception("действие hypothesis не выполнилось")
             elif kind == "tricky" and self.tricky and self.tricky.online:
                 self.spawn(self.tricky.exec_action(a))
         if rep.reaction and rep.decision in ("reply", "react") and react_to:

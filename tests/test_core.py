@@ -52,6 +52,7 @@ class FakeLLM:
     def __init__(self):
         self.calls, self.queue = [], []
         self._bg_n = 0
+        self._study_n = 0
 
     def chain(self, role):
         if role == "embed":
@@ -99,6 +100,20 @@ class FakeLLM:
                 }, ensure_ascii=False)
             if "[MC_PLAN]" in sys_p or "[MC_PLAN]" in prompt:
                 return json.dumps({"done": True, "abort": False, "summary": "выполнено", "skill": "", "params": {}, "expected": "", "lesson": ""}, ensure_ascii=False)
+            if "[STUDY_STEP]" in sys_p or "[STUDY_STEP]" in prompt:
+                self._study_n += 1
+                return json.dumps({
+                    "summary": f"Разобрала учебную тему #{self._study_n} своими словами и уточнила детали.",
+                    "closed_gaps": [],
+                    "new_gaps": [f"уточнить практический предел #{self._study_n}"],
+                    "recall_quality": 4,
+                    "links": [],
+                    "hypothesis": {
+                        "statement": f"Практическая проверка темы #{self._study_n} ускоряет запоминание",
+                        "prediction": "следующее повторение пройдёт увереннее",
+                    },
+                    "workspace_note": f"повторила учебную тему #{self._study_n}",
+                }, ensure_ascii=False)
             if "дневник" in prompt:
                 return "Сегодня он написал мне сразу в двух местах, и я почти не перегрелась."
             return json.dumps({"summary": "Он вернулся, болтали про лес.", "new_facts": ["любит хвойный лес"],
@@ -362,8 +377,15 @@ async def main():
     check(bad_tbl, "patch_state отклоняет недопустимую таблицу")
 
     # 14. Когнитивная интеграция (Mind + Life + App + Commands + Audit)
-    check(mind.cognition is not None and mind.cognition.mc_planner is not None,
-          "app.build() подключил CognitiveEngine и McGoalExecutor")
+    check(
+        mind.cognition is not None
+        and mind.cognition.mc_planner is not None
+        and getattr(mind.cognition, "learning", None) is not None
+        and getattr(mind.cognition, "skills", None) is not None
+        and getattr(mind.cognition, "tom", None) is not None
+        and getattr(mind.cognition, "reasoning", None) is not None,
+        "app.build() подключил CognitiveEngine с learning, skills, tom, reasoning и mc_planner",
+    )
     check(store.val("SELECT COUNT(*) FROM diary WHERE instance_id=? AND kind='episode'", iid) >= 1,
           "Life.diary() выполнил ночную консолидацию (diary kind='episode')")
 
@@ -400,25 +422,87 @@ async def main():
     check(store.val("SELECT COUNT(*) FROM thoughts WHERE instance_id=? AND kind='dialogue' AND expectation!=''", iid) >= 1,
           "Mind.think() записал метакогнитивную мысль диалога и ожидание")
 
-    # Пост-debounce оценка исхода хода (ожидание «обрадуется» vs отказ -> prediction_error)
+    # Пост-debounce оценка исхода хода (ожидание «обрадуется» vs отказ -> prediction_error) + TheoryOfMind
     err_before = store.val("SELECT COUNT(*) FROM prediction_errors WHERE instance_id=?", iid)
-    llm.queue.append({"decision": "reply", "messages": [{"text": "ладно, отдыхай"}]})
+    llm.queue.append({
+        "decision": "reply",
+        "messages": [{"text": "ладно, отдыхай"}],
+        "actions": [
+            {"type": "learn", "topic": "ПИД-регулятор", "domain": "tech",
+             "summary": "Контур обратной связи по ошибке", "gap": "настройка D"},
+            {"type": "hypothesis", "domain": "tech",
+             "statement": "Большой коэффициент D в ПИД-регуляторе усиливает шум датчика",
+             "prediction": "выход начнёт дрожать при помехах"},
+        ],
+    })
     await mind.on_incoming(msg("telegram", "111", "111", "нет, не хочу сегодня, я ужасно устал"))
     await settle(mind, clock)
+    uid_dm = store.val("SELECT user_id FROM convs WHERE id=?", cid)
+    tom_after = mind.cognition.tom.get(iid, uid_dm, now=clock.time())
     check(store.val("SELECT COUNT(*) FROM prediction_errors WHERE instance_id=?", iid) > err_before,
           "Mind.reply() оценил исход после debounce и зафиксировал prediction_error")
+    check(tom_after["inferred_mood"] == "tired" and tom_after["mood_confidence"] >= 0.55,
+          f"Mind.reply() обновил TheoryOfMind (mood={tom_after['inferred_mood']})")
+    check(
+        store.val("SELECT COUNT(*) FROM concepts WHERE instance_id=? AND name='ПИД-регулятор'", iid) == 1
+        and store.val("SELECT COUNT(*) FROM hypotheses WHERE instance_id=? AND status='open'", iid) >= 1,
+        "Mind.act() обработал действия learn и hypothesis",
+    )
 
-    # Новые админ-команды: /mind, /goals, /beliefs, /think, /recall, /model, /diary
-    for cmd_txt in ("/mind", "/goals add Новая цель из чата", "/goals", "/beliefs", "/think", "/recall фотоловушка", "/model", "/diary"):
+    # Поправка понятия через действие learn с correction + инъекция Learning/ToM/Reasoning/Skills в system_prompt
+    mind.cognition.skills.register(
+        iid, "tech", "Настройка ПИД-регулятора", "как настроить ПИД-регулятор и коэффициенты",
+        steps=["поднять P", "добавить I", "аккуратно добавить D"], success=True, now=clock.time(),
+    )
+    llm.queue.append({
+        "decision": "reply",
+        "messages": [{"text": "поняла, учту про D"}],
+        "actions": [{
+            "type": "learn", "topic": "ПИД-регулятор",
+            "misconception": "D можно задирать без фильтра",
+            "correction": "Для D нужен фильтр шума датчика",
+        }],
+    })
+    await mind.on_incoming(msg("telegram", "111", "111", "как настроить ПИД-регулятор, расскажи"))
+    await settle(mind, clock)
+    sp_sk = chat_calls()[-1][1][0]["content"]
+    i_life2 = sp_sk.find("Твоя жизнь сейчас:")
+    i_learn = sp_sk.find("ЧТО ТЫ ЗНАЕШЬ ПО ТЕМЕ")
+    i_tom = sp_sk.find("ЧУВСТВО СОБЕСЕДНИКА")
+    i_reas = sp_sk.find("ГИПОТЕЗЫ И АНАЛОГИИ")
+    i_sk = sp_sk.find("ПРОВЕРЕННЫЕ ПРИЁМЫ")
+    i_sit2 = sp_sk.find("Ситуация:")
+    check(
+        0 <= i_life2 < i_learn < i_tom < i_reas < i_sk < i_sit2,
+        "Learning, TheoryOfMind, Reasoning и Skills стоят строго после LIFE и до Ситуация",
+    )
+    pid_row = store.one("SELECT lapses, summary FROM concepts WHERE instance_id=? AND name='ПИД-регулятор'", iid)
+    check(pid_row and pid_row["lapses"] >= 1 and "фильтр шума" in pid_row["summary"],
+          "Mind.act() learn с correction вызвал record_correction (lapse + новое понимание)")
+
+    # Новые админ-команды: /mind, /goals, /beliefs, /think, /recall, /model, /diary, /learn, /skills, /tom, /hypotheses
+    cmds_to_run = (
+        "/mind", "/goals add Новая цель из чата", "/goals", "/beliefs", "/think",
+        "/recall фотоловушка", "/model", "/diary",
+        "/learn", "/learn Радиоволны", "/skills", "/tom", "/hypotheses",
+    )
+    for cmd_txt in cmds_to_run:
         await mind.on_incoming(msg("telegram", "111", "111", cmd_txt))
         await settle(mind, clock, 1)
-    cmd_outs = [t for _, t, _ in tg.sent[-8:]]
-    check("Разум:" in cmd_outs[0] and "добавлена" in cmd_outs[1] and "Новая цель из чата" in cmd_outs[2]
+    cmd_outs = [t for _, t, _ in tg.sent[-len(cmds_to_run):]]
+    check("Разум:" in cmd_outs[0] and "учёба и навыки:" in cmd_outs[0]
+          and "добавлена" in cmd_outs[1] and "Новая цель из чата" in cmd_outs[2]
           and "Короткие тёплые ответы" in cmd_outs[3] and "💭" in cmd_outs[4]
           and "Поиск" in cmd_outs[5] and "embed:" in cmd_outs[6] and "· итог" in cmd_outs[7],
-          f"админ-команды /mind, /goals, /beliefs, /think, /recall, /model (пустой embed) и /diary (· итог) работают ({[s[:24] for s in cmd_outs]})")
+          f"админ-команды /mind, /goals, /beliefs, /think, /recall, /model и /diary работают ({[s[:20] for s in cmd_outs[:8]]})")
+    check("Понятий:" in cmd_outs[8] and "ПИД-регулятор" in cmd_outs[8]
+          and "Учёба" in cmd_outs[9] and "Радиоволны" in cmd_outs[9]
+          and "Навыки" in cmd_outs[10] and "Настройка ПИД-регулятора" in cmd_outs[10]
+          and "Модель собеседника" in cmd_outs[11] and "настрой:" in cmd_outs[11]
+          and "Гипотезы" in cmd_outs[12] and "коэффициент D" in cmd_outs[12],
+          f"админ-команды /learn, /learn <тема>, /skills, /tom, /hypotheses работают ({[s[:22] for s in cmd_outs[8:]]})")
 
-    # 15. Audit: 4 новых когнитивных проверки
+    # 15. Audit: когнитивные проверки и инварианты обучения
     from pur.audit import Audit
     now_a = clock.time()
     tl_a = Audit(mind).timeline(iid, now_a)
@@ -426,6 +510,8 @@ async def main():
     if slp:
         store.run("INSERT INTO thoughts(instance_id, kind, trigger, text, salience, shared, ts) VALUES(?,?,?,?,?,?,?)",
                   iid, "bg", "tick", "Мысль посреди ночной зарядки", 0.5, 2, (slp[0] + slp[1]) / 2)
+        store.run("INSERT INTO thoughts(instance_id, kind, trigger, text, salience, shared, ts) VALUES(?,?,?,?,?,?,?)",
+                  iid, "study", "review", "Повторяла конспекты во сне", 0.58, 2, (slp[0] + slp[1]) / 2)
     for k in range(5):
         store.run("INSERT INTO thoughts(instance_id, kind, trigger, text, salience, shared, ts) VALUES(?,?,?,?,?,?,?)",
                   iid, "bg", "tick", "Одинаковая навязчивая мысль про старый паяльник на столе", 0.5, 2, now_a - 300 + k * 20)
@@ -433,11 +519,26 @@ async def main():
               iid, "life", "Давно забытая цель", "active", now_a - 100 * 3600, now_a - 80 * 3600)
     store.run("INSERT INTO beliefs(instance_id, domain, rule, confidence, status, created, updated) VALUES(?,?,?,?,?,?,?)",
               iid, "general", "Битое правило с плохой уверенностью", 1.5, "active", now_a, now_a)
+    bad_cid = store.run(
+        "INSERT INTO concepts(instance_id, name, norm_name, domain, mastery, created, updated) VALUES(?,?,?,?,?,?,?)",
+        iid, "Битое понятие", "битое понятие", "general", 1.8, now_a, now_a,
+    )
+    store.run(
+        "INSERT INTO concept_links(instance_id, src_id, dst_id, relation, created) VALUES(?,?,?,?,?)",
+        iid, bad_cid, bad_cid, "related", now_a,
+    )
+    store.run(
+        "INSERT INTO skills(instance_id, domain, name, norm_name, mastery, created, updated) VALUES(?,?,?,?,?,?,?)",
+        iid, "mc", "Битый навык", "битый навык", -0.2, now_a, now_a,
+    )
     rep_a = Audit(mind).run(iid, since=now_a - 3 * 86400, until=now_a)
     a_rules = {f["rule"] for f in rep_a["findings"]}
-    check((not slp or "мысли во сне" in a_rules) and "перегрев мыслей" in a_rules
-          and "зависшая цель" in a_rules and "убеждения" in a_rules,
-          f"Audit поймал все 4 когнитивных инварианта: {sorted(a_rules)}")
+    edu_errs = [f for f in rep_a["findings"] if f["rule"] == "обучение" and f["level"] == "ошибка"]
+    check((not slp or ("мысли во сне" in a_rules and "учёба во сне" in a_rules))
+          and "перегрев мыслей" in a_rules
+          and "зависшая цель" in a_rules and "убеждения" in a_rules
+          and len(edu_errs) >= 3,
+          f"Audit поймал все когнитивные и учебные инварианты: {sorted(a_rules)} (ошибок обучения: {len(edu_errs)})")
 
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)

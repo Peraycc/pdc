@@ -335,6 +335,82 @@ class Audit:
                         else:
                             seen_rules[nr] = b["id"]
 
+        # 9. обучение: учебные сессии во сне, mastery понятий/навыков в [0, 1], петли в concept_links
+        study_count = 0
+        concepts_count = 0
+        skills_count = 0
+        if self._has_table("thoughts"):
+            study_thoughts = self.store.all(
+                "SELECT id, ts, trigger, text FROM thoughts WHERE instance_id=? AND kind='study' "
+                "AND ts>=? AND ts<=? ORDER BY ts ASC, id ASC",
+                iid, since, until,
+            )
+            study_count = len(study_thoughts)
+            for th in study_thoughts:
+                x, _ = self.at(tl, th["ts"])
+                if x and x[2] == "sleep":
+                    out.append(finding(
+                        "странно", "учёба во сне", th["ts"],
+                        f"учебная сессия во сне: «{str(th.get('text') or '')[:70]}»",
+                    ))
+
+        if self._has_table("concepts"):
+            concept_rows = self.store.all(
+                "SELECT id, name, mastery, updated, created FROM concepts WHERE instance_id=?",
+                iid,
+            )
+            concepts_count = len(concept_rows)
+            for c in concept_rows:
+                cts = float(c.get("updated") or c.get("created") or until)
+                m_val = c.get("mastery")
+                bad_m = True
+                if m_val is not None and not isinstance(m_val, bool):
+                    try:
+                        mf = float(m_val)
+                        bad_m = not (math.isfinite(mf) and 0.0 <= mf <= 1.0)
+                    except (TypeError, ValueError):
+                        bad_m = True
+                if bad_m:
+                    out.append(finding(
+                        "ошибка", "обучение", cts,
+                        f"понятие #{c['id']} «{str(c.get('name') or '')[:50]}»: mastery вне [0, 1] ({m_val})",
+                    ))
+
+        if self._has_table("skills"):
+            skill_rows = self.store.all(
+                "SELECT id, name, mastery, status, updated, created FROM skills WHERE instance_id=?",
+                iid,
+            )
+            skills_count = sum(1 for sk in skill_rows if sk.get("status") == "active")
+            for sk in skill_rows:
+                sts = float(sk.get("updated") or sk.get("created") or until)
+                m_val = sk.get("mastery")
+                bad_m = True
+                if m_val is not None and not isinstance(m_val, bool):
+                    try:
+                        mf = float(m_val)
+                        bad_m = not (math.isfinite(mf) and 0.0 <= mf <= 1.0)
+                    except (TypeError, ValueError):
+                        bad_m = True
+                if bad_m:
+                    out.append(finding(
+                        "ошибка", "обучение", sts,
+                        f"навык #{sk['id']} «{str(sk.get('name') or '')[:50]}»: mastery вне [0, 1] ({m_val})",
+                    ))
+
+        if self._has_table("concept_links"):
+            self_loops = self.store.all(
+                "SELECT id, src_id, dst_id, relation, created FROM concept_links "
+                "WHERE instance_id=? AND src_id=dst_id",
+                iid,
+            )
+            for ln in self_loops:
+                lts = float(ln.get("created") or until)
+                out.append(finding(
+                    "ошибка", "обучение", lts,
+                    f"петля в графе понятий (concept_links #{ln['id']}: src_id==dst_id=={ln['src_id']})",
+                ))
+
         acts = {}
         for x in tl:
             acts[x[2]] = acts.get(x[2], 0) + (min(x[1], until) - max(x[0], since)) / 3600
@@ -347,6 +423,7 @@ class Audit:
             "events": len(events), "hours": {k: round(v, 1) for k, v in sorted(acts.items(), key=lambda kv: -kv[1])[:10]},
             "sleep": [f"{loc(x[0]):%d.%m %H:%M}–{loc(x[1]):%H:%M}" for x in sleeps][-7:],
             "bg_thoughts": bg_count, "active_goals": active_goals_count, "active_beliefs": active_beliefs_count,
+            "study_thoughts": study_count, "concepts": concepts_count, "active_skills": skills_count,
         })
         out.sort(key=lambda f: (LEVELS.index(f["level"]), f["ts"]))
         return {"findings": out, "stats": stats, "from": since, "to": until}
