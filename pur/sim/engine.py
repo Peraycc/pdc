@@ -15,6 +15,7 @@ import random
 import re
 from datetime import timedelta
 
+from ..cognition.contracts import COGNITION_BIAS_KEY, GOAL_BIAS_BOUNDS
 from .sky import meteor_shower, moon_label, moon_phase, season, sun_crossings, sun_elevation
 from ..textutil import plural
 from .weather import Weather
@@ -70,8 +71,29 @@ class LifeSim:
         self.bond_of = bond_of or (lambda iid: 20.0)   # отношение владельца — для базового настроения
         self.on_event = None        # callback(iid, event_row) — краски, инициатива (M4)
         self.on_media = None        # callback(iid, kind) — выбрать новый сериал/книгу/игру
+        self._event_listeners = []
+        self._activity_listeners = []
         self._sun_cache = {}
         self._bond = 20.0
+        self._iid = None
+
+    def add_event_listener(self, cb):
+        """Добавить синхронного слушателя событий симуляции: cb(iid, event_row)."""
+        if cb and cb not in self._event_listeners:
+            self._event_listeners.append(cb)
+
+    def add_activity_listener(self, cb):
+        """Добавить синхронного слушателя завершённых занятий: cb(iid, act, st)."""
+        if cb and cb not in self._activity_listeners:
+            self._activity_listeners.append(cb)
+
+    def _cognition_bias(self, iid=None):
+        """Совещательные смещения от GoalManager из корневого ключа instances.state['cognition_bias']."""
+        iid = iid if iid is not None else self._iid
+        if iid is None:
+            return {}
+        raw = self.store.get_state("instances", iid).get(COGNITION_BIAS_KEY)
+        return raw if isinstance(raw, dict) else {}
 
     # ================= данные мира =================
     @property
@@ -185,6 +207,7 @@ class LifeSim:
 
     # ================= состояние =================
     def get(self, iid):
+        self._iid = iid
         st = self.store.get_state("instances", iid).get("life")
         if not st:
             st = self.fresh(iid, self.clock.time())
@@ -213,6 +236,7 @@ class LifeSim:
     # ================= главный шаг =================
     def step(self, iid, until=None):
         """Догнать жизнь до момента until (по умолчанию — сейчас). Возвращает новые события."""
+        self._iid = iid
         self._bond = self.bond_of(iid)
         st = self.get(iid)
         now = until or self.clock.time()
@@ -319,6 +343,7 @@ class LifeSim:
 
     # ================= выбор занятия =================
     def start_next(self, iid, st, t):
+        self._iid = iid
         h = self.hour(t)
         chat_on = st.get("chat_until", 0) > t
         sleep = self.acts.get("sleep", {})
@@ -342,7 +367,7 @@ class LifeSim:
         duty = self.duty(st, t)
         if duty:
             return self.begin(iid, st, duty[0], t, t + duty[1] * 60)
-        cands = self.candidates(st, t)
+        cands = self.candidates(st, t, iid=iid)
         if not cands:
             return self.begin(iid, st, "idle", t, t + self.rng.uniform(10, 25) * 60, place="room01")
         ids, ws = zip(*cands)
@@ -421,7 +446,7 @@ class LifeSim:
             return "traps", dur
         return None
 
-    def candidates(self, st, t):
+    def candidates(self, st, t, iid=None):
         h = self.hour(t)
         dtype = self.day_type(t)
         block = next((b for b in (self.world["day"].get("blocks") or {}).get(dtype, []) if in_hours(h, b["hours"])), {})
@@ -429,6 +454,9 @@ class LifeSim:
         mood = self.mood_label(st["mood"])
         p03 = self.p03_home(t)
         b = self.body
+        bias = self._cognition_bias(iid)
+        goal_bias = bias.get("goal_bias") if isinstance(bias.get("goal_bias"), dict) else {}
+        lo_mult, hi_mult = GOAL_BIAS_BOUNDS
         out = []
         sky = None
         for aid, a in self.acts.items():
@@ -456,7 +484,7 @@ class LifeSim:
                 continue
             if block.get("stay") and a.get("route"):
                 continue
-            if a.get("needs_project") and not self.project_for(st, a["needs_project"], t):
+            if a.get("needs_project") and not self.project_for(st, a["needs_project"], t, iid=iid):
                 continue
             wgt = float(a.get("weight", 0.5)) * float((block.get("boost") or {}).get(aid, 1))
             if p03 and a.get("p03_home"):
@@ -486,11 +514,22 @@ class LifeSim:
             today = self.day_key(t)
             n_today = sum(1 for x in st.get("timeline", []) if x[2] == aid and self.day_key(x[0]) == today)
             wgt *= 0.5 ** n_today
+            # совещательное смещение от активных целей (строго после всех жёстких фильтров)
+            entry = goal_bias.get(aid)
+            if isinstance(entry, dict):
+                try:
+                    if float(entry.get("until", 0) or 0) > t:
+                        mult = float(entry.get("mult", 1.0))
+                        if math.isfinite(mult):
+                            wgt *= max(lo_mult, min(hi_mult, mult))
+                except (TypeError, ValueError):
+                    pass
             if wgt > 0:
                 out.append((aid, wgt))
         return out
 
     def begin(self, iid, st, aid, t, end, place=None, extra=None):
+        self._iid = iid
         a = self.acts.get(aid, {"id": aid, "name": aid})
         p03 = self.p03_home(t)
         if not place:
@@ -509,7 +548,7 @@ class LifeSim:
             act["route"] = [[place, t, end]]
         need = a.get("needs_project")
         if need:
-            pid = self.project_for(st, need, t)
+            pid = self.project_for(st, need, t, iid=iid)
             if pid:
                 act["project"] = pid
                 act["step_name"] = (self.project_step(pid, st["projects"][pid]["step"]) or {}).get("name", "")
@@ -731,6 +770,13 @@ class LifeSim:
                 self.on_event(iid, row)
             except Exception:
                 log.exception("on_event")
+        for cb in list(self._event_listeners):
+            if cb is self.on_event:
+                continue
+            try:
+                cb(iid, row)
+            except Exception:
+                log.exception("event_listener")
         return row
 
     @staticmethod
@@ -867,6 +913,12 @@ class LifeSim:
         st["timeline"] = [x for x in tl if x[1] > t - TIMELINE_KEEP]
         st["prev"] = act["id"]
         st["act"] = None
+        if not silent and self._activity_listeners:
+            for cb in list(self._activity_listeners):
+                try:
+                    cb(iid, act, st)
+                except Exception:
+                    log.exception("activity_listener")
         return [r for r in out if r]
 
     def past(self, st, act, a):
@@ -926,9 +978,11 @@ class LifeSim:
         h = step.get("hours")
         return self.rng.uniform(*h) if isinstance(h, list) else float(h or 0)
 
-    def project_for(self, st, activity, t):
+    def project_for(self, st, activity, t, iid=None):
         """Проект, шаг которого делается в этом занятии сейчас (не ждёт посылку)."""
         self.maybe_new_projects(st, t)
+        bias = self._cognition_bias(iid)
+        preferred = str(bias.get("goal_project") or "").strip()
         best = None
         for pid, p in st["projects"].items():
             if p.get("done") or (p.get("wait_until") and t < p["wait_until"]) or p.get("wait_until"):
@@ -939,6 +993,8 @@ class LifeSim:
             req = step.get("requires") or {}
             if "p03_home" in req and bool(req["p03_home"]) != self.p03_home(t):
                 continue
+            if preferred and pid == preferred:
+                return pid
             if best is None or p.get("last", 0) < st["projects"][best].get("last", 0):
                 best = pid
         return best

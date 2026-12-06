@@ -28,6 +28,10 @@ LIVE_GAP = 20 * 60
 EVENT_FRESH = 8 * 3600
 BASE_COOLDOWN = 3 * 3600
 BEAT_RETRY = 12 * 3600  # хотела рассказать откровение, но написала о другом — снова как повод не раньше
+CURIOSITY_FRESH = 12 * 3600
+CURIOSITY_COOLDOWN = 12 * 3600
+GOAL_FRESH = 24 * 3600
+GOAL_COOLDOWN = 12 * 3600
 
 
 class Initiative:
@@ -117,7 +121,66 @@ class Initiative:
                 if st.get("morning_day") != day and self.rng.random() < 0.5:
                     out.append({"kind": "morning", "score": 2.0, "sig": 2, "day": day,
                                 "reason": "утро, ты только сняла себя с зарядки и вспомнила про него"})
+        # 5. любопытная фоновая мысль (когниция)
+        if tempo["initiative"] >= 0.9 and now - st.get("init_curiosity_ts", 0) >= CURIOSITY_COOLDOWN:
+            try:
+                thoughts = self.store.all(
+                    "SELECT id, text, salience FROM thoughts WHERE instance_id=? AND kind='bg' "
+                    "AND shared=0 AND salience>=0.75 AND ts>? ORDER BY salience DESC, ts DESC LIMIT 5",
+                    iid, now - CURIOSITY_FRESH,
+                )
+            except Exception:
+                thoughts = []
+            for th in thoughts:
+                text = str(th.get("text") or "").strip()
+                if not text or self._is_repeated_thought(conv["id"], text):
+                    continue
+                sal = float(th.get("salience") or 0.75)
+                score = 2.6 + min(0.7, max(0.0, (sal - 0.75) * 2.8))
+                out.append({"kind": "curiosity", "score": round(score, 3), "sig": 3,
+                            "thought_id": th["id"], "text": text, "reason": text})
+                break
+        # 6. значимый сдвиг или завершение личной цели (когниция)
+        if tempo["initiative"] >= 0.9 and now - st.get("init_goal_ts", 0) >= GOAL_COOLDOWN:
+            try:
+                goals = self.store.all(
+                    "SELECT id, title, status, progress, notified_progress, priority FROM goals "
+                    "WHERE instance_id=? AND shared=0 AND (status='done' OR "
+                    "(status='active' AND progress - notified_progress >= 0.35)) "
+                    "AND updated>? ORDER BY priority DESC, updated DESC LIMIT 3",
+                    iid, now - GOAL_FRESH,
+                )
+            except Exception:
+                goals = []
+            for g in goals:
+                progress = float(g.get("progress") or 0.0)
+                summary = self._goal_summary(g.get("title"), g.get("status"), progress)
+                if not summary:
+                    continue
+                out.append({"kind": "goal", "score": 3.4, "sig": 3,
+                            "goal_id": g["id"], "text": summary, "progress": progress, "reason": summary})
+                break
         return sorted(out, key=lambda c: -c["score"])
+
+    def _is_repeated_thought(self, cid, text):
+        repeats = getattr(self.mind, "repeats", None)
+        if not repeats or not hasattr(self.mind, "mine"):
+            return False
+        recent_mine = self.mind.mine(cid)
+        if not recent_mine:
+            return False
+        iss = repeats.issues(text, recent_mine)
+        return any(not x.startswith("опять начинает с") for x in iss)
+
+    @staticmethod
+    def _goal_summary(title, status, progress):
+        title = str(title or "").strip()
+        if not title:
+            return ""
+        if status == "done":
+            return f"завершила цель «{title}»"
+        pct = int(round(max(0.0, min(1.0, float(progress or 0.0))) * 100))
+        return f"продвинулась по цели «{title}» ({pct}%)"
 
     def night_overlap(self, t0, t1):
         """Сколько секунд между t0 и t1 пришлось на её ночь (сон) — это не «давно не говорили»."""
@@ -230,6 +293,55 @@ class Initiative:
             cand = plan
         elif plan["kind"] == "loop" and self.store.val("SELECT status FROM loops WHERE id=?", plan.get("loop")) != "open":
             cand = None
+        elif plan["kind"] == "curiosity":
+            tid = plan.get("thought_id")
+            row = None
+            if tid is not None:
+                try:
+                    row = self.store.one(
+                        "SELECT id, text, shared FROM thoughts WHERE id=? AND instance_id=? AND kind='bg'",
+                        tid, iid,
+                    )
+                except Exception:
+                    row = None
+            st_now = self.mind.conv_state(cid)
+            if (not row or row["shared"] != 0
+                    or self.tempo(conv)["initiative"] < 0.9
+                    or now - st_now.get("init_curiosity_ts", 0) < CURIOSITY_COOLDOWN):
+                cand = None
+            else:
+                text = str(row["text"] or plan.get("text") or plan.get("reason") or "").strip()
+                if not text or self._is_repeated_thought(cid, text):
+                    cand = None
+                else:
+                    cand = dict(plan, thought_id=row["id"], text=text, reason=text)
+        elif plan["kind"] == "goal":
+            gid = plan.get("goal_id")
+            row = None
+            if gid is not None:
+                try:
+                    row = self.store.one(
+                        "SELECT id, title, status, progress, notified_progress, shared FROM goals "
+                        "WHERE id=? AND instance_id=?",
+                        gid, iid,
+                    )
+                except Exception:
+                    row = None
+            st_now = self.mind.conv_state(cid)
+            still_ok = bool(
+                row and row["shared"] == 0
+                and (row["status"] == "done"
+                     or (row["status"] == "active"
+                         and float(row["progress"] or 0.0) - float(row["notified_progress"] or 0.0) >= 0.35))
+            )
+            if (not still_ok
+                    or self.tempo(conv)["initiative"] < 0.9
+                    or now - st_now.get("init_goal_ts", 0) < GOAL_COOLDOWN):
+                cand = None
+            else:
+                progress = float(row["progress"] or 0.0)
+                summary = self._goal_summary(row["title"], row["status"], progress)
+                cand = dict(plan, goal_id=row["id"], text=summary, progress=progress, reason=summary) if summary else None
         if not cand:
             log.info("повод «%s» пропал — не пишет", plan["kind"])
             return
@@ -274,6 +386,19 @@ class Initiative:
                 upd["chess_offer"] = now
             elif cand["kind"] == "loop":
                 self.store.run("UPDATE loops SET status='asked' WHERE id=?", cand["loop"])
+            elif cand["kind"] == "curiosity":
+                try:
+                    self.store.run("UPDATE thoughts SET shared=1 WHERE id=?", cand["thought_id"])
+                except Exception:
+                    log.exception("curiosity shared update")
+                upd["init_curiosity_ts"] = now
+            elif cand["kind"] == "goal":
+                try:
+                    self.store.run("UPDATE goals SET shared=1, notified_progress=? WHERE id=?",
+                                   float(cand.get("progress", 0.0)), cand["goal_id"])
+                except Exception:
+                    log.exception("goal shared update")
+                upd["init_goal_ts"] = now
         else:
             log.info("решила всё-таки не писать")
         self.mind.patch_conv(cid, **upd)
