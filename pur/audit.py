@@ -14,22 +14,25 @@
 """
 import json
 import logging
+import math
 import re
 from datetime import timedelta
 
+from .cognition.contracts import get_mind_config
 from .mind import URGENT_RE
-from .repeats import Repeats
+from .repeats import Repeats, norm as norm_text
 from .textutil import day_label, human_gap, parse_json
 
 log = logging.getLogger("audit")
 OUTDOOR = {"fields", "forest", "lake"}
 LEVELS = ("ошибка", "противоречие", "странно", "заметка")
 
-JUDGE = """Ты проверяешь цифрового персонажа {name} на противоречия. У неё есть своя жизнь: журнал занятий и событий — это правда. Ниже её сообщения собеседнику, и для каждого — что с ней было в тот момент по журналу.
+JUDGE = """Ты проверяешь цифрового персонажа {name} на противоречия. У неё есть своя жизнь: журнал занятий и событий — это правда. Ниже её сообщения собеседнику, и для каждого — что с ней было в тот момент по журналу, а также её активные цели и недавние внутренние мысли.
 
 {items}
 
 Найди сообщения, где она противоречит журналу: говорит, что делает или делала не то, что было; что она не там, где была; рассказывает о событии, которого не было в журнале, как о случившемся сегодня; путает время суток. Мелкие придуманные подробности, чувства, мнения и шутки — не противоречие. Если она в сообщении упоминает мелочь, которой нет в журнале, но которая не спорит с ним, — тоже не противоречие.
+Внутренние мысли и планы («думаю/хочу сделать X», активные цели) — это НЕ противоречие, если она подаёт их именно как планы, намерения или размышления; противоречие — только если она выдаёт невыполненный план или мысль за уже свершившийся факт прошлого.
 
 Ответ — только JSON: {{"issues": [{{"n": номер сообщения, "why": "что именно не сходится, одной фразой"}}]}}. Нет противоречий — пустой список."""
 
@@ -70,6 +73,9 @@ class Audit:
 
     def place_name(self, pid):
         return ((self.mind.world["world"].get("places") or {}).get(pid) or {}).get("name", pid or "?")
+
+    def _has_table(self, name):
+        return bool(self.store.val("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name))
 
     # ---------- правила ----------
     def run(self, iid=None, since=None, until=None):
@@ -232,6 +238,103 @@ class Audit:
             if isinstance(m, dict) and m.get("total") and (m.get("ep") or 0) > m["total"]:
                 out.append(finding("ошибка", "медиа", until, f"{kind} «{m.get('title')}»: серия {m['ep']} из {m['total']}"))
 
+        # 8. когниция: мысли во сне, перегрев мыслей, зависшие цели, структурные инварианты убеждений
+        bg_count = 0
+        active_goals_count = 0
+        active_beliefs_count = 0
+        if self._has_table("thoughts"):
+            bg_thoughts = self.store.all(
+                "SELECT id, ts, trigger, text FROM thoughts WHERE instance_id=? AND kind='bg' "
+                "AND ts>=? AND ts<=? ORDER BY ts ASC, id ASC",
+                iid, since, until,
+            )
+            bg_count = len(bg_thoughts)
+            for th in bg_thoughts:
+                x, _ = self.at(tl, th["ts"])
+                if x and x[2] == "sleep":
+                    out.append(finding("странно", "мысли во сне", th["ts"],
+                                       f"фоновая мысль во сне: «{str(th.get('text') or '')[:70]}»"))
+            max_per_hour = get_mind_config(self.store)["agi.max_thoughts_hour"]
+            peak_n, peak_ts = 0, until
+            left = 0
+            for right, th in enumerate(bg_thoughts):
+                while bg_thoughts[left]["ts"] <= th["ts"] - 3600.0:
+                    left += 1
+                win_n = right - left + 1
+                if win_n > peak_n:
+                    peak_n = win_n
+                    peak_ts = th["ts"]
+            if peak_n > max_per_hour:
+                out.append(finding("ошибка", "перегрев мыслей", peak_ts,
+                                   f"перегрев фоновых мыслей: {peak_n} за час при лимите {max_per_hour}"))
+            if len(bg_thoughts) >= 5:
+                RT = Repeats({"window": 12, "near": 0.5, "gimmicks": []})
+                th_seen, th_dups = [], 0
+                for th in bg_thoughts:
+                    txt = str(th.get("text") or "").strip()
+                    if th_seen and RT.is_dup(RT.issues(txt, th_seen)):
+                        th_dups += 1
+                    th_seen.append(txt)
+                if th_dups / len(bg_thoughts) >= 0.40:
+                    out.append(finding(
+                        "странно", "перегрев мыслей", bg_thoughts[-1]["ts"],
+                        f"однообразные фоновые мысли: {th_dups} из {len(bg_thoughts)} "
+                        f"({round(100 * th_dups / len(bg_thoughts))}%)",
+                    ))
+
+        if self._has_table("goals"):
+            active_goals = self.store.all(
+                "SELECT id, title, updated, created FROM goals WHERE instance_id=? AND status='active' ORDER BY updated ASC",
+                iid,
+            )
+            active_goals_count = len(active_goals)
+            if active_goals_count > 5:
+                out.append(finding("странно", "зависшая цель", until,
+                                   f"слишком много активных целей одновременно: {active_goals_count} (лимит 5)"))
+            for g in active_goals:
+                upd = float(g.get("updated") or g.get("created") or 0)
+                if upd and until - upd > 72 * 3600:
+                    out.append(finding("странно", "зависшая цель", upd,
+                                       f"активная цель #{g['id']} «{str(g.get('title') or '')[:60]}» "
+                                       f"без обновлений {human_gap(until - upd)}"))
+
+        if self._has_table("beliefs"):
+            beliefs_rows = self.store.all(
+                "SELECT id, rule, confidence, status, replaced_by, updated, created FROM beliefs WHERE instance_id=?",
+                iid,
+            )
+            all_b_ids = {b["id"] for b in beliefs_rows}
+            seen_rules = {}
+            for b in beliefs_rows:
+                bts = float(b.get("updated") or b.get("created") or until)
+                conf = b.get("confidence")
+                bad_conf = True
+                if conf is not None and not isinstance(conf, bool):
+                    try:
+                        cf = float(conf)
+                        bad_conf = not (math.isfinite(cf) and 0.0 <= cf <= 1.0)
+                    except (TypeError, ValueError):
+                        bad_conf = True
+                if bad_conf:
+                    out.append(finding("ошибка", "убеждения", bts,
+                                       f"убеждение #{b['id']}: уверенность вне [0, 1] ({conf})"))
+                if b.get("status") == "active" and b.get("replaced_by") is not None:
+                    out.append(finding("ошибка", "убеждения", bts,
+                                       f"убеждение #{b['id']}: status='active' при replaced_by={b['replaced_by']}"))
+                if b.get("replaced_by") is not None and b["replaced_by"] not in all_b_ids:
+                    out.append(finding("ошибка", "убеждения", bts,
+                                       f"убеждение #{b['id']}: битая ссылка replaced_by={b['replaced_by']}"))
+                if b.get("status") == "active":
+                    active_beliefs_count += 1
+                    nr = norm_text(b.get("rule") or "")
+                    if nr:
+                        if nr in seen_rules:
+                            out.append(finding("ошибка", "убеждения", bts,
+                                               f"дубль активного убеждения #{b['id']} и #{seen_rules[nr]}: "
+                                               f"«{str(b.get('rule') or '')[:60]}»"))
+                        else:
+                            seen_rules[nr] = b["id"]
+
         acts = {}
         for x in tl:
             acts[x[2]] = acts.get(x[2], 0) + (min(x[1], until) - max(x[0], since)) / 3600
@@ -243,6 +346,7 @@ class Audit:
             "first_messages": sum(firsts.values()), "repeats": rep_n,
             "events": len(events), "hours": {k: round(v, 1) for k, v in sorted(acts.items(), key=lambda kv: -kv[1])[:10]},
             "sleep": [f"{loc(x[0]):%d.%m %H:%M}–{loc(x[1]):%H:%M}" for x in sleeps][-7:],
+            "bg_thoughts": bg_count, "active_goals": active_goals_count, "active_beliefs": active_beliefs_count,
         })
         out.sort(key=lambda f: (LEVELS.index(f["level"]), f["ts"]))
         return {"findings": out, "stats": stats, "from": since, "to": until}
@@ -266,6 +370,8 @@ class Audit:
         if not rows:
             return []
         loc = self.clock.local
+        has_goals = self._has_table("goals")
+        has_thoughts = self._has_table("thoughts")
         items = []
         for n, m in enumerate(rows, 1):
             x, place = self.at(tl, m["ts"])
@@ -273,10 +379,30 @@ class Audit:
                    if y[1] <= m["ts"] and loc(y[0]).date() == loc(m["ts"]).date()][-5:]
             evs = self.store.all("SELECT ts, text FROM events WHERE instance_id=? AND ts<=? AND ts>? ORDER BY ts DESC LIMIT 5",
                                  iid, m["ts"], m["ts"] - 8 * 3600)
+            goals_txt = "—"
+            if has_goals:
+                gs = self.store.all(
+                    "SELECT title, progress FROM goals WHERE instance_id=? AND status='active' "
+                    "AND created<=? ORDER BY priority DESC, updated DESC LIMIT 5",
+                    iid, m["ts"],
+                )
+                if gs:
+                    goals_txt = "; ".join(f"{g['title']} ({int(round(float(g['progress'] or 0) * 100))}%)" for g in gs)
+            ths_txt = "—"
+            if has_thoughts:
+                ths = self.store.all(
+                    "SELECT ts, text FROM thoughts WHERE instance_id=? AND kind='bg' AND ts<=? AND ts>? "
+                    "ORDER BY ts DESC LIMIT 3",
+                    iid, m["ts"], m["ts"] - 8 * 3600,
+                )
+                if ths:
+                    ths_txt = "; ".join(f"{loc(th['ts']):%H:%M} {str(th['text'])[:120]}" for th in ths)
             items.append(f"#{n} [{loc(m['ts']):%d.%m %H:%M}] она написала: «{m['content'][:300]}»\n"
                          f"   в этот момент: {x[3] if x else '?'} ({self.place_name(place)})\n"
                          f"   до этого сегодня: {'; '.join(day) or '—'}\n"
-                         f"   события за 8 ч: {'; '.join(self.ev_line(e) for e in evs) or '—'}")
+                         f"   события за 8 ч: {'; '.join(self.ev_line(e) for e in evs) or '—'}\n"
+                         f"   активные цели (планы, не факты): {goals_txt}\n"
+                         f"   недавние внутренние мысли: {ths_txt}")
         try:
             raw = await mind.llm.chat("smart", [{"role": "user", "content": JUDGE.format(
                 name=mind.char.name, items="\n\n".join(items))}], max_tokens=900, temperature=0.2)

@@ -9,6 +9,7 @@ from . import config
 from .character import World
 from .chess import Chess
 from .clock import Clock, FakeClock
+from .cognition import CognitiveEngine, McGoalExecutor
 from .commands import Commands
 from .identity import Identity
 from .initiative import Initiative
@@ -102,15 +103,27 @@ def build(platforms=None, clock=None, store=None, llm=None, search=None, rng=Non
         if config.MINECRAFT:
             from .platforms.minecraft import MinecraftPlatform
             platforms["minecraft"] = MinecraftPlatform()
-    mind = Mind(store, clock, world, llm, ident, platforms, search if search is not None else Search())
+    mind = Mind(store, clock, world, llm, ident, platforms, search if search is not None else Search(store=store, clock=clock))
     mind.memory = Keeper(mind)
-    mind.recall = Recall(store)
+    mind.recall = Recall(store, llm=llm, clock=clock)
     mind.sim = make_sim(mind, offline=isinstance(clock, FakeClock), rng=rng)
     mind.colorist = Colorist(mind, mind.sim)
     mind.initiative = Initiative(mind)
     mind.senses = Senses(mind)
     mind.chess = Chess(mind)  # заработает после start() — в main(), когда есть LICHESS_TOKEN и Stockfish
     mind.tricky = TrickyTowers(mind) if config.TRICKY else None
+    cognition = CognitiveEngine(mind)
+    if cognition.mc_planner is None and McGoalExecutor is not None:
+        cognition.mc_planner = McGoalExecutor(
+            mind,
+            workspace=cognition.workspace,
+            beliefs=cognition.beliefs,
+            metacog=cognition.metacog,
+        )
+    mind.cognition = cognition
+    if mind.sim:
+        mind.sim.add_event_listener(cognition.on_sim_event)
+        mind.sim.add_activity_listener(cognition.on_activity_done)
     mind.commands = Commands(mind)
     for p in platforms.values():
         p.on_message = mind.on_incoming

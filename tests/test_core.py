@@ -51,8 +51,11 @@ class FakePlatform(Platform):
 class FakeLLM:
     def __init__(self):
         self.calls, self.queue = [], []
+        self._bg_n = 0
 
     def chain(self, role):
+        if role == "embed":
+            return []
         class P:
             name = "fake"
         return [("fake-model", P())]
@@ -60,7 +63,42 @@ class FakeLLM:
     async def chat(self, role, messages, **kw):
         self.calls.append((role, messages))
         if role == "smart":
-            prompt = messages[-1]["content"]
+            sys_p = messages[0]["content"] if messages and isinstance(messages[0].get("content"), str) else ""
+            prompt = messages[-1]["content"] if isinstance(messages[-1]["content"], str) else ""
+            if "[BG_THOUGHT]" in sys_p or "[BG_THOUGHT]" in prompt:
+                self._bg_n += 1
+                pool = [
+                    "Интересно проверить осциллографом старую плату усиления на столе.",
+                    "Зимой фотоловушка у дальнего ручья чаще ловит хитрых лисиц.",
+                    "Надо перебрать коробку с редкими резисторами и подписать номиналы.",
+                    "Любопытно сравнить два советских радиоприёмника на коротких волнах.",
+                    "Хочется разобрать задачи по оптике до завтрашнего вечера.",
+                    "Странно, почему батарея в мороз теряет процент заметно быстрее.",
+                    "Забавно наблюдать за воробьями у кормушки во время снегопада.",
+                    "Полезно записать порядок шагов для сборки корпуса в блокнот.",
+                    "Приятно, когда в студии тихо и слышен ровный гул трансформатора.",
+                    "Стоит протереть линзу на переносной камере мягкой салфеткой.",
+                    "Классно было бы дорешать начатую шахматную задачку с конём.",
+                    "Важно проверить защёлку на окне перед сильным северным ветром.",
+                    "Здорово, что нашлась запасная клемма для нового блока питания.",
+                    "Удивительно, насколько рано зажигается фонарь за забором в ноябре.",
+                ]
+                txt = pool[(self._bg_n - 1) % len(pool)]
+                return json.dumps({
+                    "thought": txt, "salience": 0.62, "share_worthy": False,
+                    "workspace_note": txt[:100], "goal_hint": "",
+                }, ensure_ascii=False)
+            if "[GOAL_REVIEW]" in sys_p or "[GOAL_REVIEW]" in prompt:
+                return json.dumps({"add": [], "update": [], "focus_project": ""}, ensure_ascii=False)
+            if "[CONSOLIDATE]" in sys_p or "[CONSOLIDATE]" in prompt:
+                return json.dumps({
+                    "episode": "Насыщенный день: общались сразу в двух мессенджерах и разобрались с делами.",
+                    "beliefs_add": [{"domain": "social", "rule": "Он ценит живые короткие ответы без формальностей", "confidence": 0.65}],
+                    "beliefs_update": [],
+                    "goal_seeds": [],
+                }, ensure_ascii=False)
+            if "[MC_PLAN]" in sys_p or "[MC_PLAN]" in prompt:
+                return json.dumps({"done": True, "abort": False, "summary": "выполнено", "skill": "", "params": {}, "expected": "", "lesson": ""}, ensure_ascii=False)
             if "дневник" in prompt:
                 return "Сегодня он написал мне сразу в двух местах, и я почти не перегрелась."
             return json.dumps({"summary": "Он вернулся, болтали про лес.", "new_facts": ["любит хвойный лес"],
@@ -125,6 +163,9 @@ async def main():
         ok.append(bool(cond))
         print(("✓ " if cond else "✗ ") + what)
 
+    def chat_calls():
+        return [c for c in llm.calls if c[0] == "chat"]
+
     # 1. личка в Telegram: JSON-ответ, «печатает», реакция, действия
     llm.queue.append({"thought": "он вернулся", "decision": "reply", "reaction": "👀",
                       "messages": [{"text": "о. ты"}, {"text": "я тут ловушку чинила"}],
@@ -141,7 +182,7 @@ async def main():
     check(store.val("SELECT COUNT(*) FROM events WHERE text LIKE '%ловушку%'") == 1, "мелочь записана в журнал")
     check(store.val("SELECT nickname FROM relations") == "пуря", "имя от него сохранено")
     check(store.val("SELECT COUNT(*) FROM tasks WHERE kind='promise' AND status='open'") == 1, "обещание стало задачей")
-    sysprompt = llm.calls[0][1][0]["content"]
+    sysprompt = chat_calls()[0][1][0]["content"]
     check("Ситуация:" in sysprompt and "АЛекс" not in sysprompt, "промпт собран, блок «Ситуация» на месте")
     check("заряд:" in sysprompt and "за окном:" in sysprompt and "сейчас ты" in sysprompt, "в промпте — её жизнь сейчас (занятие, заряд, погода)")
 
@@ -151,18 +192,18 @@ async def main():
     await life.tick()
     await settle(mind, clock)
     check("заяц" in said()[0], "обещание выполнено в срок")
-    check("Пришло время сделать" in llm.calls[-1][1][0]["content"], "в промпте — что она обещала")
+    check("Пришло время сделать" in chat_calls()[-1][1][0]["content"], "в промпте — что она обещала")
 
     # 3. тот же человек пишет в Discord: тот же разговор и та же память
-    before = len(llm.calls)
+    before = len(chat_calls())
     llm.queue.append({"decision": "reply", "messages": [{"text": "о, ты и тут"}]})
     await mind.on_incoming(msg("discord", "D-dm", "222", "а я в дискорде"))
     await settle(mind, clock)
     check(dc.sent and said()[0] == "о, ты и тут", "Discord: ответ ушёл в Discord")
     check(store.val("SELECT COUNT(*) FROM convs WHERE kind='dm'") == 1, "личка одна на обе платформы")
-    hist = json.dumps(llm.calls[before][1], ensure_ascii=False)
+    hist = json.dumps(chat_calls()[before][1], ensure_ascii=False)
     check("привет, что делаешь" in hist, "в Discord она помнит переписку из Telegram")
-    check("Discord" in llm.calls[before][1][0]["content"], "она знает, что сейчас Discord")
+    check("Discord" in chat_calls()[before][1][0]["content"], "она знает, что сейчас Discord")
 
     # 4. «отвечу позже»
     llm.queue.append({"decision": "later", "later": {"minutes": 20, "why": "досматриваю серию"}})
@@ -175,20 +216,20 @@ async def main():
     await life.tick()
     await settle(mind, clock)
     check(len(dc.sent) > n_sent and said()[0] == "досмотрела. тут", "через 20 мин ответила сама")
-    check("ответить позже" in llm.calls[-1][1][0]["content"], "в промпте — почему отвечает только сейчас")
+    check("ответить позже" in chat_calls()[-1][1][0]["content"], "в промпте — почему отвечает только сейчас")
 
     # 5. сервер Discord: канал не включён — только по обращению; посторонний без обращения — тишина
-    n_calls = len(llm.calls)
+    n_calls = len(chat_calls())
     await mind.on_incoming(msg("discord", "chan1", "999", "всем привет", kind="group", name="Петя",
                                title="#общий", server="Клуб"))
     await settle(mind, clock)
-    check(len(llm.calls) == n_calls, "чужой канал без обращения — она молчит")
+    check(len(chat_calls()) == n_calls, "чужой канал без обращения — она молчит")
     llm.queue.append({"decision": "reply", "messages": [{"text": "м? я тут", "reply_to": "м1"}]})
     await mind.on_incoming(msg("discord", "chan1", "222", "пур, ты тут?", kind="group", name="Алекс",
                                title="#общий", server="Клуб", mentions_bot=True))
     await settle(mind, clock)
     check(said()[0] == "м? я тут" and dc.sent[-1][2], "по обращению ответила с reply на сообщение")
-    check("на сервере «Клуб»" in llm.calls[-1][1][0]["content"], "знает, на каком она сервере")
+    check("на сервере «Клуб»" in chat_calls()[-1][1][0]["content"], "знает, на каком она сервере")
 
     # 6. команды: /here, /status, /link
     await mind.on_incoming(msg("discord", "chan1", "222", "!here", kind="group", title="#общий", server="Клуб"))
@@ -223,8 +264,8 @@ async def main():
     await life.tick()
     await settle(mind, clock)
     check(said()[0] == "утро. я спала", "утром ответила на ночное")
-    check("только что проснулась" in llm.calls[-1][1][0]["content"], "знает, что проснулась")
-    night_call = next(c for c in reversed(llm.calls) if c[0] == "chat")[1]
+    check("только что проснулась" in chat_calls()[-1][1][0]["content"], "знает, что проснулась")
+    night_call = chat_calls()[-1][1]
     check(any("02:0" in m["content"] and "спишь?" in m["content"] for m in night_call if m["role"] == "user"),
           "видит, когда пришло ночное сообщение")
 
@@ -243,9 +284,8 @@ async def main():
     await mind.on_incoming(msg("telegram", "111", "111", "как тебе идея?"))
     await settle(mind, clock)
     check("".join(said(2)).replace("\n", "").endswith("я бы не стала"), "ответ обычным текстом тоже доставлен")
-    check("служебно: твой ответ не разобрался" in llm.calls[-1][1][-1]["content"]
-          or any("служебно: твой ответ не разобрался" in (c[1][-1]["content"] if isinstance(c[1][-1]["content"], str) else "")
-                 for c in llm.calls[-3:]), "не JSON — модель попросили ответить ещё раз")
+    check(any("служебно: твой ответ не разобрался" in (c[1][-1]["content"] if isinstance(c[1][-1]["content"], str) else "")
+              for c in chat_calls()[-3:]), "не JSON — модель попросили ответить ещё раз")
     llm.queue += ['{"thought": "т", "messages": [{"text": "сломанный, но спасён")], "actions": []}'] * 2  # и повтор сломан
     await mind.on_incoming(msg("telegram", "111", "111", "а так?"))
     await settle(mind, clock)
@@ -320,6 +360,84 @@ async def main():
     except ValueError:
         bad_tbl = True
     check(bad_tbl, "patch_state отклоняет недопустимую таблицу")
+
+    # 14. Когнитивная интеграция (Mind + Life + App + Commands + Audit)
+    check(mind.cognition is not None and mind.cognition.mc_planner is not None,
+          "app.build() подключил CognitiveEngine и McGoalExecutor")
+    check(store.val("SELECT COUNT(*) FROM diary WHERE instance_id=? AND kind='episode'", iid) >= 1,
+          "Life.diary() выполнил ночную консолидацию (diary kind='episode')")
+
+    # GlobalWorkspace и Beliefs вставляются после LIFE и до Ситуация; показанные bg-мысли -> shared=2
+    mind.sim.availability = free
+    bg_tid = store.run(
+        "INSERT INTO thoughts(instance_id, conv_id, kind, trigger, text, salience, shared, ts) VALUES(?,?,?,?,?,?,0,?)",
+        iid, None, "bg", "tick", "Думаю завтра проверить фотоловушку на просеке", 0.85, clock.time() - 300,
+    )
+    mind.cognition.workspace.put(iid, "thought", f"bg:{bg_tid}", "проверить фотоловушку на просеке", 0.85, now=clock.time())
+    mind.cognition.beliefs.add_or_reinforce(iid, "social", "Короткие тёплые ответы вечером заходят лучше", 0.8, now=clock.time())
+    llm.queue.append({
+        "thought": "поделюсь идеей про шахматы",
+        "decision": "reply",
+        "messages": [{"text": "сыграем вечером в шахматы?"}],
+        "confidence": 0.85,
+        "uncertainty": "не знаю, свободен ли он",
+        "expectation": "он обрадуется и согласится сыграть",
+        "actions": [{"type": "goal", "op": "add", "title": "Дособрать корпус датчика", "domain": "project"}],
+    })
+    await mind.on_incoming(msg("telegram", "111", "111", "ну как ты там?"))
+    await settle(mind, clock)
+    sp_cog = chat_calls()[-1][1][0]["content"]
+    i_life = sp_cog.find("Твоя жизнь сейчас:")
+    i_ws = sp_cog.find("ВНУТРЕННИЙ ФОКУС")
+    i_bel = sp_cog.find("Твои усвоенные уроки")
+    i_sit = sp_cog.find("Ситуация:")
+    check(0 <= i_life < i_ws < i_bel < i_sit,
+          "GlobalWorkspace и Beliefs стоят строго после LIFE и до Ситуация")
+    check(store.val("SELECT shared FROM thoughts WHERE id=?", bg_tid) == 2,
+          "показанная в рабочей памяти фоновая мысль отмечена shared=2 после отправки")
+    check(store.val("SELECT COUNT(*) FROM goals WHERE instance_id=? AND title='Дособрать корпус датчика'", iid) == 1,
+          "Mind.act() обработал действие goal (add)")
+    check(store.val("SELECT COUNT(*) FROM thoughts WHERE instance_id=? AND kind='dialogue' AND expectation!=''", iid) >= 1,
+          "Mind.think() записал метакогнитивную мысль диалога и ожидание")
+
+    # Пост-debounce оценка исхода хода (ожидание «обрадуется» vs отказ -> prediction_error)
+    err_before = store.val("SELECT COUNT(*) FROM prediction_errors WHERE instance_id=?", iid)
+    llm.queue.append({"decision": "reply", "messages": [{"text": "ладно, отдыхай"}]})
+    await mind.on_incoming(msg("telegram", "111", "111", "нет, не хочу сегодня, я ужасно устал"))
+    await settle(mind, clock)
+    check(store.val("SELECT COUNT(*) FROM prediction_errors WHERE instance_id=?", iid) > err_before,
+          "Mind.reply() оценил исход после debounce и зафиксировал prediction_error")
+
+    # Новые админ-команды: /mind, /goals, /beliefs, /think, /recall, /model, /diary
+    for cmd_txt in ("/mind", "/goals add Новая цель из чата", "/goals", "/beliefs", "/think", "/recall фотоловушка", "/model", "/diary"):
+        await mind.on_incoming(msg("telegram", "111", "111", cmd_txt))
+        await settle(mind, clock, 1)
+    cmd_outs = [t for _, t, _ in tg.sent[-8:]]
+    check("Разум:" in cmd_outs[0] and "добавлена" in cmd_outs[1] and "Новая цель из чата" in cmd_outs[2]
+          and "Короткие тёплые ответы" in cmd_outs[3] and "💭" in cmd_outs[4]
+          and "Поиск" in cmd_outs[5] and "embed:" in cmd_outs[6] and "· итог" in cmd_outs[7],
+          f"админ-команды /mind, /goals, /beliefs, /think, /recall, /model (пустой embed) и /diary (· итог) работают ({[s[:24] for s in cmd_outs]})")
+
+    # 15. Audit: 4 новых когнитивных проверки
+    from pur.audit import Audit
+    now_a = clock.time()
+    tl_a = Audit(mind).timeline(iid, now_a)
+    slp = next((x for x in tl_a if x[2] == "sleep"), None)
+    if slp:
+        store.run("INSERT INTO thoughts(instance_id, kind, trigger, text, salience, shared, ts) VALUES(?,?,?,?,?,?,?)",
+                  iid, "bg", "tick", "Мысль посреди ночной зарядки", 0.5, 2, (slp[0] + slp[1]) / 2)
+    for k in range(5):
+        store.run("INSERT INTO thoughts(instance_id, kind, trigger, text, salience, shared, ts) VALUES(?,?,?,?,?,?,?)",
+                  iid, "bg", "tick", "Одинаковая навязчивая мысль про старый паяльник на столе", 0.5, 2, now_a - 300 + k * 20)
+    store.run("INSERT INTO goals(instance_id, domain, title, status, created, updated) VALUES(?,?,?,?,?,?)",
+              iid, "life", "Давно забытая цель", "active", now_a - 100 * 3600, now_a - 80 * 3600)
+    store.run("INSERT INTO beliefs(instance_id, domain, rule, confidence, status, created, updated) VALUES(?,?,?,?,?,?,?)",
+              iid, "general", "Битое правило с плохой уверенностью", 1.5, "active", now_a, now_a)
+    rep_a = Audit(mind).run(iid, since=now_a - 3 * 86400, until=now_a)
+    a_rules = {f["rule"] for f in rep_a["findings"]}
+    check((not slp or "мысли во сне" in a_rules) and "перегрев мыслей" in a_rules
+          and "зависшая цель" in a_rules and "убеждения" in a_rules,
+          f"Audit поймал все 4 когнитивных инварианта: {sorted(a_rules)}")
 
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)

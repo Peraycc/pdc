@@ -13,7 +13,12 @@ log = logging.getLogger("commands")
 
 HELP = """/status — что с ней, отношение, модели
 /life — журнал жизни и каркас дня
-/model [роль] [модели] — посмотреть или сменить модели (роли: chat, smart, vision, audio, tts)
+/mind — сводка «Разума»: рабочая память, цели, убеждения, тумблеры
+/goals [add <текст>|done <id>|pause <id>] — список и управление целями
+/beliefs [домен] — усвоенные убеждения и уроки
+/think — запустить фоновую мысль прямо сейчас
+/recall <запрос> — гибридный поиск по памяти (FTS5 + векторы)
+/model [роль] [модели] — посмотреть или сменить модели (роли: chat, smart, vision, audio, tts, embed)
 /models [провайдер] — список моделей у провайдера
 /stats — скорость и надёжность моделей за сутки
 /thoughts — показывать её мысли в этом чате (вкл/выкл)
@@ -26,6 +31,14 @@ HELP = """/status — что с ней, отношение, модели
 /panel — пульт (мини-приложение)
 /fast — режим отладки без пауз и сна (вкл/выкл)
 /link — связать аккаунты (Telegram ↔ Discord ↔ Minecraft)"""
+
+_TOGGLE_SHORT = (
+    ("agi.bg_thoughts", "мысли"),
+    ("agi.goals", "цели"),
+    ("agi.embeddings", "векторы"),
+    ("agi.metacog", "метакогниция"),
+    ("agi.mc_autonomy", "mc"),
+)
 
 
 class Commands:
@@ -106,7 +119,20 @@ class Commands:
                  f"{self.store.val('SELECT COUNT(*) FROM messages WHERE conv_id=?', conv['id'])}, "
                  f"до рефлексии {st.get('since_reflect', 0)}",
                  f"платформы: {', '.join(mind.platforms)}",
-                 "модели: " + " | ".join(f"{r}: {', '.join(x for x, _ in self.llm.chain(r))}" for r in ("chat", "smart"))]
+                 "модели: " + " | ".join(f"{r}: {', '.join(x for x, _ in self.llm.chain(r)) or '—'}" for r in ("chat", "smart"))]
+        if getattr(mind, "cognition", None):
+            try:
+                snap = mind.cognition.snapshot(conv["instance_id"])
+                cnt = snap["counters"]
+                rec_diag = mind.recall.diagnostics(conv["instance_id"]) if getattr(mind, "recall", None) else {}
+                rec_lbl = rec_diag.get("embed_model") or ("FTS5" if rec_diag.get("fts_enabled") else "—")
+                st_word = "вкл" if snap.get("enabled") else "выкл"
+                lines.append(
+                    f"разум ({st_word}): целей {cnt['active_goals']}, убеждений {cnt['active_beliefs']}, "
+                    f"мыслей/ч {cnt['thoughts_hour']}/{cnt['max_thoughts_hour']} · память {rec_lbl}"
+                )
+            except Exception:
+                pass
         tasks = self.store.all("SELECT kind, text, due FROM tasks WHERE status='open' AND conv_id=? ORDER BY due", conv["id"])
         for t in tasks:
             lines.append(f"задача {t['kind']} через {human_gap(t['due'] - mind.now())}: {t['text']}")
@@ -132,11 +158,16 @@ class Commands:
         lines += [f"[{self.mind.clock.local(e['ts']):%d.%m %H:%M}] {e['text']}" for e in reversed(ev)] or ["пусто"]
         await self.say(m, "\n".join(lines))
 
+    def _fmt_chain(self, role):
+        items = self.llm.chain(role)
+        if not items:
+            return "(не задана · локальный фоллбек)" if role == "embed" else "(пусто)"
+        return ", ".join(f"{x}@{p.name}" for x, p in items)
+
     async def cmd_model(self, m, uid, args):
         parts = args.split(maxsplit=1)
         if not parts:
-            await self.say(m, "\n".join(f"{r}: {', '.join(f'{x}@{p.name}' for x, p in self.llm.chain(r))}"
-                                        for r in ROLES)
+            await self.say(m, "\n".join(f"{r}: {self._fmt_chain(r)}" for r in ROLES)
                            + "\nсменить: /model chat модель1, модель2@провайдер · сбросить: /model chat -")
             return
         role = parts[0].lower()
@@ -144,11 +175,11 @@ class Commands:
             await self.say(m, f"роли: {', '.join(ROLES)}")
             return
         if len(parts) == 1:
-            await self.say(m, f"{role}: {', '.join(f'{x}@{p.name}' for x, p in self.llm.chain(role))}")
+            await self.say(m, f"{role}: {self._fmt_chain(role)}")
             return
         value = None if parts[1].strip() == "-" else parts[1].strip()
         self.store.set_setting(f"model.{role}", value)
-        await self.say(m, f"{role}: {', '.join(f'{x}@{p.name}' for x, p in self.llm.chain(role))}")
+        await self.say(m, f"{role}: {self._fmt_chain(role)}")
 
     async def cmd_models(self, m, uid, args):
         names = await self.llm.list_models(args.strip() or "main")
@@ -244,7 +275,8 @@ class Commands:
         conv = self.conv_of(m, uid)
         rows = self.store.all("SELECT day, kind, text FROM diary WHERE instance_id=? ORDER BY id DESC LIMIT 8",
                               conv["instance_id"])
-        await self.say(m, "\n\n".join(f"[{r['day']}{' · заметка' if r['kind'] == 'note' else ''}] {r['text']}"
+        tags = {"note": " · заметка", "episode": " · итог"}
+        await self.say(m, "\n\n".join(f"[{r['day']}{tags.get(r['kind'], '')}] {r['text']}"
                                       for r in reversed(rows)) or "пусто")
 
     async def cmd_audit(self, m, uid, args):
@@ -254,3 +286,159 @@ class Commands:
         a = Audit(self.mind)
         rep = a.run(conv["instance_id"], since=self.mind.now() - min(max(days, 1), 8) * 86400)
         await self.say(m, a.text(rep))
+
+    async def cmd_mind(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        if cog is None:
+            await self.say(m, "когнитивный модуль выключен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        snap = cog.snapshot(iid)
+        cnt = snap["counters"]
+        toggles = snap.get("toggles") or {}
+        on_list = [lbl for key, lbl in _TOGGLE_SHORT if toggles.get(key)]
+        lines = [
+            f"Разум: {'вкл' if snap.get('enabled') else 'выкл'} ({', '.join(on_list) or 'всё выкл'})",
+            f"мыслей/ч: {cnt['thoughts_hour']}/{cnt['max_thoughts_hour']} (за день {cnt['thoughts_today']}), "
+            f"целей: {cnt['active_goals']}, убеждений: {cnt['active_beliefs']}, "
+            f"ошибок ожидания: {cnt['unresolved_errors']}, поисков: {cnt['searches_today']}/{cnt['max_search_day']}",
+        ]
+        ws = snap.get("workspace") or []
+        if ws:
+            lines.append("рабочая память:")
+            for it in ws[:5]:
+                lines.append(f"  [{it['slot']}] {it['content'][:140]} ({it.get('effective_salience', it['salience']):.2f})")
+        actives = [g for g in (snap.get("goals") or []) if g.get("status") == "active"]
+        if actives:
+            lines.append("активные цели:")
+            for g in actives[:5]:
+                pct = int(round(float(g.get("progress") or 0) * 100))
+                lines.append(f"  #{g['id']} [{g['domain']}] {g['title']} ({pct}%, p={g['priority']})")
+        bg_th = [t for t in (snap.get("thoughts") or []) if t.get("kind") == "bg"]
+        if bg_th:
+            lines.append("последние мысли:")
+            for th in bg_th[:2]:
+                hm = f"{self.mind.clock.local(th['ts']):%H:%M}"
+                lines.append(f"  [{hm}] {th['text'][:160]}")
+        bels = [b for b in (snap.get("beliefs") or []) if b.get("status") == "active"]
+        if bels:
+            lines.append("убеждения:")
+            for b in bels[:3]:
+                lines.append(f"  [{b['domain']} · {b['confidence']:.2f}] {b['rule'][:140]}")
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_goals(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        if cog is None:
+            await self.say(m, "когнитивный модуль выключен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        gm = cog.goals
+        raw = args.strip()
+        if raw:
+            parts = raw.split(maxsplit=1)
+            op = parts[0].lower()
+            rest = parts[1].strip() if len(parts) > 1 else ""
+            if op == "add":
+                if not rest:
+                    await self.say(m, "использование: /goals add <текст цели>")
+                    return
+                gid = gm.add(iid, rest, domain="life", priority=3)
+                await self.say(m, f"цель #{gid} добавлена: {rest}" if gid else "не удалось добавить цель")
+                return
+            if op in ("done", "pause", "active", "resume", "abandoned"):
+                try:
+                    gid = int(rest.lstrip("#"))
+                except ValueError:
+                    await self.say(m, f"использование: /goals {op} <id>")
+                    return
+                status = {"pause": "paused", "resume": "active"}.get(op, op)
+                ok = gm.set_status(iid, gid, status)
+                await self.say(m, f"цель #{gid} → {status}" if ok else f"цель #{gid} не найдена")
+                return
+        rows = gm.list_all(iid, limit=15)
+        if not rows:
+            await self.say(m, "целей пока нет\nдобавить: /goals add <текст>")
+            return
+        lines = []
+        for g in rows:
+            pct = int(round(float(g.get("progress") or 0) * 100))
+            why = f" — {g['why'][:80]}" if g.get("why") else ""
+            lines.append(f"#{g['id']} [{g['status']} · {g['domain']} · {pct}% · p={g['priority']}] {g['title']}{why}")
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_beliefs(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        if cog is None:
+            await self.say(m, "когнитивный модуль выключен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        domain = args.strip().lower() or None
+        rows = cog.beliefs.list_all(iid, domain=domain, include_inactive=False, limit=20)
+        if not rows:
+            await self.say(m, f"убеждений в домене «{domain}» нет" if domain else "убеждений пока нет")
+            return
+        lines = [
+            f"#{b['id']} [{b['domain']} · {b['confidence']:.2f} · ×{b.get('evidence', 1)}] {b['rule']}"
+            for b in rows
+        ]
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_think(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        if cog is None:
+            await self.say(m, "когнитивный модуль выключен")
+            return
+        conv = self.conv_of(m, uid)
+        res = await cog.think_once(conv["instance_id"], trigger="manual", force=True)
+        if not res:
+            await self.say(m, "не удалось сгенерировать мысль (модель не ответила или повтор)")
+            return
+        extra = " · готова поделиться" if res.get("shared") == 0 else ""
+        await self.say(m, f"💭 {res['text']}\n(важность {res['salience']:.2f}{extra})")
+
+    async def cmd_recall(self, m, uid, args):
+        q = args.strip()
+        if not q:
+            await self.say(m, "использование: /recall <запрос>")
+            return
+        rec = getattr(self.mind, "recall", None)
+        if rec is None:
+            await self.say(m, "поиск по памяти недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        q_vec = None
+        if callable(getattr(rec, "embed_query", None)):
+            try:
+                q_vec = await rec.embed_query(q)
+            except Exception:
+                q_vec = None
+        res = rec.search_explained(iid, q, limit=5, q_vec=q_vec)
+        diag = res.get("diagnostics") or {}
+        mode_s = diag.get("embed_model") or ("FTS5" if diag.get("fts_enabled") else "LIKE")
+        lines = [f"Поиск «{q}» · {diag.get('mode', '?')} ({mode_s}, векторы {diag.get('vec_indexed', 0)}/{diag.get('vec_total', 0)})"]
+        sections = (
+            ("факты", res.get("facts") or [], "text"),
+            ("убеждения", res.get("beliefs") or [], "rule"),
+            ("мысли", res.get("thoughts") or [], "text"),
+            ("события", res.get("events") or [], "text"),
+            ("дневник", res.get("diary") or [], "text"),
+            ("сообщения", res.get("messages") or [], "content"),
+        )
+        any_hit = False
+        for title, rows, col in sections:
+            if not rows:
+                continue
+            any_hit = True
+            lines.append(f"{title}:")
+            for r in rows[:4]:
+                via = r.get("via", "")
+                txt = str(r.get(col) or "").replace("\n", " ")[:140]
+                lines.append(f"  [{via}] {txt}")
+        if not any_hit:
+            lines.append("ничего не нашлось")
+        await self.say(m, "\n".join(lines))

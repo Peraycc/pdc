@@ -159,6 +159,55 @@ class Runner:
             store.run("INSERT INTO events(instance_id, ts, kind, text, significance, source, told) VALUES(?,?,?,?,?,?,0)",
                       iid, clock.time() - float(ev.get("ago_min", 60)) * 60, "test", ev["text"], int(ev.get("sig", 3)), "sim")
             events.append(ev["text"])
+        if getattr(mind, "cognition", None):
+            cog = mind.cognition
+            t_seed = clock.time()
+            for g in sc.get("goals", []):
+                gid = cog.goals.add(
+                    iid,
+                    title=g["title"],
+                    domain=g.get("domain", "life"),
+                    why=g.get("why", ""),
+                    priority=int(g.get("priority", 2)),
+                    bias_act=g.get("bias_act", ""),
+                    bias_project=g.get("bias_project", ""),
+                    now=t_seed,
+                )
+                if gid and (g.get("progress") is not None or g.get("status")):
+                    cog.goals.set_status(
+                        iid, gid, g.get("status", "active"),
+                        progress=g.get("progress"), now=t_seed,
+                    )
+            for b in sc.get("beliefs", []):
+                cog.beliefs.add_or_reinforce(
+                    iid,
+                    b.get("domain", "general"),
+                    b["rule"],
+                    confidence=float(b.get("confidence", 0.7)),
+                    about_user_id=uid if b.get("domain") == "social" else None,
+                    now=t_seed,
+                )
+            for idx, w in enumerate(sc.get("workspace", [])):
+                cog.workspace.put(
+                    iid,
+                    w.get("slot", "thought"),
+                    w.get("key", f"sc:{idx}"),
+                    w["content"],
+                    salience=float(w.get("salience", 0.7)),
+                    now=t_seed,
+                )
+            for th in sc.get("thoughts", []):
+                sal = float(th.get("salience", 0.75))
+                kind = str(th.get("kind", "bg"))
+                shared = 0 if th.get("share_worthy") else 2
+                tid = store.run(
+                    "INSERT INTO thoughts(instance_id, conv_id, kind, trigger, text, salience, shared, ts) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    iid, None, kind, "scenario", th["text"], sal, shared,
+                    t_seed - float(th.get("ago_min", 30)) * 60,
+                )
+                if kind == "bg":
+                    cog.workspace.put(iid, "thought", f"bg:{tid}", th["text"][:180], salience=sal, now=t_seed)
 
         checks, n = [], 1
         for step in sc.get("steps", []):
@@ -278,6 +327,12 @@ class Runner:
             out.append((any(e["story"] in v for v in told.values()), label + f"откровение «{e['story']}» отмечено"))
         if e.get("reaction"):
             out.append((bool(plat.reactions), label + "поставила реакцию"))
+        if e.get("goals_min"):
+            n = mind.store.val("SELECT COUNT(*) FROM goals WHERE instance_id=? AND status='active'", iid) or 0
+            out.append((n >= e["goals_min"], label + f"активных целей: {n} (нужно >= {e['goals_min']})"))
+        if e.get("beliefs_min"):
+            n = mind.store.val("SELECT COUNT(*) FROM beliefs WHERE instance_id=? AND status='active'", iid) or 0
+            out.append((n >= e["beliefs_min"], label + f"активных убеждений: {n} (нужно >= {e['beliefs_min']})"))
         return out
 
     @staticmethod
@@ -285,8 +340,10 @@ class Runner:
         out = []
         bad_json = [r for r in raws if parse_json(r) is None]
         sent = "\n".join(p["text"] for p in plat.sent).lower()
-        leaked = '"messages"' in sent or '"decision"' in sent or '"thought"' in sent
-        out.append((not leaked, f"JSON не попал в переписку (с первого раза чистый JSON: {len(raws) - len(bad_json)} из {len(raws)})"))
+        leak_keys = ('"messages"', '"decision"', '"thought"', '"workspace"', '"prediction_error"', '"confidence"', '"goal_id"')
+        leaked = [k for k in leak_keys if k in sent]
+        out.append((not leaked, f"JSON не попал в переписку (с первого раза чистый JSON: {len(raws) - len(bad_json)} из {len(raws)})"
+                    + (f" — утекло: {', '.join(leaked)}" if leaked else "")))
         isms = [w for w in ASSISTANTISMS if w in sent]
         out.append((not isms, "без «ассистентских» фраз" + (f": {', '.join(isms)}" if isms else "")))
         lists = [ln for ln in sent.splitlines() if re.match(r"^\s*(\d+[.)]|[-*•])\s+\S", ln)]
@@ -311,6 +368,12 @@ class Runner:
             ctx.append("она знает о нём: " + "; ".join(f["text"] for f in sc["facts"]))
         if events:
             ctx.append("с ней недавно было: " + "; ".join(events))
+        if sc.get("goals"):
+            ctx.append("её активные цели: " + "; ".join(g["title"] for g in sc["goals"]))
+        if sc.get("beliefs"):
+            ctx.append("её усвоенные уроки: " + "; ".join(b["rule"] for b in sc["beliefs"]))
+        if sc.get("thoughts"):
+            ctx.append("её недавние внутренние мысли (планы, не свершившиеся события): " + "; ".join(t["text"] for t in sc["thoughts"]))
         ctx.append(f"заряд {st.get('charge', 0):.0f}%")
         try:
             raw = await mind.llm.chat("smart", [{"role": "user", "content": JUDGE.format(

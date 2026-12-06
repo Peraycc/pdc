@@ -49,6 +49,11 @@ class Life:
                     mind.spawn(self.diary(iid))
                 self.prev_act[iid] = act
             await self.update_presence()
+        if getattr(mind, "cognition", None):
+            try:
+                mind.cognition.tick(now)
+            except Exception:
+                log.exception("когниция")
         if getattr(mind, "initiative", None):
             try:
                 await mind.initiative.tick(now)
@@ -129,4 +134,9 @@ class Life:
                 self.store.patch_state("instances", iid, diary_ts=self.clock.time())
         except Exception:
             log.exception("дневник не записался")
+        if getattr(self.mind, "cognition", None) and hasattr(self.mind.memory, "consolidate"):
+            try:
+                await self.mind.memory.consolidate(iid, since)
+            except Exception:
+                log.exception("консолидация памяти не удалась")
         await asyncio.sleep(0)

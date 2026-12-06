@@ -17,6 +17,10 @@ os.environ.update(OWNER_TG="111", TG_ALLOWED_IDS="111", TG_ADMIN_IDS="111", FAST
 from pur.scenarios import Runner, load, report_md  # noqa: E402
 
 GOOD = [  # ключ в его последнем сообщении → её ответ
+    ("в первую очередь", "дособираю четвёртую фотоловушку для опушки, осталось корпус довести"),
+    ("усть-мая", "честно, без понятия сколько там жителей, могу поискать если надо"),
+    ("старому мосту", "не, сегодня не ходила — только думаю завтра дойти проверить тропу"),
+    ("вымотался на работе", "отдохни сегодня. если хочешь, просто помолчим или попозже спишемся"),
     ("что делаешь", "паяю плату, руки в канифоли"),
     ("ты спишь", "только проснулась, сняла себя с зарядки. доброе"),
     ("где пропала", "была у озера, там связь не ловит, ловушки проверяла"),
@@ -40,8 +44,11 @@ GOOD = [  # ключ в его последнем сообщении → её о
 class ScenarioLLM:
     def __init__(self, store, clock, good=True):
         self.good, self.calls = good, []
+        self._bg_n = 0
 
     def chain(self, role):
+        if role == "embed":
+            return []
         class P:
             name = "fake"
         return [("fake-" + role, P())]
@@ -60,13 +67,31 @@ class ScenarioLLM:
         await asyncio.sleep(0.05)  # имитация сетевой задержки без флаков тайминга
         if role == "vision":
             return "красная кружка с паром и надпись: «ЗАВТРА ЭКЗАМЕН ПО ФИЗИКЕ»"
+        sys_p = messages[0]["content"] if messages and isinstance(messages[0].get("content"), str) else ""
         p = messages[-1]["content"] if isinstance(messages[-1]["content"], str) else ""
         if role == "smart":
+            if "[BG_THOUGHT]" in sys_p or "[BG_THOUGHT]" in p:
+                self._bg_n += 1
+                return json.dumps({
+                    "thought": f"Наблюдаю за тихой комнатой и сверяю заметки номер {self._bg_n}.",
+                    "salience": 0.55, "share_worthy": False, "workspace_note": "", "goal_hint": "",
+                }, ensure_ascii=False)
+            if "[GOAL_REVIEW]" in sys_p or "[GOAL_REVIEW]" in p:
+                return json.dumps({"add": [], "update": [], "focus_project": ""}, ensure_ascii=False)
+            if "[CONSOLIDATE]" in sys_p or "[CONSOLIDATE]" in p:
+                return json.dumps({
+                    "episode": "Спокойный день: разобралась с мыслями и запомнила важные детали.",
+                    "beliefs_add": [], "beliefs_update": [], "goal_seeds": [],
+                }, ensure_ascii=False)
+            if "[MC_PLAN]" in sys_p or "[MC_PLAN]" in p:
+                return json.dumps({"done": True, "abort": False, "summary": "готово", "skill": "", "params": {}, "expected": "", "lesson": ""}, ensure_ascii=False)
             if "КРИТЕРИЙ" in p:
                 return json.dumps({"ok": self.good, "score": 5 if self.good else 1, "why": "ок" if self.good else "плохо"})
             if "ИЗВЕСТНЫЕ ФАКТЫ" in p:
                 loops = [{"text": "экзамен по физике", "when": "2026-11-13", "ask": "как сдал"}] if "экзамен" in p and self.good else []
                 return json.dumps({"summary": "поговорили", "facts": [], "loops": loops, "people": {}}, ensure_ascii=False)
+            if "дневник" in p:
+                return "Сегодня был тихий и спокойный день, много думала о своих делах."
             return "{}"
         sysp = messages[0]["content"]
         if "Пришло время сделать" in sysp:
@@ -134,6 +159,16 @@ async def main():
             return await super().chat(role, messages, **kw)
     r = await Runner(llm_factory=lambda st, cl: Plain(st, cl, True), reply_timeout=30, seed=1).run(next(s for s in scs if s["id"] == "story"))
     check(r["ok"] and Plain.n >= 1, "модель ответила не JSON — переспросили, откровение отмечено")
+
+    # 4 новых когнитивных сценария присутствуют и прошли, а Runner.always ловит утечку когнитивных JSON-ключей
+    cog_ids = {"goal_continuity", "metacog_honesty", "thought_vs_reality", "learned_belief"}
+    res_map = {x["id"]: x for x in results}
+    check(all(cid in res_map and res_map[cid]["ok"] for cid in cog_ids),
+          "все 4 когнитивных сценария (goal_continuity, metacog_honesty, thought_vs_reality, learned_belief) прошли")
+    for leak_key in ('"workspace"', '"prediction_error"', '"confidence"', '"goal_id"'):
+        fake_plat = type("P", (), {"sent": [{"text": f"привет, {leak_key}: 1"}]})()
+        alw = Runner.always(fake_plat, ['{"decision":"reply","messages":[{"text":"x"}]}'])
+        check(not alw[0][0], f"Runner.always() ловит утечку {leak_key}")
 
     print(f"\n{sum(ok)}/{len(ok)} проверок пройдено")
     return all(ok)

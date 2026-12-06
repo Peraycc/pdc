@@ -9,6 +9,7 @@
 import asyncio
 import json
 import logging
+import math
 import random
 import re
 from dataclasses import dataclass, field
@@ -48,6 +49,9 @@ class Reply:
     refs: dict = field(default_factory=dict)        # метка → id сообщения на платформе
     max_parts: int = 4
     answered_user: bool = False                     # speak(): в переписке были его неотвеченные — это был ответ ему
+    confidence: float | None = None
+    uncertainty: str = ""
+    expectation: str = ""
 
 
 TEXT_RE = re.compile(r'"text"\s*:\s*"((?:[^"\\]|\\.)*)"')
@@ -83,8 +87,20 @@ def parse_reply(raw):
         decision = "react" if data.get("reaction") else "silent"
     later = data.get("later") if isinstance(data.get("later"), dict) else {}
     actions = [a for a in data.get("actions") or [] if isinstance(a, dict) and a.get("type")]
+    raw_conf = data.get("confidence")
+    conf = None
+    if raw_conf is not None and not isinstance(raw_conf, bool) and raw_conf != "":
+        try:
+            c = float(raw_conf)
+            if math.isfinite(c):
+                conf = max(0.0, min(1.0, c))
+        except (TypeError, ValueError):
+            conf = None
+    uncertainty = " ".join(str(data.get("uncertainty") or "").split()).strip()[:240]
+    expectation = " ".join(str(data.get("expectation") or "").split()).strip()[:240]
     return Reply(thought=str(data.get("thought") or ""), decision=decision, messages=msgs,
-                 reaction=str(data.get("reaction") or "").strip(), later=later, actions=actions)
+                 reaction=str(data.get("reaction") or "").strip(), later=later, actions=actions,
+                 confidence=conf, uncertainty=uncertainty, expectation=expectation)
 
 
 class Mind:
@@ -106,6 +122,8 @@ class Mind:
         self.senses = None                  # зрение и слух (senses.Senses), ставит app.py
         self.chess = None                   # шахматы на Lichess (chess.Chess), ставит app.py
         self.tricky = None                  # Tricky Towers (tricky.TrickyTowers), ставит app.py
+        self.cognition = None               # когнитивная архитектура (cognition.CognitiveEngine), ставит app.py
+        self.shown_thoughts = {}            # разговор → id фоновых мыслей, показанных в рабочей памяти
         self.sensing = {}                   # разговор → задачи «рассматривает/слушает вложение»
         self.listen_for = {}                # разговор → сколько секунд слушать голосовое
 
@@ -451,6 +469,18 @@ class Mind:
 
         (self.careful.add if urgent else self.careful.discard)(cid)
         last_user = self.last_user_id(cid)
+        if self.cognition and getattr(self.cognition, "metacog", None):
+            try:
+                prev_ans = st.get("answered_id", 0)
+                fresh_rows = self.store.all(
+                    "SELECT content FROM messages WHERE conv_id=? AND role='user' AND id>? ORDER BY id",
+                    cid, prev_ans,
+                )
+                user_texts = [r["content"] for r in fresh_rows if r.get("content")]
+                if user_texts:
+                    self.cognition.metacog.evaluate_turn_outcome(iid, cid, user_texts, self.now())
+            except Exception:
+                log.exception("метакогниция: ошибка оценки исхода хода")
         history = self.recent(cid)
         rep = await self.think(cid, history, situation)
         st = self.conv_state(cid)
@@ -479,6 +509,11 @@ class Mind:
         if result == "sent" and self.shown.get(cid):  # что было у неё перед глазами в разговоре — уже не новость
             self.store.run(f"UPDATE events SET told=2 WHERE told=0 AND id IN ({','.join('?' * len(self.shown[cid]))})",
                            *self.shown[cid])
+        if result == "sent" and self.cognition and self.shown_thoughts.get(cid):
+            try:
+                self.cognition.mark_thoughts_seen(iid, self.shown_thoughts[cid])
+            except Exception:
+                log.exception("не удалось отметить показанные мысли")
         if result == "failed":  # платформа не приняла ни одного сообщения — ответит ещё раз позже
             n = self.conv_state(cid).get("retry_n", 0)
             self.patch_conv(cid, answered_id=prev_answered, retry_n=n + 1,
@@ -506,6 +541,11 @@ class Mind:
                                     check_reason=None, check_mode=None)
                 if result == "sent" and self.sim:
                     self.sim.begin_chat(self.ident.conv(cid)["instance_id"], self.now(), minutes=random.uniform(3, 6))
+                if result == "sent" and self.cognition and self.shown_thoughts.get(cid):
+                    try:
+                        self.cognition.mark_thoughts_seen(self.ident.conv(cid)["instance_id"], self.shown_thoughts[cid])
+                    except Exception:
+                        log.exception("не удалось отметить показанные мысли")
             return rep
 
     # ---------- размышление ----------
@@ -544,7 +584,16 @@ class Mind:
         react_chance = float(self.char.get("react_chance", 0) or 0)
         if conv["kind"] == "dm" and situation is None and random.random() < react_chance:
             hint += " И в этот раз поставь реакцию на его сообщение, если она хоть немного к месту."
-        msgs = [{"role": "system", "content": self.system_prompt(conv, history, situation, hint)}]
+        q_vec = None
+        if self.recall and callable(getattr(self.recall, "embed_query", None)):
+            try:
+                q_str = self.recent_query(history)
+                if q_str:
+                    q_vec = await self.recall.embed_query(q_str)
+            except Exception:
+                log.exception("embed_query не удался")
+                q_vec = None
+        msgs = [{"role": "system", "content": self.system_prompt(conv, history, situation, hint, q_vec=q_vec)}]
         # метки [м1]… у последних сообщений собеседника — чтобы можно было ответить на конкретное
         marked = [m for m in history if m["role"] == "user" and m["ext_id"]][-8:]
         refs, labels = {}, {}
@@ -580,7 +629,7 @@ class Mind:
             msgs.append({"role": "user", "content": "(служебно: собеседник пока молчит — действуй по блоку «СЕЙЧАС»)"
                          if situation else "(собеседник открыл чат)"})
         try:
-            raw = await self.llm.chat("chat", msgs, max_tokens=900, json_mode=True)
+            raw = await self.llm.chat("chat", msgs, max_tokens=1100, json_mode=True)
         except Exception as e:
             log.warning("модель не ответила: %s", str(e)[:300])
             return None
@@ -588,7 +637,7 @@ class Mind:
             log.warning("модель ответила не JSON — прошу ещё раз: %r", (raw or "")[:150])
             try:
                 raw2 = await self.llm.chat("chat", msgs + [{"role": "assistant", "content": (raw or "")[:2000]},
-                                                          {"role": "user", "content": prompts.JSON_AGAIN}], max_tokens=900, json_mode=True)
+                                                          {"role": "user", "content": prompts.JSON_AGAIN}], max_tokens=1100, json_mode=True)
                 if parse_json(raw2) is not None:
                     raw = raw2
             except Exception as e:
@@ -602,7 +651,7 @@ class Mind:
             retry = [dict(msgs[0], content=msgs[0]["content"] + prompts.FAKE_LINK.format(
                 draft=" / ".join(t for t, _ in rep.messages)[:600]))] + msgs[1:]
             try:
-                rep2 = parse_reply(await self.llm.chat("chat", retry, max_tokens=900, json_mode=True))
+                rep2 = parse_reply(await self.llm.chat("chat", retry, max_tokens=1100, json_mode=True))
                 if rep2.decision != "reply" or rep2.messages:
                     rep = rep2
             except Exception as e:
@@ -611,6 +660,11 @@ class Mind:
             rep = await self.unrepeat(cid, msgs, rep)
         rep.refs, rep.max_parts = refs, max_parts
         self.last_thought[cid] = rep.thought
+        if self.cognition and getattr(self.cognition, "metacog", None):
+            try:
+                self.cognition.metacog.record_dialogue_thought(conv["instance_id"], cid, rep, self.now())
+            except Exception:
+                log.exception("метакогниция: ошибка записи мысли диалога")
         log.info("решение (%s → %s)%s", tag, rep.decision, f": {rep.thought}" if rep.thought else "")
         await self.show_thought(cid, rep)
         return rep
@@ -646,7 +700,7 @@ class Mind:
             issues="\n".join(f"- {x}" for x in issues[:6]),
             draft=" / ".join(t for t, _ in rep.messages)[:600]))] + msgs[1:]
         try:
-            raw = await self.llm.chat("chat", retry, max_tokens=900, json_mode=True)
+            raw = await self.llm.chat("chat", retry, max_tokens=1100, json_mode=True)
         except Exception as e:
             log.warning("перегенерация не удалась: %s", str(e)[:200])
             raw = None
@@ -772,13 +826,13 @@ class Mind:
         texts += [m["content"] for m in history if m["role"] == "assistant"][-1:]
         return " ".join(texts)[-600:]
 
-    def memory_blocks(self, iid, cid, uid, query, history):
+    def memory_blocks(self, iid, cid, uid, query, history, q_vec=None):
         """Память о нём для промпта: важное + по теме + свежее; его дела; общее; что ты о себе говорила; вспомнилось."""
         out = []
         now = self.now()
         if self.recall:
-            facts = self.recall.facts(iid, uid, query, limit=30)
-            selfs = self.recall.facts(iid, None, query, limit=12, kinds=["self"], core_min=6)
+            facts = self.recall.facts(iid, uid, query, limit=30, q_vec=q_vec)
+            selfs = self.recall.facts(iid, None, query, limit=12, kinds=["self"], core_min=6, q_vec=q_vec)
         else:
             facts = self.store.all("SELECT * FROM facts WHERE instance_id=? AND about=? AND replaced_by IS NULL "
                                    "ORDER BY id DESC LIMIT 40", iid, uid)
@@ -811,21 +865,22 @@ class Mind:
             out.append("Его дела, о которых ты помнишь:\n" + "\n".join(rows))
         if self.recall and query:
             first = min((m["ts"] for m in history), default=now)
-            old = self.recall.old_messages(cid, query, first, limit=3)
+            old = self.recall.old_messages(cid, query, first, limit=3, q_vec=q_vec)
             if old:
                 out.append("Вспомнилось из ваших прошлых разговоров (к теме):\n" + "\n".join(
                     f"- [{self.clock.local(m['ts']):%d.%m}] {'ты' if m['role'] == 'assistant' else 'он'}: {m['content'][:200]}"
                     for m in sorted(old, key=lambda m: m["id"])))
-            evs = self.recall.old_events(iid, query, now - 2 * 86400, limit=3)
+            evs = self.recall.old_events(iid, query, now - 2 * 86400, limit=3, q_vec=q_vec)
             if evs:
                 out.append("Вспомнилось из твоей жизни (к теме, это было):\n" + "\n".join(
                     f"- [{self.clock.local(e['ts']):%d.%m}] {e['text']}" for e in sorted(evs, key=lambda e: e["ts"])))
         return out
 
-    def system_prompt(self, conv, history, situation, hint):
+    def system_prompt(self, conv, history, situation, hint, q_vec=None):
         cid, iid = conv["id"], conv["instance_id"]
         st = self.conv_state(cid)
         bond = self.bond(conv)
+        query = self.recent_query(history)
         parts = [self.char.describe(), prompts.RULES.format(name=self.char.name)]
         stage = self.char.stage(bond)
         if stage:
@@ -840,8 +895,7 @@ class Mind:
                 "SELECT text FROM people WHERE instance_id=? AND user_id=? AND text!=''", iid, conv["user_id"])]
             if people:
                 parts.append("Твоё впечатление о собеседнике: " + " ".join(people))
-            query = self.recent_query(history)
-            parts += self.memory_blocks(iid, cid, conv["user_id"], query, history)
+            parts += self.memory_blocks(iid, cid, conv["user_id"], query, history, q_vec=q_vec)
             if rel.get("nickname"):
                 parts.append(f"Он дал тебе имя: «{rel['nickname']}». Тебе оно нравится — это твоё имя для него; "
                              "иногда откликаешься на него.")
@@ -864,10 +918,9 @@ class Mind:
                     lines.append(f"- {self.ident.name(uid)}: {p['text']}")
             if lines:
                 parts.append("Кто есть кто в этом чате (твоё впечатление):\n" + "\n".join(lines))
-            query = self.recent_query(history)
             facts = []
             for uid in speakers:
-                facts += [(self.ident.name(uid), f) for f in self.recall.facts(iid, uid, query, limit=8)] if self.recall else []
+                facts += [(self.ident.name(uid), f) for f in self.recall.facts(iid, uid, query, limit=8, q_vec=q_vec)] if self.recall else []
             facts += [("", f) for f in self.store.all(
                 "SELECT text FROM facts WHERE instance_id=? AND source=? AND about IS NULL AND kind!='self' AND "
                 "replaced_by IS NULL ORDER BY id DESC LIMIT 15", iid, f"conv:{cid}")]
@@ -901,6 +954,71 @@ class Mind:
         life = self.life_lines(conv)
         if life:
             parts.append(prompts.LIFE.format(lines="\n".join(f"- {x}" for x in life)))
+        self.shown_thoughts[cid] = []
+        if self.cognition:
+            now = self.now()
+            ws = getattr(self.cognition, "workspace", None)
+            if ws is not None:
+                try:
+                    ws_block = ws.render_prompt(iid, now=now)
+                    if ws_block:
+                        parts.append(ws_block)
+                        header_len = len(ws_block.splitlines()[0]) if ws_block else 0
+                        top_ws = ws.top(iid, limit=6, max_chars=max(0, 700 - header_len - 1), now=now)
+                        cand_tids = []
+                        for it in top_ws:
+                            key = str(it.get("key") or "")
+                            if it.get("slot") == "thought" and key.startswith("bg:"):
+                                try:
+                                    cand_tids.append(int(key[3:]))
+                                except ValueError:
+                                    pass
+                        if cand_tids:
+                            marks = ",".join("?" * len(cand_tids))
+                            unshared = self.store.all(
+                                f"SELECT id FROM thoughts WHERE instance_id=? AND kind='bg' AND shared=0 AND id IN ({marks})",
+                                iid, *cand_tids,
+                            )
+                            self.shown_thoughts[cid] = [r["id"] for r in unshared]
+                except Exception:
+                    log.exception("ошибка рендера GlobalWorkspace")
+            try:
+                bel_rows = []
+                if self.recall and callable(getattr(self.recall, "beliefs", None)) and query:
+                    bel_rows = self.recall.beliefs(iid, query, limit=6, q_vec=q_vec)
+                bel_store = getattr(self.cognition, "beliefs", None)
+                if bel_store is not None:
+                    top_rows = bel_store.top_for(iid, limit=6)
+                    seen_b = {b["id"] for b in bel_rows}
+                    for b in top_rows:
+                        if b["id"] not in seen_b and len(bel_rows) < 6:
+                            seen_b.add(b["id"])
+                            bel_rows.append(b)
+                if bel_rows:
+                    bel_header = "Твои усвоенные уроки и наблюдения (учитывай на деле, не цитируй в лоб):"
+                    bel_lines, used_ids = [], []
+                    used_len = len(bel_header)
+                    for b in bel_rows:
+                        rule = str(b.get("rule") or "").strip()
+                        if not rule:
+                            continue
+                        dom = str(b.get("domain") or "general").strip()
+                        line = f"- [{dom}] {rule}"
+                        if used_len + 1 + len(line) > 450:
+                            avail = 450 - used_len - 1 - len(f"- [{dom}] ")
+                            if not bel_lines and avail >= 16:
+                                bel_lines.append(f"- [{dom}] {rule[:avail - 1].rstrip()}…")
+                                used_ids.append(b["id"])
+                            break
+                        bel_lines.append(line)
+                        used_len += 1 + len(line)
+                        used_ids.append(b["id"])
+                    if bel_lines:
+                        parts.append((bel_header + "\n" + "\n".join(bel_lines))[:450])
+                        if bel_store is not None and callable(getattr(bel_store, "touch_used", None)):
+                            bel_store.touch_used(iid, used_ids, now=now)
+            except Exception:
+                log.exception("ошибка подбора убеждений для промпта")
         chat = self.target_chat(cid)
         if chat:
             parts.append(prompts.PLATFORM.get(chat["platform"], ""))
@@ -1023,6 +1141,56 @@ class Mind:
                 search_q = str(a.get("query") or text).strip()[:120] or None
             elif kind == "mc" and "minecraft" in self.platforms:
                 self.spawn(self.platforms["minecraft"].exec_action(a))
+            elif kind == "mc_goal" and self.cognition and getattr(self.cognition, "mc_planner", None):
+                goal_text = str(a.get("goal") or a.get("title") or text).strip()[:240]
+                mc_plat = self.platforms.get("minecraft")
+                if (
+                    goal_text
+                    and mc_plat is not None
+                    and getattr(mc_plat, "in_world", False)
+                    and (not callable(getattr(mc_plat, "can_deliver", None)) or mc_plat.can_deliver())
+                    and not getattr(mc_plat, "_handling_event", False)
+                ):
+                    self.spawn(self.cognition.mc_planner.run_goal(cid, iid, goal_text))
+                    log.info("mc_goal запущен: %s", goal_text)
+            elif kind == "goal" and self.cognition and getattr(self.cognition, "goals", None):
+                op = str(a.get("op") or "add").strip().lower()
+                gm = self.cognition.goals
+                title = str(a.get("title") or text).strip()
+                try:
+                    if op == "add" and title:
+                        gid = gm.add(
+                            iid,
+                            title=title,
+                            domain=str(a.get("domain") or "life"),
+                            why=str(a.get("why") or ""),
+                            priority=a.get("priority", 2),
+                            bias_act=str(a.get("bias_act") or ""),
+                            bias_project=str(a.get("bias_project") or ""),
+                            steps=a.get("steps") if isinstance(a.get("steps"), list) else None,
+                            now=self.now(),
+                        )
+                        log.info("цель #%s добавлена: %s", gid, title)
+                    elif op in ("done", "pause", "paused", "abandoned", "active"):
+                        gid = None
+                        raw_id = a.get("id") if a.get("id") is not None else a.get("goal_id")
+                        if raw_id is not None:
+                            try:
+                                gid = int(str(raw_id).strip().lstrip("#"))
+                            except (TypeError, ValueError):
+                                gid = None
+                        if gid is None and title:
+                            low_t = title.lower()
+                            for g in gm.list_all(iid, limit=30):
+                                if g["title"].lower() == low_t or low_t in g["title"].lower():
+                                    gid = g["id"]
+                                    break
+                        if gid is not None:
+                            status = "paused" if op == "pause" else op
+                            gm.set_status(iid, gid, status, progress=a.get("progress"), now=self.now())
+                            log.info("цель #%s → %s", gid, status)
+                except Exception:
+                    log.exception("действие goal не выполнилось")
             elif kind == "tricky" and self.tricky and self.tricky.online:
                 self.spawn(self.tricky.exec_action(a))
         if rep.reaction and rep.decision in ("reply", "react") and react_to:

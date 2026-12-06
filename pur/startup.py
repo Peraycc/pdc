@@ -10,10 +10,18 @@ import logging
 import time
 
 from . import config
+from .cognition.contracts import is_agi_enabled
 
 log = logging.getLogger("start")
 OK, WARN, BAD = "ok", "warn", "bad"
 MARK = {OK: "✓", WARN: "⚠", BAD: "✗"}
+_TOGGLE_LABELS = (
+    ("agi.bg_thoughts", "мысли"),
+    ("agi.goals", "цели"),
+    ("agi.embeddings", "векторы"),
+    ("agi.metacog", "метакогниция"),
+    ("agi.mc_autonomy", "mc"),
+)
 
 
 def platform_ready(p):
@@ -150,6 +158,27 @@ async def check(mind, panel=None, tunnel=None, started=None, platform_wait=40):
                 except Exception:
                     pass
                 add(OK if w.fetched else WARN, "погода", "Open-Meteo" if w.fetched else "Open-Meteo не ответил — климат месяца")
+    # разум и гибридная память
+    rec = getattr(mind, "recall", None)
+    if rec is not None and callable(getattr(rec, "diagnostics", None)):
+        try:
+            diag = rec.diagnostics(mind.owner_instance() or 0)
+            lex = "FTS5" if diag.get("fts_enabled") else "LIKE"
+            emb_m = diag.get("embed_model") or ""
+            rec_txt = f"{lex} + {emb_m}" if emb_m else lex
+        except Exception:
+            rec_txt = "FTS5"
+    else:
+        rec_txt = "нет"
+    cog = getattr(mind, "cognition", None)
+    if cog is None:
+        add(WARN, "Разум", f"выключен · память: {rec_txt}")
+    elif not is_agi_enabled(mind.store):
+        add(WARN, "Разум", f"выключен (AGI_ENABLED=0) · память: {rec_txt}")
+    else:
+        active = [lbl for key, lbl in _TOGGLE_LABELS if is_agi_enabled(mind.store, key)]
+        t_str = ", ".join(active) if active else "все модули выкл"
+        add(OK if active else WARN, "Разум", f"{t_str} · память: {rec_txt}")
 
     took = time.time() - started
     counts = {k: sum(1 for x in items if x["status"] == k) for k in (OK, WARN, BAD)}
