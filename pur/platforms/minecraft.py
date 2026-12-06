@@ -34,6 +34,7 @@ EVENT_COOLDOWNS = {
     "low_hp": 45.0,
     "task_done": 8.0,
     "task_failed": 8.0,
+    "station_inspected": 5.0,
 }
 IMPORTANT_EVENTS = {"death", "low_hp", "task_done", "task_failed"}
 
@@ -99,6 +100,9 @@ class MinecraftPlatform(Platform):
         self.last_events = []
         self._event_cd = {}
         self._handling_event = False
+        self.pending_skills: dict[str, asyncio.Future] = {}
+        self.active_skill: dict | None = None
+        self._abort_callbacks: list = []
         self._proc = None
         self._sup_task = None
         self._stop = asyncio.Event()
@@ -153,6 +157,8 @@ class MinecraftPlatform(Platform):
             await self._runner.cleanup()
             self._runner = None
         self.in_world = False
+        self._fail_pending_skills("cancelled", "мост Minecraft остановлен")
+        self._notify_abort("disconnect")
 
     async def _supervise_node(self, entry):
         node = shutil.which("node")
@@ -195,15 +201,77 @@ class MinecraftPlatform(Platform):
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 30)
 
-    async def _handle_status(self, request):
-        return web.json_response({
+    def add_abort_callback(self, cb):
+        if callable(cb) and cb not in self._abort_callbacks:
+            self._abort_callbacks.append(cb)
+
+    def _notify_abort(self, reason: str = "owner_stop"):
+        for cb in list(self._abort_callbacks):
+            try:
+                cb(reason)
+            except Exception:
+                log.exception("Minecraft: ошибка в abort callback (%s)", reason)
+        cog = getattr(self.mind, "cognition", None) if self.mind is not None else None
+        planner = getattr(cog, "mc_planner", None) if cog is not None else None
+        if planner is not None and hasattr(planner, "abort"):
+            try:
+                planner.abort(reason)
+            except Exception:
+                log.exception("Minecraft: ошибка при abort планировщика (%s)", reason)
+
+    def _fail_pending_skills(self, status: str = "cancelled", summary: str = "навык прерван"):
+        for sid, fut in list(self.pending_skills.items()):
+            self.pending_skills.pop(sid, None)
+            if not fut.done():
+                fut.set_result({
+                    "id": sid,
+                    "ok": False,
+                    "status": status,
+                    "summary": summary,
+                    "obs": dict(self.state or {}),
+                })
+        self.active_skill = None
+
+    def log_milestone(self, text: str, significance: int = 1) -> bool:
+        clean = str(text or "").strip()
+        if not clean or not self.mind or not getattr(self.mind, "store", None):
+            return False
+        iid = self.mind.owner_instance()
+        if not iid:
+            return False
+        try:
+            self.mind.store.run(
+                "INSERT INTO events(instance_id, ts, kind, text, significance, source, told) VALUES(?,?,?,?,?,?,1)",
+                iid, self._now(), "minecraft", clean[:300], max(1, min(3, int(significance))), "minecraft",
+            )
+            return True
+        except Exception:
+            log.exception("Minecraft: не удалось записать веху в events")
+            return False
+
+    def status_dict(self) -> dict:
+        cog = getattr(self.mind, "cognition", None) if self.mind is not None else None
+        planner = getattr(cog, "mc_planner", None) if cog is not None else None
+        active_plan = None
+        if planner is not None and hasattr(planner, "active_state"):
+            try:
+                active_plan = planner.active_state()
+            except Exception:
+                active_plan = None
+        st = self.state if isinstance(self.state, dict) else {}
+        return {
             "in_world": self.in_world,
             "world": self.world_name,
             "bot": self.bot_name,
             "connected": self.ws is not None and not self.ws.closed,
-            "state": self.state,
+            "state": st,
+            "active_skill": self.active_skill or st.get("active_skill"),
+            "active_plan": active_plan,
             "events": self.last_events[-5:],
-        })
+        }
+
+    async def _handle_status(self, request):
+        return web.json_response(self.status_dict())
 
     async def _handle_ws(self, request):
         if self.token:
@@ -235,6 +303,8 @@ class MinecraftPlatform(Platform):
                 self.ws = None
                 self.in_world = False
                 self.state = {}
+                self._fail_pending_skills("cancelled", "соединение с Minecraft потеряно")
+                self._notify_abort("disconnect")
             log.info("Minecraft-клиент отключился от моста")
         return ws
 
@@ -273,6 +343,11 @@ class MinecraftPlatform(Platform):
             task = str(d.get("task") or d.get("cmd") or "задача").strip()
             reason = str(d.get("reason") or "не вышло").strip()
             return f"задача не удалась ({task}): {reason}"
+        if kind == "owner_stop":
+            return "хозяин остановил выполнение"
+        if kind == "station_inspected":
+            station = str(d.get("station") or "станцию").strip()
+            return f"осмотрела {station}" + (f" на {pos_str}" if pos_str else "")
         return f"событие {kind}" + (f" {pos_str}" if pos_str else "")
 
     def _owner_mc_conv(self):
@@ -306,7 +381,11 @@ class MinecraftPlatform(Platform):
         except Exception:
             log.exception("Minecraft: ошибка при реакции на событие")
         finally:
-            self._handling_event = False
+            try:
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            finally:
+                self._handling_event = False
 
     async def _on_event(self, d: dict):
         kind = str(d.get("kind") or "").strip().lower()
@@ -317,6 +396,20 @@ class MinecraftPlatform(Platform):
         if "world" in d and d.get("world"):
             self.world_name = str(d["world"])
         now = self._now()
+
+        # Немедленные сигналы прерывания плана никогда не блокируются кулдауном событий
+        if kind == "owner_stop":
+            summary = self._format_event(d)
+            self.last_events.append({"kind": kind, "summary": summary, "ts": now})
+            if len(self.last_events) > 20:
+                self.last_events = self.last_events[-20:]
+            self._fail_pending_skills("cancelled", summary)
+            self._notify_abort("owner_stop")
+            return
+        if kind == "death":
+            self._fail_pending_skills("cancelled", "персонаж погиб")
+            self._notify_abort("death")
+
         cd = EVENT_COOLDOWNS.get(kind, 20.0)
         prev = self._event_cd.get(kind)
         if prev is not None and (now - prev) < cd:
@@ -341,9 +434,30 @@ class MinecraftPlatform(Platform):
         if cid and not self._handling_event:
             self.mind.spawn(self._speak_event(cid, summary))
 
+    async def _on_skill_result(self, d: dict):
+        sid = str(d.get("id") or "")
+        obs = d.get("obs") if isinstance(d.get("obs"), dict) else {}
+        if obs and any(k in obs for k in ("pos", "hp", "health", "food")):
+            merged = dict(self.state or {})
+            merged.update(obs)
+            self.state = merged
+        res = {
+            "id": sid,
+            "ok": bool(d.get("ok")),
+            "status": str(d.get("status") or ("done" if d.get("ok") else "failed")),
+            "summary": str(d.get("summary") or "")[:400],
+            "obs": obs,
+        }
+        fut = self.pending_skills.pop(sid, None)
+        if fut is not None and not fut.done():
+            fut.set_result(res)
+        if self.active_skill and self.active_skill.get("id") == sid:
+            self.active_skill = None
+
     async def _on_packet(self, d: dict):
         t = d.get("type")
         if t in ("hello", "world_state"):
+            was_in_world = self.in_world
             if d.get("bot"):
                 self.bot_name = str(d["bot"])
             self.in_world = bool(d.get("in_world"))
@@ -353,6 +467,12 @@ class MinecraftPlatform(Platform):
                 self.state = d["state"]
             elif not self.in_world:
                 self.state = {}
+            if was_in_world and not self.in_world:
+                self._fail_pending_skills("cancelled", "бот вышел из мира")
+                self._notify_abort("left_world")
+            return
+        if t == "skill_result":
+            await self._on_skill_result(d)
             return
         if t == "event":
             await self._on_event(d)
@@ -406,6 +526,100 @@ class MinecraftPlatform(Platform):
             last_id = uuid.uuid4().hex[:8]
             await self.ws.send_json({"type": "say", "text": part, "dm_to": dm_to, "id": last_id})
         return last_id
+
+    async def _send_cancel_packet(self, skill_id: str = "") -> bool:
+        if self.ws is None or self.ws.closed:
+            return False
+        try:
+            await self.ws.send_json({"type": "cancel", "id": str(skill_id or "")})
+            return True
+        except Exception:
+            return False
+
+    async def send_skill(self, name: str, params: dict | None = None, timeout: float = 25.0) -> dict:
+        if not self.can_deliver():
+            return {
+                "id": "",
+                "ok": False,
+                "status": "cancelled",
+                "summary": "бот сейчас не в мире Minecraft",
+                "obs": dict(self.state or {}),
+            }
+        skill_name = str(name or "").strip().lower()
+        skill_id = uuid.uuid4().hex[:10]
+        timeout_sec = max(0.05, min(120.0, float(timeout)))
+        timeout_ms = int(round(timeout_sec * 1000))
+        payload = {
+            "type": "skill",
+            "id": skill_id,
+            "name": skill_name,
+            "params": dict(params or {}),
+            "timeout_ms": timeout_ms,
+        }
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        self.pending_skills[skill_id] = fut
+        self.active_skill = {
+            "id": skill_id,
+            "name": skill_name,
+            "params": dict(params or {}),
+            "started_ts": self._now(),
+        }
+        try:
+            await self.ws.send_json(payload)
+        except Exception as e:
+            self.pending_skills.pop(skill_id, None)
+            if self.active_skill and self.active_skill.get("id") == skill_id:
+                self.active_skill = None
+            log.warning("Minecraft: не удалось отправить навык %s: %s", skill_name, e)
+            return {
+                "id": skill_id,
+                "ok": False,
+                "status": "cancelled",
+                "summary": f"ошибка отправки навыка: {e}",
+                "obs": dict(self.state or {}),
+            }
+        try:
+            return await asyncio.wait_for(fut, timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            await self._send_cancel_packet(skill_id)
+            return {
+                "id": skill_id,
+                "ok": False,
+                "status": "timeout",
+                "summary": f"таймаут навыка {skill_name}",
+                "obs": dict(self.state or {}),
+            }
+        except asyncio.CancelledError:
+            await self._send_cancel_packet(skill_id)
+            raise
+        finally:
+            self.pending_skills.pop(skill_id, None)
+            if self.active_skill and self.active_skill.get("id") == skill_id:
+                self.active_skill = None
+
+    async def cancel_skill(self, skill_id: str | None = None) -> bool:
+        target_id = str(skill_id or (self.active_skill["id"] if self.active_skill else ""))
+        sent = await self._send_cancel_packet(target_id)
+        cancelled_local = False
+        if skill_id:
+            fut = self.pending_skills.pop(skill_id, None)
+            if fut is not None and not fut.done():
+                fut.set_result({
+                    "id": skill_id,
+                    "ok": False,
+                    "status": "cancelled",
+                    "summary": "навык отменён",
+                    "obs": dict(self.state or {}),
+                })
+                cancelled_local = True
+            if self.active_skill and self.active_skill.get("id") == skill_id:
+                self.active_skill = None
+        else:
+            if self.pending_skills or self.active_skill:
+                cancelled_local = True
+            self._fail_pending_skills("cancelled", "навык отменён")
+        return bool(sent or cancelled_local)
 
     async def exec_action(self, action: dict) -> bool:
         if not self.can_deliver():

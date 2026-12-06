@@ -45,6 +45,9 @@ class TrickyTowers:
         self.last_seq = 0
         self.match_events = []
         self.match_logged = False
+        self.match_max_lead = 0.0
+        self.match_min_lead = 0.0
+        self.match_peak_pur_h = 0.0
         self.last_after_ts = 0.0
         self._task = None
         self._stop = asyncio.Event()
@@ -132,18 +135,24 @@ class TrickyTowers:
         except (TypeError, ValueError):
             return 0.0
 
+    def _reset_match_tracking(self):
+        self.match_events = []
+        self.match_max_lead = 0.0
+        self.match_min_lead = 0.0
+        self.match_peak_pur_h = 0.0
+
     async def _process(self, events):
         games = (self.state or {}).get("games") or []
         if not games:
             self.in_match = False
             self.match_logged = False
-            self.match_events = []
+            self._reset_match_tracking()
             return
 
         if not self.in_match:
             self.in_match = True
             self.match_logged = False
-            self.match_events = []
+            self._reset_match_tracking()
 
         won_from_ev = None
         for e in events:
@@ -157,7 +166,19 @@ class TrickyTowers:
                     self.match_events.append(lbl)
             elif et == "mode":
                 self.match_logged = False
-                self.match_events = []
+                self._reset_match_tracking()
+
+        pur_g, opp_g = self._players()
+        if pur_g is not None:
+            pur_h = self._height(pur_g)
+            if pur_h > self.match_peak_pur_h:
+                self.match_peak_pur_h = pur_h
+            if opp_g is not None:
+                lead = pur_h - self._height(opp_g)
+                if lead > self.match_max_lead:
+                    self.match_max_lead = lead
+                if lead < self.match_min_lead:
+                    self.match_min_lead = lead
 
         all_done = all(g.get("finished") for g in games)
         total_bricks = sum(int((g.get("data") or {}).get("bricksPlaced") or 0) for g in games)
@@ -184,6 +205,17 @@ class TrickyTowers:
 
         iid = self.mind.owner_instance()
         owner_id = self.mind.ident.owner_id()
+        lost_after_lead = bool(
+            opp_g is not None
+            and won_flag is False
+            and (self.match_max_lead >= 3.0 or (self.match_max_lead >= 2.0 and (self.match_peak_pur_h - pur_h) >= 4.0))
+        )
+        won_from_behind = bool(
+            opp_g is not None
+            and won_flag is True
+            and self.match_min_lead <= -3.0
+        )
+
         if iid:
             self.store.run(
                 "INSERT INTO events(instance_id, ts, kind, text, significance, source, told) VALUES(?,?,?,?,?,?,1)",
@@ -191,14 +223,41 @@ class TrickyTowers:
             )
             st = self.store.get_state("instances", iid)
             sc = dict(st.get("tricky_score") or {"her": 0, "his": 0})
+            modes = dict(st.get("tricky_modes") or {})
+            mode_key = mode_raw or "unknown"
+            ms = dict(modes.get(mode_key) or {"her": 0, "his": 0, "upsets_lost": 0, "upsets_won": 0})
             if opp_g is not None:
                 if won_flag:
                     sc["her"] = sc.get("her", 0) + 1
+                    ms["her"] = ms.get("her", 0) + 1
                 else:
                     sc["his"] = sc.get("his", 0) + 1
-                self.store.patch_state("instances", iid, tricky_score=sc)
+                    ms["his"] = ms.get("his", 0) + 1
+                if lost_after_lead:
+                    ms["upsets_lost"] = ms.get("upsets_lost", 0) + 1
+                if won_from_behind:
+                    ms["upsets_won"] = ms.get("upsets_won", 0) + 1
+                modes[mode_key] = ms
+                self.store.patch_state("instances", iid, tricky_score=sc, tricky_modes=modes)
             if owner_id:
                 self.mind.add_bond(iid, owner_id, 0.8, "tricky")
+            if self.mind.sim and opp_g is not None:
+                try:
+                    sim_st = self.mind.sim.get(iid)
+                    if lost_after_lead:
+                        dv, da = -0.12, 0.08
+                    elif won_from_behind:
+                        dv, da = 0.14, 0.08
+                    else:
+                        dv, da = (0.08 if won_flag else -0.06), 0.03
+                    sim_st["mood"]["v"] = max(-1.0, min(1.0, sim_st["mood"]["v"] + dv))
+                    sim_st["mood"]["a"] = max(0.0, min(1.0, sim_st["mood"]["a"] + da))
+                    self.mind.sim.save(iid, sim_st)
+                except Exception:
+                    log.exception("Tricky Towers: ошибка коррекции настроения sim")
+            self._record_cognition(
+                iid, owner_id, mode_ru, pur_h, opp_h, opp_g, won_flag, lost_after_lead, won_from_behind
+            )
         log.info("Tricky Towers: %s", summary)
 
         now = self.mind.now()
@@ -209,6 +268,70 @@ class TrickyTowers:
                 highlights = ", ".join(self.match_events[-4:]) if self.match_events else "без особых происшествий"
                 sit = prompts.TRICKY_AFTER.format(summary=summary, highlights=highlights)
                 self.mind.spawn(self.mind.speak(conv["id"], sit))
+
+    def _record_cognition(self, iid, owner_id, mode_ru, pur_h, opp_h, opp_g, won_flag, lost_after_lead, won_from_behind):
+        cog = getattr(self.mind, "cognition", None)
+        if cog is None or not iid or opp_g is None:
+            return
+        try:
+            metacog = getattr(cog, "metacog", None)
+            beliefs = getattr(cog, "beliefs", None)
+            now = self.mind.now()
+            collapsed = (self.match_peak_pur_h - pur_h) >= 4.0
+
+            if lost_after_lead:
+                expected_txt = (
+                    f"удержать преимущество в Tricky Towers ({mode_ru}, макс. перевес +{self.match_max_lead:.1f} м, "
+                    f"пик башни {self.match_peak_pur_h:.1f} м)"
+                )
+                actual_txt = f"проиграла после перевеса (финал {pur_h:.1f} м против {opp_h:.1f} м)"
+                lesson = (
+                    f"В Tricky Towers ({mode_ru}) при большом перевесе по высоте не рисковать устойчивостью башни "
+                    f"и укреплять основу раньше"
+                )
+                surprise = min(1.0, 0.6 + min(0.35, max(0.0, self.match_max_lead - 3.0) * 0.05))
+                if metacog is not None and hasattr(metacog, "record_error"):
+                    metacog.record_error(
+                        iid,
+                        "tricky",
+                        expected_txt,
+                        actual_txt,
+                        surprise=surprise,
+                        lesson_text=lesson,
+                        about_user_id=owner_id,
+                        now=now,
+                    )
+                elif beliefs is not None and hasattr(beliefs, "add_or_reinforce"):
+                    beliefs.add_or_reinforce(iid, "tricky", lesson, confidence=0.62, about_user_id=owner_id, now=now)
+            elif won_from_behind:
+                expected_txt = f"догонять из отставания в Tricky Towers ({mode_ru}, мин. разрыв {self.match_min_lead:.1f} м)"
+                actual_txt = f"вырвала победу с отставания (финал {pur_h:.1f} м против {opp_h:.1f} м)"
+                lesson = (
+                    f"В Tricky Towers ({mode_ru}) даже при сильном отставании спокойная устойчивая кладка "
+                    f"и вовремя применённые заклинания позволяют переломить матч"
+                )
+                surprise = min(1.0, 0.55 + min(0.35, max(0.0, -self.match_min_lead - 3.0) * 0.05))
+                if metacog is not None and hasattr(metacog, "record_error"):
+                    metacog.record_error(
+                        iid,
+                        "tricky",
+                        expected_txt,
+                        actual_txt,
+                        surprise=surprise,
+                        lesson_text=lesson,
+                        about_user_id=owner_id,
+                        now=now,
+                    )
+                elif beliefs is not None and hasattr(beliefs, "add_or_reinforce"):
+                    beliefs.add_or_reinforce(iid, "tricky", lesson, confidence=0.6, about_user_id=owner_id, now=now)
+            elif not won_flag and collapsed and beliefs is not None and hasattr(beliefs, "add_or_reinforce"):
+                lesson = (
+                    f"В Tricky Towers ({mode_ru}) резкий обвал башни с {self.match_peak_pur_h:.1f} м до {pur_h:.1f} м "
+                    f"стоит предотвращать более широким фундаментом"
+                )
+                beliefs.add_or_reinforce(iid, "tricky", lesson, confidence=0.58, about_user_id=owner_id, now=now)
+        except Exception:
+            log.exception("Tricky Towers: ошибка обновления когнитивных уроков")
 
     async def toast(self, text: str) -> bool:
         if not self.online or not text:
@@ -315,7 +438,9 @@ class TrickyTowers:
         bot = st.get("bot") or {}
         pur_g, opp_g = self._players()
         iid = self.mind.owner_instance()
-        sc = (self.store.get_state("instances", iid).get("tricky_score") if iid else None) or {"her": 0, "his": 0}
+        inst_st = self.store.get_state("instances", iid) if iid else {}
+        sc = inst_st.get("tricky_score") or {"her": 0, "his": 0}
+        modes = inst_st.get("tricky_modes") or {}
         mode_raw = (st.get("mode") or {}).get("type") or ""
         return {
             "online": self.online,
@@ -330,4 +455,5 @@ class TrickyTowers:
             "spells": bot.get("spells") or "auto",
             "note": bot.get("note") or "",
             "score": sc,
+            "modes": modes,
         }

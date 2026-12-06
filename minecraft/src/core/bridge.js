@@ -16,7 +16,9 @@ const EVENT_COOLDOWN_MS = {
   low_hp: 15000,
   task_done: 1500,
   task_failed: 1500,
-  chest_found: 8000
+  chest_found: 8000,
+  owner_stop: 0,
+  station_inspected: 2000
 }
 
 // Локальные команды управления движением/навыками/полигоном — выполняются сразу без LLM
@@ -64,6 +66,7 @@ class CoreBridge {
     this._reconnectTimer = null
     this._unsubChat = null
     this._unsubPurEvent = null
+    this._unsubSkillResult = null
     this._eventSentAt = new Map()
     this._everFailed = false
   }
@@ -117,6 +120,10 @@ class CoreBridge {
       this.sendEvent(ev)
     }
 
+    const onSkillResult = (res) => {
+      this.sendSkillResult(res)
+    }
+
     if (bus && typeof bus.on === 'function') {
       bus.on('chat', onChat)
       this._unsubChat = () => bus.removeListener('chat', onChat)
@@ -124,6 +131,9 @@ class CoreBridge {
     if (bot && typeof bot.on === 'function') {
       bot.on('pur_event', onPurEvent)
       this._unsubPurEvent = () => bot.removeListener('pur_event', onPurEvent)
+      bot.on('pur_skill_result', onSkillResult)
+      this._unsubSkillResult = () => bot.removeListener('pur_skill_result', onSkillResult)
+      bot.bridge = this
     }
     this.sendState()
   }
@@ -131,11 +141,17 @@ class CoreBridge {
   detachBot () {
     if (this._unsubChat) { this._unsubChat(); this._unsubChat = null }
     if (this._unsubPurEvent) { this._unsubPurEvent(); this._unsubPurEvent = null }
+    if (this._unsubSkillResult) { this._unsubSkillResult(); this._unsubSkillResult = null }
+    if (this.bot && this.bot.bridge === this) this.bot.bridge = null
     this.bot = null
     this.bus = null
     this.mods = null
     this.outQ = []
     this.sendState()
+  }
+
+  isConnected () {
+    return Boolean(this.connected || (this.ws && this.ws.readyState === 1))
   }
 
   connect () {
@@ -175,7 +191,12 @@ class CoreBridge {
       const was = this.connected
       this.connected = false
       this.ws = null
-      if (was) this.log('ядро', 'связь с ядром потеряна — жду')
+      if (was) {
+        this.log('ядро', 'связь с ядром потеряна — жду')
+        if (this.bot && typeof this.bot.emit === 'function') {
+          this.bot.emit('core_cancel', { type: 'cancel', reason: 'ws_closed' })
+        }
+      }
       this._scheduleReconnect()
     })
     ws.addEventListener('error', () => {
@@ -210,7 +231,7 @@ class CoreBridge {
     const customCd = this.cfg.core && typeof this.cfg.core.eventCooldownMs === 'number'
       ? this.cfg.core.eventCooldownMs
       : null
-    const cd = customCd != null ? customCd : (EVENT_COOLDOWN_MS[kind] ?? 3000)
+    const cd = kind === 'owner_stop' ? 0 : (customCd != null ? customCd : (EVENT_COOLDOWN_MS[kind] ?? 3000))
     const last = this._eventSentAt.get(kind) || 0
     if (cd > 0 && now - last < cd) return false
     this._eventSentAt.set(kind, now)
@@ -225,6 +246,24 @@ class CoreBridge {
     const pos = normalizePos(ev.pos)
     if (pos) payload.pos = pos
     return this.send(payload)
+  }
+
+  sendSkillResult (res) {
+    if (!res || typeof res !== 'object') return false
+    const payload = {
+      type: 'skill_result',
+      id: String(res.id || ''),
+      ok: !!res.ok,
+      status: String(res.status || (res.ok ? 'done' : 'failed')),
+      summary: String(res.summary || ''),
+      obs: (res.obs && typeof res.obs === 'object') ? res.obs : this.snapshot()
+    }
+    return this.send(payload)
+  }
+
+  _resolveSkillRpc () {
+    const m = this.mods && this.mods.get && this.mods.get('skill_rpc')
+    return (m && m.api) || (this.bot && this.bot.pur && this.bot.pur.skillRpc) || (this.bot && this.bot.skillRpc) || null
   }
 
   _resolveAgency () {
@@ -283,6 +322,7 @@ class CoreBridge {
 
     const nearby = []
     const threats = []
+    let minThreatDist = Infinity
     for (const [name, pl] of Object.entries(bot.players || {})) {
       if (name === bot.username || !pl || !pl.entity) continue
       const d = pl.entity.position.distanceTo(p)
@@ -292,6 +332,7 @@ class CoreBridge {
       if (!e || e === bot.entity || e.isValid === false || !e.position) continue
       const d = e.position.distanceTo(p)
       if (HOSTILE.has(e.name) && d <= 16) {
+        if (d < minThreatDist) minThreatDist = d
         threats.push(`${e.name} (${Math.round(d)}м)`)
         if (nearby.length < 6) nearby.push(`${e.name} (${Math.round(d)}м)`)
       } else if (PASSIVE.has(e.name) && d <= 16 && nearby.length < 6) {
@@ -319,12 +360,17 @@ class CoreBridge {
 
     const hp = Math.round(bot.health ?? 20)
     const food = Math.round(bot.food ?? 20)
+    const oxygen = Math.round(bot.oxygenLevel ?? 20)
     const pos = [Math.round(p.x), Math.round(p.y), Math.round(p.z)]
+    const skillRpc = this._resolveSkillRpc()
+    const activeSkill = (skillRpc && typeof skillRpc.activeSkill === 'function') ? skillRpc.activeSkill() : null
+    const threatDist = Number.isFinite(minThreatDist) ? Math.round(minThreatDist * 10) / 10 : null
 
     return {
       hp,
       health: hp,
       food,
+      oxygen,
       pos,
       dim: dimension,
       dimension,
@@ -333,10 +379,12 @@ class CoreBridge {
       weather,
       mode,
       task,
+      active_skill: activeSkill,
       activity,
       equipped,
       inventory,
       threats: threats.slice(0, 6),
+      threat_dist: threatDist,
       nearby,
       places,
       recoverableDeath
@@ -376,6 +424,44 @@ class CoreBridge {
       if (fn && this.bus) {
         const text = fn(msg)
         this.bus.emit('owner_message', { text, from: this.cfg.owner, fromCore: true })
+      }
+      return
+    }
+    if (msg.type === 'skill') {
+      this.log('ядро', 'навык → ' + String(msg.name || ''))
+      if (typeof this.bot.listenerCount === 'function' && this.bot.listenerCount('core_skill') > 0) {
+        this.bot.emit('core_skill', msg)
+        return
+      }
+      const skillRpc = this._resolveSkillRpc()
+      if (skillRpc && typeof skillRpc.handleSkill === 'function') {
+        skillRpc.handleSkill(msg)
+        return
+      }
+      this.sendSkillResult({
+        id: msg.id || '',
+        ok: false,
+        status: 'failed',
+        summary: 'модуль skill_rpc не загружен',
+        obs: this.snapshot()
+      })
+      return
+    }
+    if (msg.type === 'cancel') {
+      this.log('ядро', 'отмена навыка → ' + String(msg.id || 'all'))
+      if (typeof this.bot.listenerCount === 'function' && this.bot.listenerCount('core_cancel') > 0) {
+        this.bot.emit('core_cancel', msg)
+        return
+      }
+      const skillRpc = this._resolveSkillRpc()
+      if (skillRpc && typeof skillRpc.handleCancel === 'function') {
+        skillRpc.handleCancel(msg)
+        return
+      }
+      const agency = this._resolveAgency()
+      if (agency) {
+        if (msg.id && typeof agency.cancel === 'function') agency.cancel(msg.id)
+        else if (typeof agency.cancelAll === 'function') agency.cancelAll('core_cancel')
       }
     }
   }

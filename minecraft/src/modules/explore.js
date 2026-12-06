@@ -78,6 +78,13 @@ module.exports = {
       try { if (bot.currentWindow && bot.currentWindow !== bot.inventory) bot.closeWindow(bot.currentWindow) } catch (_) {}
     }
 
+    const isCoreConnected = () => {
+      const br = ctx.bridge || (bot && bot.bridge) || null
+      if (!br) return false
+      if (typeof br.isConnected === 'function') return br.isConnected()
+      return Boolean(br.connected || (br.ws && br.ws.readyState === 1))
+    }
+
     const say = (text) => {
       if (Date.now() < nextTalkAt) return
       nextTalkAt = Date.now() + rand(9000, 16000)
@@ -123,11 +130,13 @@ module.exports = {
       busy = false
       closeWin()
       if (bot.entity) { try { bot.setControlState('sneak', false) } catch (_) {} }
+      emitState()
       log('изучение', 'пауза шага — перехватила более важная задача')
     }
 
     const onAgencyBusy = (isBusy) => {
       if (isBusy) pauseStepForAgency()
+      else if (active) emitState()
     }
     bot.on('agency_busy', onAgencyBusy)
 
@@ -235,6 +244,7 @@ module.exports = {
         await waitMs(600, 1100)
         if (!alive()) return
         let msg = null
+        let stationMeta = null
         const live = bot.blockAt(pos, false)
         if (!live || !NAMES.has(live.name)) return // пока шли, блок могли сломать
         if (FURNACES.has(live.name)) {
@@ -244,6 +254,11 @@ module.exports = {
             const inp = f.inputItem()
             const fuel = f.fuelItem()
             const out = f.outputItem()
+            stationMeta = {
+              input: inp && inp.count > 0 ? { name: inp.name, count: inp.count } : null,
+              fuel: fuel && fuel.count > 0 ? { name: fuel.name, count: fuel.count } : null,
+              output: out && out.count > 0 ? { name: out.name, count: out.count } : null
+            }
             if (out && out.count > 0) msg = 'а ' + prep + ' что-то приготовилось (' + out.name.replace(/_/g, ' ') + ')'
             else if (inp && inp.count > 0) msg = prep + ' что-то готовит (' + inp.name.replace(/_/g, ' ') + ')'
             else if (fuel && fuel.count > 0) msg = prep + ' есть топливо, но пусто'
@@ -261,6 +276,9 @@ module.exports = {
               const dim = (bot.game && bot.game.dimension) || 'overworld'
               mem.recordChest(live.position || pos, dim, items.map(it => ({ name: it.name, count: it.count })))
             }
+            stationMeta = {
+              items: items.slice(0, 16).map(it => ({ name: it.name, count: it.count }))
+            }
             msg = items.length
               ? (items.length + ' ' + plural(items.length, 'предмет', 'предмета', 'предметов') + ' ' + prep)
               : 'пусто ' + prep
@@ -272,7 +290,19 @@ module.exports = {
           await waitMs(800, 1500)
         }
         if (!alive()) return
-        if (msg) say(msg)
+        if (msg) {
+          if (isCoreConnected()) {
+            bot.emit('pur_event', {
+              kind: 'station_inspected',
+              station: live.name,
+              pos: [Math.round(pos.x), Math.round(pos.y), Math.round(pos.z)],
+              summary: msg,
+              ...(stationMeta || {})
+            })
+          } else {
+            say(msg)
+          }
+        }
         await waitMs(500, 1200)
         if (!alive()) return
         head.aim(head.yaw + (Math.random() < 0.5 ? -1 : 1) * rand(0.6, 1.3), rand(-0.2, 0.4), 'calm')
@@ -296,6 +326,8 @@ module.exports = {
       const ru = RU.get(e.name)
       const who = ru ? ru[0] : e.name.replace(/_/g, ' ')
       const whom = ru ? ru[1] : ('на ' + e.name.replace(/_/g, ' '))
+      const gazeY = e.name === 'enderman' ? 0.8 : 1.4
+      const sneakGazeY = e.name === 'enderman' ? 0.8 : 1.2
       const myRun = runId
       const alive = () => active && runId === myRun && !!bot.entity && !agencyBusy()
       busy = true
@@ -306,7 +338,7 @@ module.exports = {
         await nav.goto(g, { timeoutMs: 25000 })
         if (!alive() || !e.isValid) return
         if (head.hold) head.hold(3)
-        head.lookAtPoint(e.position.offset(0, 1.4, 0), 'calm')
+        head.lookAtPoint(e.position.offset(0, gazeY, 0), 'calm')
         await sleep(rand(1200, 2400))
         if (!alive() || !e.isValid) return
         if (Math.random() < 0.5 && !m.hostile) {
@@ -325,19 +357,19 @@ module.exports = {
             await nav.goto(new GoalNear(x + 0.5, gr + 0.6, z + 0.5, 1.4), { timeoutMs: 15000 })
             if (!alive() || !e.isValid) return
             if (head.hold) head.hold(1.5)
-            head.lookAtPoint(e.position.offset(0, 1.4, 0), 'calm')
+            head.lookAtPoint(e.position.offset(0, gazeY, 0), 'calm')
             await sleep(rand(500, 1000))
           }
         } else if (Math.random() < 0.4) {
           // присед: постоять вприседе рядом (крипер/враждебный — не вплотную)
           bot.setControlState('sneak', true)
           if (head.hold) head.hold(4.5)
-          head.lookAtPoint(e.position.offset(0, 1.2, 0), 'calm')
+          head.lookAtPoint(e.position.offset(0, sneakGazeY, 0), 'calm')
           await sleep(rand(2000, 4000))
           bot.setControlState('sneak', false)
         } else {
           if (head.hold) head.hold(2.5)
-          head.lookAtPoint(e.position.offset(0, 1.4, 0), 'calm')
+          head.lookAtPoint(e.position.offset(0, gazeY, 0), 'calm')
           await sleep(rand(1000, 2000))
         }
         if (alive()) say(who + ' тут ходит, наблюдаю')

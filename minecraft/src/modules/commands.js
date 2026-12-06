@@ -543,12 +543,14 @@ module.exports = {
         case 'cancel': {
           cancelAllActive('хозяин отменил')
           if (agency && typeof agency.setMode === 'function') agency.setMode('free')
+          bot.emit('pur_event', { kind: 'owner_stop', reason: 'cancel', summary: 'хозяин отменил задачу' })
           say('ладно, отменяю')
           return { ok: true }
         }
         case 'nav_stop': {
           cancelAllActive('стой')
           if (agency && typeof agency.setMode === 'function') agency.setMode('stay')
+          bot.emit('pur_event', { kind: 'owner_stop', reason: 'stop', summary: 'хозяин сказал стой' })
           return { ok: true }
         }
         case 'nav_come': {

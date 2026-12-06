@@ -286,6 +286,7 @@ class Game:
         self.last_react_ts = 0
         self.wtime = self.btime = None
         self.own = None          # её свежий зевок
+        self.own_exploited = 0   # сколько её зевков соперник наказал за партию
         self.limit = 10          # контроль, минут
         self.last_chat_ts = 0    # когда она последний раз писала в чат партии
         self.chat_busy = False
@@ -793,6 +794,7 @@ class Chess:
         if g.own and len(board.move_stack) == g.own["ply"] + 1:
             if now <= g.own["after"] + 100:
                 events["own_exploited"] = True
+                g.own_exploited += 1
             elif now >= g.own["before"] - 100:
                 g.own["missed"] = True
         if delta >= 250:
@@ -926,6 +928,8 @@ class Chess:
         her = "white" if g.color == chess.WHITE else "black"
         player_score = 0.5 if not winner else (0 if winner == her else 1)
         rec = self.players.get(g.rec["id"]) or g.rec
+        est_before = float(rec.get("est", DEFAULT_EST))
+        expected = 1 / (1 + 10 ** ((g.elo - est_before) / 400))
         update_estimate(rec, g.elo, player_score)
         result = {0: "ты выиграла", 1: "ты проиграла"}.get(player_score, "ничья")
         how = {"mate": "матом", "resign": "сдачей", "outoftime": "по времени", "timeout": "по времени",
@@ -964,6 +968,7 @@ class Chess:
                 st["mood"]["v"] = max(-1, min(1, st["mood"]["v"] + dv))
                 st["needs"]["social"] = max(0, st["needs"].get("social", 0) - 0.3)
                 self.mind.sim.save(iid, st)
+            self._record_cognition(iid, rec, g, player_score, expected, est_before, result_text, opening, board)
         cid = rec.get("conv_id")
         if cid and rec.get("user_id"):
             gain = float(((self.mind.char.get("bond") or {}).get("passive") or {}).get("game", 5))
@@ -994,6 +999,79 @@ class Chess:
                 rec["portrait"] = text.strip()[:700]
         except Exception as e:
             log.warning("шахматный портрет: %s", e)
+
+    def _record_cognition(self, iid, rec, g, player_score, expected, est_before, result_text, opening, board):
+        cog = getattr(self.mind, "cognition", None)
+        if cog is None or not iid:
+            return
+        try:
+            metacog = getattr(cog, "metacog", None)
+            beliefs = getattr(cog, "beliefs", None)
+            now = self.now
+            about_uid = rec.get("user_id")
+            surprise_delta = abs(float(player_score) - float(expected))
+            own_exp = int(getattr(g, "own_exploited", 0) or 0)
+            blunders = list(getattr(g, "blunders", None) or [])
+            big_blunders = len(blunders) >= 2 or any(cp >= 400 for _, _, cp, _ in blunders)
+
+            phase_counts = {"в дебюте": 0, "в миттельшпиле": 0, "в эндшпиле": 0}
+            for n, _, _, _ in blunders:
+                if n <= 10:
+                    phase_counts["в дебюте"] += 1
+                elif n <= 25:
+                    phase_counts["в миттельшпиле"] += 1
+                else:
+                    phase_counts["в эндшпиле"] += 1
+            dominant_phase = max(phase_counts.items(), key=lambda x: x[1])[0] if blunders else ""
+
+            lesson = ""
+            if own_exp > 0:
+                lesson = (
+                    f"В шахматах против {rec['name']} нельзя оставлять тактические зевки — "
+                    f"соперник сразу их наказывает ({own_exp}x, дебют {opening})"
+                )
+            elif surprise_delta >= 0.4 and player_score == 1:
+                lesson = (
+                    f"Соперник {rec['name']} играет сильнее оценки (~{round(est_before)}) "
+                    f"в дебюте {opening} — стоит играть аккуратнее и избегать лишнего риска"
+                )
+            elif surprise_delta >= 0.4 and player_score == 0:
+                lesson = (
+                    f"Против {rec['name']} в дебюте {opening} активная игра дала результат лучше оценки (~{round(est_before)})"
+                )
+            elif blunders:
+                lesson = (
+                    f"Соперник {rec['name']} чаще ошибается {dominant_phase} (дебют {opening}) — "
+                    f"выгодно поддерживать тактическое напряжение"
+                )
+
+            if surprise_delta >= 0.4 or own_exp > 0 or big_blunders:
+                surprise = min(1.0, max(0.5, surprise_delta if surprise_delta >= 0.4 else (0.7 if own_exp > 0 else 0.55)))
+                expected_txt = (
+                    f"ожидаемый счёт соперника {rec['name']} {expected:.2f} "
+                    f"(сила {round(g.elo)} против оценки {round(est_before)})"
+                )
+                actual_txt = (
+                    f"итог {player_score} ({result_text}), наказанных моих зевков: {own_exp}, "
+                    f"зевков соперника: {len(blunders)}"
+                )
+                if metacog is not None and hasattr(metacog, "record_error"):
+                    metacog.record_error(
+                        iid,
+                        "chess",
+                        expected_txt,
+                        actual_txt,
+                        surprise=surprise,
+                        lesson_text=lesson or None,
+                        about_user_id=about_uid,
+                        now=now,
+                    )
+                elif beliefs is not None and hasattr(beliefs, "add_or_reinforce") and lesson:
+                    beliefs.add_or_reinforce(iid, "chess", lesson, confidence=0.6, about_user_id=about_uid, now=now)
+            elif lesson and beliefs is not None and hasattr(beliefs, "add_or_reinforce"):
+                beliefs.add_or_reinforce(iid, "chess", lesson, confidence=0.58, about_user_id=about_uid, now=now)
+        except Exception:
+            log.exception("шахматы: ошибка обновления когнитивных уроков")
 
     # ---------- реакции на ходы в переписке ----------
     def react_target(self, g, kind, board):
