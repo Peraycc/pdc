@@ -280,6 +280,7 @@ class CognitiveEngine:
             recall = getattr(self.mind, "recall", None)
             if (
                 emb_enabled
+                and not asleep
                 and not chatting
                 and iid not in self._busy_backfill
                 and recall is not None
