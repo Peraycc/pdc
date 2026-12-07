@@ -93,7 +93,7 @@ main{padding:12px 12px 0;max-width:720px;margin:0 auto}
 .seg button{flex:1 0 auto;padding:7px 9px;border-radius:8px;font-size:13px;color:var(--hint);white-space:nowrap}
 .seg button.on{background:var(--card);color:var(--text);font-weight:600}
 .seg.seg-wrap{flex-wrap:wrap;overflow-x:visible;gap:3px}
-.seg.seg-wrap button{flex:1 1 calc(25% - 4px);padding:6px 6px;font-size:12.5px;text-align:center}
+.seg.seg-wrap button{flex:1 1 calc(33.333% - 4px);min-width:0;padding:6px 6px;font-size:12.5px;text-align:center;overflow:hidden;text-overflow:ellipsis}
 @media (max-width:480px){
   .seg.seg-wrap button{flex:1 1 calc(50% - 4px);padding:6px 5px;font-size:12px;text-align:center}
 }
@@ -192,6 +192,7 @@ const view = $("#view");
 let tab = "she", state = {}, timer = null, convOpen = null, memSeg = "facts", mindSeg = "workspace", thoughtFilter = "all";
 let graphData = null, graphSelectedId = null, graphKinds = { concept: true, belief: true, hypothesis: true, interest: true, affect: true };
 let calcCode = "sum(x**2 for x in range(1, 11))", calcResult = null;
+let toolRunArgs = "", toolRunResult = null;
 function recallModeBadge(mode, model, fts) {
   const lex = fts === false ? "LIKE" : "FTS5";
   if (mode === "hybrid_api") return ["ok", lex + " + API" + (model ? " (" + model + ")" : "")];
@@ -293,7 +294,7 @@ async function renderShe() {
 }
 
 // ---------- Разум ----------
-const SLOT_RU = { thought: "мысль", goal: "цель", error: "неожиданность", prediction_error: "неожиданность", uncertainty: "сомнение", curiosity: "интерес", plan: "план", mc: "майнкрафт", mc_plan: "майнкрафт", mood: "настроение", study: "учёба", skill: "навык", tom: "собеседник", hypothesis: "гипотеза", creative: "творчество", affect: "эмоции", narrative: "глава", epistemic: "фактчек", counterfactual: "что если", diagnostics: "диагностика" };
+const SLOT_RU = { thought: "мысль", goal: "цель", error: "неожиданность", prediction_error: "неожиданность", uncertainty: "сомнение", curiosity: "интерес", plan: "план", mc: "майнкрафт", mc_plan: "майнкрафт", mood: "настроение", study: "учёба", skill: "навык", tom: "собеседник", hypothesis: "гипотеза", creative: "творчество", affect: "эмоции", narrative: "глава", epistemic: "фактчек", counterfactual: "что если", diagnostics: "диагностика", research: "исследование", prospective: "ритм", calibration: "стиль", ingestion: "документ", tools: "инструмент" };
 const TOGGLE_META = [
   ["agi.enabled", "Разум (главный рубильник)", "включает или ставит на паузу весь когнитивный слой"],
   ["agi.bg_thoughts", "Фоновые мысли", "внутренний поток размышлений вне чата и сна"],
@@ -313,6 +314,14 @@ const TOGGLE_META = [
   ["agi.sandbox", "Песочница расчётов", "безопасный AST-вычислитель для точной математики"],
   ["agi.social_graph", "Соц. граф групп", "связи участников, знатоки тем и атмосфера групповых чатов"],
   ["agi.auto_budget", "Авто-бюджет при сбоях", "снижает фоновую нагрузку при всплесках ошибок моделей"],
+  ["agi.event_bus", "Шина событий разума", "реактивные цепочки между модулями когниции с защитой от циклов"],
+  ["agi.system2", "Режим System 2", "выборочное глубокое обдумывание сложных вопросов (логика/критик/эмпатия)"],
+  ["agi.deep_research", "Deep Research", "многошаговое исследование тем с поиском, чтением страниц и синтезом"],
+  ["agi.prospective", "Ритмы и календарь", "ритмы общения, годовщины, регулярные планы и напоминания"],
+  ["agi.calibration", "Калибровка стиля", "мягкая самонастройка стиля общения по метрикам диалогов с откатом"],
+  ["agi.ingestion", "Чтение ссылок/документов", "усвоение статей, PDF и заметок прямо в память SM-2 и поиск"],
+  ["agi.vault", "Obsidian Vault", "двусторонняя синхронизация понятий, проектов и дневника с Markdown"],
+  ["agi.tools", "Реестр инструментов", "декларативные инструменты с правами доступа, лимитами и подтверждением"],
 ];
 const CFG_META = [
   ["agi.thought_min", "Интервал фоновых мыслей", "мин"],
@@ -324,7 +333,26 @@ const CFG_META = [
   ["agi.max_study_day", "Учёба/день", "шт/д"],
   ["agi.creative_min", "Интервал творчества (мин)", "мин"],
   ["agi.max_creative_day", "Творческих шагов/день", "шт/д"],
+  ["agi.max_research_day", "Deep Research в день", "шт/д"],
+  ["agi.research_hops", "Макс. шагов Deep Research", "шагов"],
 ];
+const RES_STATUS = { running: "идёт", done: "готово", failed: "сбой" };
+const PROSP_KIND = { anniversary: "Годовщина", recurring_plan: "Регулярный план", reminder: "Напоминание", rhythm: "Ритм" };
+const STYLE_PARAM_META = [
+  ["verbosity", "Развёрнутость", -1, 1],
+  ["humor", "Юмор и ирония", 0, 1],
+  ["analogy_depth", "Глубина аналогий", 0, 1],
+  ["curiosity_rate", "Любопытство", 0.5, 1.5],
+  ["directness", "Прямота", 0, 1],
+];
+const TOOL_CAT = { math: "математика", epistemic: "фактчек", knowledge: "знания", web: "веб", memory: "память", core: "базовый" };
+const TOOL_DEFAULTS = {
+  calc: { code: "2 + 2 * 2" },
+  remind: { title: "Проверить заметки", in_minutes: 60 },
+  vault_sync: {},
+  fact_check: { claim: "Земля вращается вокруг Солнца" },
+  research: { topic: "Резонанс" },
+};
 const GDOMAIN = { life: "Жизнь", social: "Общение", curiosity: "Любопытство", project: "Проект", mc: "Minecraft", chess: "Шахматы", tricky: "Tricky Towers" };
 const GSTATUS = { active: "активна", paused: "пауза", done: "готово", abandoned: "снята" };
 const BDOMAIN = { social: "Общение", self: "О себе", world: "Мир", chess: "Шахматы", tricky: "Tricky Towers", mc: "Minecraft", general: "Общее" };
@@ -631,6 +659,28 @@ function renderCalcResultHtml(res) {
   </div>`;
 }
 
+function renderToolResultHtml(res) {
+  if (!res) return "";
+  if (!res.ok) {
+    return `<div class="conflict-box"><b>${esc(res.tool || "инструмент")}:</b> ${esc(res.error || "ошибка выполнения")}</div>`;
+  }
+  const body = typeof res.result === "string" ? res.result : JSON.stringify(res.result, null, 2);
+  return `<div class="artifact code-box">
+    <div class="row between"><span class="tag ok">${esc(res.tool || "ok")}</span><span class="muted small">выполнено</span></div>
+    <div style="margin-top:5px">${esc((body || "ok").slice(0, 800))}</div>
+  </div>`;
+}
+
+function fmtBusPayload(pl) {
+  if (!pl || typeof pl !== "object") return "";
+  const parts = [];
+  for (const k of ["topic", "title", "concept", "name", "tool", "version", "changelog"]) {
+    if (pl[k] != null && pl[k] !== "") parts.push(`${k}: ${String(pl[k]).slice(0, 60)}`);
+    if (parts.length >= 2) break;
+  }
+  return parts.join(" · ");
+}
+
 async function renderMind() {
   const [m, gFetched] = mindSeg === "graph"
     ? await Promise.all([api("mind"), api("mind_graph")])
@@ -640,6 +690,7 @@ async function renderMind() {
     ["workspace", "Рабочая память"],
     ["graph", "Граф и Графики"],
     ["studio", "Проекты и Инструменты"],
+    ["systems", "Системы"],
     ["learning", "Обучение"],
     ["skills", "Навыки и Люди"],
     ["goals", "Цели"],
@@ -942,6 +993,214 @@ async function renderMind() {
           <div class="muted small">взаимодействий: ${e.interactions || 1}${e.conv_title ? " · " + esc(e.conv_title) : ""}${e.notes ? " · " + esc(e.notes) : ""}</div>
         </div></li>`;
       }).join("")}</ul>` : ((sg.profiles || []).length ? "" : '<div class="empty">групповых связей и профилей пока нет</div>')}
+    </div>`;
+  }
+
+  if (mindSeg === "systems") {
+    const resObj = m.research || {};
+    const sessions = Array.isArray(resObj) ? resObj : (resObj.sessions || []);
+    const docsObj = m.ingested_docs || {};
+    const docs = Array.isArray(docsObj) ? docsObj : (docsObj.docs || []);
+    const prospObj = m.prospective || {};
+    const prospItems = Array.isArray(prospObj) ? prospObj : (prospObj.items || []);
+    const calObj = m.calibration || {};
+    const calCur = calObj.current || { version: 0, params: {}, changelog: "" };
+    const calHist = Array.isArray(calObj.history) ? calObj.history : [];
+    const canRollback = calHist.some(h => Number(h.version) < Number(calCur.version || 0));
+    const vault = m.vault || {};
+    const tools = Array.isArray(m.tools) ? m.tools : [];
+    const toolsOn = !!(m.toggles && m.toggles["agi.tools"]);
+    const eb = m.event_bus || { recent: [], stats: {} };
+    const ebRecent = Array.isArray(eb.recent) ? eb.recent : [];
+    const ebStats = eb.stats || {};
+    const byTypeEntries = Object.entries(ebStats.by_type || {}).slice(0, 8);
+    body = `
+    <div class="card stack">
+      <div class="row between wrap" style="gap:6px">
+        <h2 style="margin:0">Deep Research (${sessions.length})</h2>
+        <span class="pill">сегодня: ${cnt.research_today || 0}/${cnt.max_research_day ?? 2}</span>
+      </div>
+      <div class="row wrap" style="gap:6px">
+        <input id="resTopic" style="flex:2 1 170px" placeholder="Тема для глубокого исследования">
+        <select id="resHops" style="flex:0 0 auto;width:auto">
+          <option value="">авто шагов</option>
+          <option value="1">1 шаг</option>
+          <option value="2">2 шага</option>
+          <option value="3">3 шага</option>
+          <option value="4">4 шага</option>
+        </select>
+        <button class="btn sm" id="resRun">Исследовать</button>
+      </div>
+      <ul class="list">${sessions.map(s => {
+        const stCls = s.status === "done" ? "ok" : s.status === "failed" ? "bad" : "warn";
+        const concepts = Array.isArray(s.concepts_created) ? s.concepts_created : [];
+        const gaps = Array.isArray(s.gaps_left) ? s.gaps_left : [];
+        return `<li><div class="grow stack" style="gap:4px">
+          <div class="row between wrap" style="gap:5px">
+            <b>${esc(s.topic)}</b>
+            <div class="row wrap" style="gap:4px">
+              <span class="tag ${stCls}">${esc(RES_STATUS[s.status] || s.status)}</span>
+              <span class="tag">${s.hops || 0} шаг.</span>
+              ${s.updated_str ? `<span class="muted small">${esc(s.updated_str)}</span>` : ""}
+            </div>
+          </div>
+          ${s.summary ? `<div class="small">${esc(s.summary)}</div>` : ""}
+          ${concepts.length ? `<div class="row wrap" style="gap:4px"><span class="muted small">понятия:</span>${concepts.map(c => `<span class="tag blue">${esc(c)}</span>`).join("")}</div>` : ""}
+          ${gaps.length ? `<div class="muted small">остались вопросы: ${gaps.slice(0, 3).map(esc).join("; ")}</div>` : ""}
+        </div></li>`;
+      }).join("") || '<li class="empty">исследовательских сессий пока нет</li>'}</ul>
+    </div>
+
+    <div class="card stack">
+      <h2>Загрузка знаний (URL / Текст в SM-2) (${docs.length})</h2>
+      <input id="ingUrl" placeholder="Публичная ссылка (https://… или PDF)">
+      <input id="ingTitle" placeholder="Заголовок (для текста, необязательно)">
+      <textarea id="ingText" rows="3" placeholder="Или вставь текст, заметку или фрагмент кода…"></textarea>
+      <button class="btn" id="ingRun" style="width:100%">Загрузить в память</button>
+      <ul class="list">${docs.map(d => {
+        const concepts = Array.isArray(d.concepts_extracted) ? d.concepts_extracted : [];
+        return `<li><div class="grow stack" style="gap:4px">
+          <div class="row between wrap" style="gap:5px">
+            <b>${esc(d.title || "Документ")}</b>
+            <div class="row wrap" style="gap:4px">
+              <span class="tag">${esc(d.source_type || "text")}</span>
+              <span class="tag">${d.chunks_count || 0} чанк.</span>
+              ${d.ts_str ? `<span class="muted small">${esc(d.ts_str)}</span>` : ""}
+            </div>
+          </div>
+          ${d.summary ? `<div class="small muted">${esc(d.summary)}</div>` : ""}
+          ${concepts.length ? `<div class="row wrap" style="gap:4px">${concepts.map(c => `<span class="tag blue">${esc(c)}</span>`).join("")}</div>` : ""}
+        </div></li>`;
+      }).join("") || '<li class="empty">загруженных документов пока нет</li>'}</ul>
+    </div>
+
+    <div class="card stack">
+      <h2>Ритмы и календарь (${prospItems.length})</h2>
+      <input id="prospTitle" placeholder="Событие, годовщина или напоминание">
+      <div class="row wrap" style="gap:6px">
+        <select id="prospKind" style="flex:1 1 130px">
+          <option value="anniversary">Годовщина</option>
+          <option value="recurring_plan">Регулярный план</option>
+          <option value="reminder" selected>Напоминание</option>
+          <option value="rhythm">Ритм</option>
+        </select>
+        <input id="prospWhen" style="flex:1 1 140px" placeholder="Дата (ГГГГ-ММ-ДД или ДД.ММ)">
+        <button class="btn sm" id="prospAdd">Добавить</button>
+      </div>
+      <ul class="list">${prospItems.map(it => {
+        const kCls = it.kind === "anniversary" ? "purple" : it.kind === "reminder" ? "warn" : it.kind === "recurring_plan" ? "blue" : "teal";
+        return `<li><div class="grow">
+          <div class="row wrap" style="gap:5px">
+            <b>${esc(it.title)}</b>
+            <span class="tag ${kCls}">${esc(PROSP_KIND[it.kind] || it.kind)}</span>
+            ${it.source ? `<span class="tag">${esc(it.source)}</span>` : ""}
+          </div>
+          <div class="muted small" style="margin-top:3px">
+            ${it.next_due_str ? `ближайшее: ${esc(it.next_due_str)}${it.due_in ? " (" + esc(it.due_in) + ")" : ""}` : "без фиксированной даты"}
+            · увер. ${Math.round((it.confidence || 0.6) * 100)}%
+          </div>
+        </div><button class="x" data-pdel="${it.id}" aria-label="Удалить">✕</button></li>`;
+      }).join("") || '<li class="empty">активных ритмов и напоминаний пока нет</li>'}</ul>
+    </div>
+
+    <div class="card stack">
+      <div class="row between wrap" style="gap:6px">
+        <h2 style="margin:0">Калибровка стиля</h2>
+        <span class="pill">${calCur.version ? "версия v" + calCur.version : "базовая (v0)"}</span>
+      </div>
+      <div class="stack" style="gap:6px">
+        ${STYLE_PARAM_META.map(([k, lbl, lo, hi]) => {
+          const val = calCur.params && calCur.params[k] != null ? Number(calCur.params[k]) : (lo + hi) / 2;
+          const norm = Math.max(0, Math.min(1, (val - lo) / (hi - lo)));
+          return `<div>
+            <div class="row between small"><span>${esc(lbl)} <span class="muted">(${esc(k)})</span></span><b>${val.toFixed(2)}</b></div>
+            ${meter(norm, 1, "var(--accent)")}
+          </div>`;
+        }).join("")}
+      </div>
+      ${calCur.changelog ? `<div class="thought">${esc(calCur.changelog)}</div>` : ""}
+      <div class="row wrap" style="gap:6px">
+        <button class="btn sm" id="calNow" style="flex:1">Калибровать сейчас</button>
+        <button class="btn ghost sm" id="calRollback" style="flex:1" ${canRollback ? "" : "disabled"}>Откатить</button>
+      </div>
+      ${calHist.length ? `<div><div class="muted small" style="margin-bottom:4px">история калибровок:</div>
+        <ul class="list">${calHist.slice(0, 6).map(h => `<li><div class="grow">
+          <div class="row wrap" style="gap:5px">
+            <span class="tag ${h.active ? "ok" : ""}">v${h.version}${h.active ? " · активна" : ""}</span>
+            ${h.created_str ? `<span class="muted small">${esc(h.created_str)}</span>` : ""}
+          </div>
+          ${h.changelog ? `<div class="small" style="margin-top:3px">${esc(h.changelog)}</div>` : ""}
+        </div>${!h.active ? `<button class="btn ghost sm" data-calver="${h.version}">v${h.version}</button>` : ""}</li>`).join("")}</ul>
+      </div>` : ""}
+    </div>
+
+    <div class="card stack">
+      <div class="row between wrap" style="gap:6px">
+        <h2 style="margin:0">Obsidian / Markdown Vault</h2>
+        <span class="pill"><span class="dot ${vault.enabled ? "ok" : "bad"}"></span>${vault.enabled ? "включён" : "выключен"}</span>
+      </div>
+      <div class="muted small">каталог: <span class="chain">${esc(vault.dir || "data/vault")}</span></div>
+      <div class="row wrap" style="gap:6px">
+        <span class="pill">файлов на диске: ${vault.disk_files || 0}</span>
+        <span class="pill">отслеживается: ${vault.tracked_files || 0}</span>
+        ${vault.modified_on_disk ? `<span class="pill"><span class="dot warn"></span>правок на диске: ${vault.modified_on_disk}</span>` : ""}
+        ${vault.last_synced_str ? `<span class="muted small">синк: ${esc(vault.last_synced_str)}</span>` : ""}
+      </div>
+      <div class="row wrap" style="gap:6px">
+        <button class="btn sm" id="vaultSync" style="flex:1">Синхронизировать</button>
+        <button class="btn sec sm" id="vaultExport" style="flex:1">Экспорт</button>
+        <button class="btn ghost sm" id="vaultImport" style="flex:1">Импорт</button>
+      </div>
+    </div>
+
+    <div class="card stack">
+      <div class="row between wrap" style="gap:6px">
+        <h2 style="margin:0">Реестр инструментов (${tools.length})</h2>
+        <span class="pill"><span class="dot ${toolsOn ? "ok" : "bad"}"></span>${toolsOn ? "активен" : "выключен"}</span>
+      </div>
+      <input id="toolArgs" class="code-box" placeholder='Аргументы JSON для теста (необяз., напр. {"code":"2+2"})' value="${esc(toolRunArgs)}">
+      <div id="toolRunOut">${renderToolResultHtml(toolRunResult)}</div>
+      <ul class="list">${tools.map(t => `<li><div class="grow stack" style="gap:4px">
+        <div class="row between wrap" style="gap:6px">
+          <div class="row wrap" style="gap:5px">
+            <b class="chain">${esc(t.name)}</b>
+            <span class="tag">${esc(TOOL_CAT[t.category] || t.category || "core")}</span>
+            ${t.require_confirm ? '<span class="tag warn">подтверждение</span>' : ""}
+            <span class="tag">вызовов: ${t.calls_count || 0}</span>
+          </div>
+          <button class="switch ${t.enabled ? "on" : ""}" data-tooltog="${esc(t.name)}" data-on="${t.enabled ? 1 : 0}" aria-label="${esc(t.name)}"></button>
+        </div>
+        ${t.description ? `<div class="muted small">${esc(t.description)}</div>` : ""}
+        ${t.last_error ? `<div class="small err">ошибка: ${esc(t.last_error)}</div>` : ""}
+        <div class="row wrap" style="gap:6px">
+          <button class="btn sec sm" data-toolrun="${esc(t.name)}" data-tconf="${t.require_confirm ? 1 : 0}" ${t.enabled && toolsOn ? "" : "disabled"}>Запустить</button>
+          <button class="btn ghost sm" data-toolconf="${esc(t.name)}" data-conf="${t.require_confirm ? 1 : 0}">${t.require_confirm ? "Снять подтв." : "Требовать подтв."}</button>
+        </div>
+      </div></li>`).join("") || '<li class="empty">инструментов в реестре пока нет</li>'}</ul>
+    </div>
+
+    <div class="card stack">
+      <div class="row between wrap" style="gap:6px">
+        <h2 style="margin:0">Шина событий разума (${ebStats.total || 0})</h2>
+        <span class="pill">подписчиков: ${ebStats.subscribers_count || 0}</span>
+      </div>
+      ${byTypeEntries.length ? `<div class="row wrap" style="gap:4px">${byTypeEntries.map(([et, cntE]) => `<span class="tag">${esc(et)}: ${cntE}</span>`).join("")}</div>` : ""}
+      <ul class="list">${ebRecent.slice(0, 20).map(ev => {
+        const hb = Array.isArray(ev.handled_by) ? ev.handled_by : [];
+        const preview = fmtBusPayload(ev.payload);
+        return `<li><div class="grow stack" style="gap:3px">
+          <div class="row between wrap" style="gap:5px">
+            <div class="row wrap" style="gap:4px">
+              <span class="tag warn">${esc(ev.event_type)}</span>
+              ${ev.source ? `<span class="tag">${esc(ev.source)}</span>` : ""}
+              <span class="muted small">→</span>
+              ${hb.length ? hb.map(h => `<span class="tag ok">${esc(h)}</span>`).join("") : '<span class="muted small">без обработчиков</span>'}
+            </div>
+            ${ev.ts_str ? `<span class="muted small">${esc(ev.ts_str)}</span>` : ""}
+          </div>
+          ${preview ? `<div class="muted small">${esc(preview)}</div>` : ""}
+        </div></li>`;
+      }).join("") || '<li class="empty">цепных реакций на шине событий пока нет</li>'}</ul>
     </div>`;
   }
 
@@ -1510,6 +1769,153 @@ async function renderMind() {
       calcBtn.disabled = false; calcBtn.textContent = "Посчитать";
     }
   };
+
+  // ---------- обработчики «Системы» (Deep AGI Wave 3) ----------
+  const resRun = $("#resRun");
+  if (resRun) resRun.onclick = async () => {
+    const topic = ($("#resTopic") && $("#resTopic").value || "").trim();
+    if (!topic) return toast("Введи тему для исследования");
+    const mh = $("#resHops") && $("#resHops").value ? Number($("#resHops").value) : null;
+    resRun.disabled = true; resRun.textContent = "Исследует…";
+    try {
+      const payload = mh ? { topic, max_hops: mh } : { topic };
+      const r = await act("research_now", payload);
+      const s = r.session || {};
+      const cc = Array.isArray(s.concepts_created) ? s.concepts_created.length : 0;
+      toast(`Исследовано (${s.hops || 0} шаг., понятий: ${cc})`);
+    } catch (e) {}
+    finally { renderMind(); }
+  };
+
+  const ingRun = $("#ingRun");
+  if (ingRun) ingRun.onclick = async () => {
+    const url = ($("#ingUrl") && $("#ingUrl").value || "").trim();
+    const text = ($("#ingText") && $("#ingText").value || "").trim();
+    const title = ($("#ingTitle") && $("#ingTitle").value || "").trim();
+    if (!url && !text) return toast("Введи ссылку или текст");
+    ingRun.disabled = true; ingRun.textContent = "Загружаю…";
+    try {
+      const payload = url ? { url } : { text, title };
+      const r = await act("ingest", payload);
+      toast(r.dedup ? "Уже есть в памяти (дедупликация)" : ("Загружено: " + ((r.doc && r.doc.title) || "материал")));
+    } catch (e) {}
+    finally { renderMind(); }
+  };
+
+  const prospAdd = $("#prospAdd");
+  if (prospAdd) prospAdd.onclick = async () => {
+    const title = ($("#prospTitle") && $("#prospTitle").value || "").trim();
+    if (!title) return toast("Введи название события");
+    const kind = $("#prospKind") ? $("#prospKind").value : "reminder";
+    const when = ($("#prospWhen") && $("#prospWhen").value || "").trim();
+    const payload = { title, kind };
+    if (when) payload.when = when;
+    await act("prospective_add", payload, "Добавлено в календарь");
+    renderMind();
+  };
+
+  view.querySelectorAll("[data-pdel]").forEach(b => b.onclick = async () => {
+    if (!(await confirmSheet("Удалить этот элемент из календаря и ритмов?", "Удалить"))) return;
+    await act("prospective_delete", { id: +b.dataset.pdel }, "Удалено");
+    renderMind();
+  });
+
+  const calNow = $("#calNow");
+  if (calNow) calNow.onclick = async () => {
+    calNow.disabled = true; calNow.textContent = "Калибрую…";
+    try {
+      const r = await act("calibrate_now", {});
+      toast("Калибровка сохранена: v" + ((r.calibration && r.calibration.version) || ""));
+    } catch (e) {}
+    finally { renderMind(); }
+  };
+
+  const calRb = $("#calRollback");
+  if (calRb) calRb.onclick = async () => {
+    if (!(await confirmSheet("Откатить стиль общения к предыдущей версии?", "Откатить"))) return;
+    const r = await act("calibrate_rollback", {});
+    toast("Откат на v" + ((r.calibration && r.calibration.version) || ""));
+    renderMind();
+  };
+
+  view.querySelectorAll("[data-calver]").forEach(b => b.onclick = async () => {
+    const v = +b.dataset.calver;
+    if (!(await confirmSheet(`Откатить стиль общения к версии v${v}?`, "Откатить"))) return;
+    await act("calibrate_rollback", { version: v }, `Откат на v${v}`);
+    renderMind();
+  });
+
+  const runVault = async (mode, btn, label) => {
+    btn.disabled = true; btn.textContent = "Синк…";
+    try {
+      const r = await act("vault_sync", { mode });
+      const parts = [];
+      if (r.imported != null) parts.push("имп. " + r.imported);
+      if (r.exported != null) parts.push("эксп. " + r.exported);
+      if (r.skipped != null) parts.push("проп. " + r.skipped);
+      toast(`${label}: ${parts.join(", ") || "готово"}`);
+    } catch (e) {}
+    finally { renderMind(); }
+  };
+  const vSync = $("#vaultSync"); if (vSync) vSync.onclick = () => runVault("sync", vSync, "Vault синк");
+  const vExp = $("#vaultExport"); if (vExp) vExp.onclick = () => runVault("export", vExp, "Vault экспорт");
+  const vImp = $("#vaultImport"); if (vImp) vImp.onclick = () => runVault("import", vImp, "Vault импорт");
+
+  const toolArgsInp = $("#toolArgs");
+  if (toolArgsInp) toolArgsInp.oninput = () => { toolRunArgs = toolArgsInp.value; };
+
+  view.querySelectorAll("[data-tooltog]").forEach(b => b.onclick = async () => {
+    const name = b.dataset.tooltog;
+    const enabled = b.dataset.on !== "1";
+    await act("tool_toggle", { name, enabled }, `${name}: ${enabled ? "включён" : "выключен"}`);
+    renderMind();
+  });
+
+  view.querySelectorAll("[data-toolconf]").forEach(b => b.onclick = async () => {
+    const name = b.dataset.toolconf;
+    const require_confirm = b.dataset.conf !== "1";
+    await act("tool_toggle", { name, require_confirm }, `${name}: подтверждение ${require_confirm ? "вкл" : "выкл"}`);
+    renderMind();
+  });
+
+  view.querySelectorAll("[data-toolrun]").forEach(b => b.onclick = async () => {
+    const name = b.dataset.toolrun;
+    let args = {};
+    const rawArgs = (toolArgsInp ? toolArgsInp.value : toolRunArgs).trim();
+    if (rawArgs) {
+      try {
+        const parsed = JSON.parse(rawArgs);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("нужен JSON-объект");
+        args = parsed;
+      } catch (e) { return toast("Некорректный JSON аргументов: " + e.message); }
+    } else if (TOOL_DEFAULTS[name]) {
+      args = TOOL_DEFAULTS[name];
+    }
+    const execTool = async (confirmed) => {
+      haptic();
+      const resp = await fetch("api/tool_run", {
+        method: "POST",
+        headers: { "X-Init-Data": tg ? tg.initData : "", "X-Pur-Panel": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({ name, args, confirmed }),
+      });
+      return await resp.json().catch(() => ({ ok: false, tool: name, error: "HTTP " + resp.status }));
+    };
+    b.disabled = true; b.textContent = "Запуск…";
+    try {
+      let res = await execTool(false);
+      if (res && res.needs_confirm) {
+        const ok = await confirmSheet(`Инструмент «${name}» требует подтверждения. Запустить?`, "Запустить");
+        if (ok) res = await execTool(true);
+      }
+      toolRunResult = res;
+      if (res && res.ok) toast(`Инструмент ${name} выполнен`);
+      else if (res && res.error) toast("Инструмент: " + res.error);
+    } catch (e) {
+      toolRunResult = { ok: false, tool: name, error: e.message };
+    } finally {
+      renderMind();
+    }
+  });
 }
 
 // ---------- Чаты ----------

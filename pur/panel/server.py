@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
@@ -19,6 +20,7 @@ from aiohttp import web
 from .. import config
 from ..cognition.affect import AffectiveMemory
 from ..cognition.beliefs import BeliefStore, VALID_STATUSES as BELIEF_STATUSES, clamp_confidence
+from ..cognition.calibration import DEFAULT_PARAMS as STYLE_DEFAULT_PARAMS, StyleCalibrator
 from ..cognition.contracts import (
     AGI_TOGGLES,
     MIND_CONFIG_BOUNDS,
@@ -29,15 +31,21 @@ from ..cognition.contracts import (
 from ..cognition.creativity import CreativeStudio
 from ..cognition.diagnostics import SelfDiagnostics
 from ..cognition.epistemic import EpistemicVigilance
+from ..cognition.event_bus import CognitiveEventBus
 from ..cognition.goals import VALID_DOMAINS as GOAL_DOMAINS, VALID_STATUSES as GOAL_STATUSES
+from ..cognition.ingestion import DocumentIngestor
 from ..cognition.learning import LearningEngine, effective_mastery
 from ..cognition.metacog import Metacognition
 from ..cognition.narrative import NarrativeIdentity
+from ..cognition.prospective import ProspectiveMemory, VALID_KINDS as PROSPECTIVE_KINDS
 from ..cognition.reasoning import ReasoningEngine
+from ..cognition.research import DeepResearcher
 from ..cognition.sandbox import SafeSandbox
 from ..cognition.skills_lib import SkillLibrary
 from ..cognition.social_graph import SocialGraph
 from ..cognition.tom import TheoryOfMind
+from ..cognition.tool_registry import ToolRegistry
+from ..cognition.vault import ObsidianVaultSync
 from ..llm import ROLES
 from ..repeats import content as content_stems, norm as norm_text
 from ..textutil import human_gap
@@ -234,6 +242,76 @@ class Panel:
             if eng is not None:
                 return eng
         return SelfDiagnostics(self.store, self.clock)
+
+    def _event_bus(self):
+        cog = self._cognition()
+        eng = getattr(cog, "event_bus", None) if cog is not None else None
+        return eng if eng is not None else CognitiveEventBus(self.store, self.clock)
+
+    def _research(self):
+        cog = self._cognition()
+        if cog is not None:
+            eng = getattr(cog, "research", None) or getattr(cog, "deep_research", None)
+            if eng is not None:
+                return eng
+        ws = getattr(cog, "workspace", None) if cog is not None else None
+        bus = getattr(cog, "event_bus", None) if cog is not None else None
+        return DeepResearcher(
+            self.store,
+            self.clock,
+            workspace=ws,
+            learning=self._learning(),
+            epistemic=self._epistemic(),
+            event_bus=bus,
+        )
+
+    def _prospective(self):
+        cog = self._cognition()
+        eng = getattr(cog, "prospective", None) if cog is not None else None
+        return eng if eng is not None else ProspectiveMemory(self.store, self.clock)
+
+    def _calibration(self):
+        cog = self._cognition()
+        eng = getattr(cog, "calibration", None) if cog is not None else None
+        if eng is not None:
+            return eng
+        bus = getattr(cog, "event_bus", None) if cog is not None else None
+        return StyleCalibrator(self.store, self.clock, event_bus=bus)
+
+    def _ingestion(self):
+        cog = self._cognition()
+        eng = getattr(cog, "ingestion", None) if cog is not None else None
+        if eng is not None:
+            return eng
+        bus = getattr(cog, "event_bus", None) if cog is not None else None
+        return DocumentIngestor(
+            self.store,
+            self.clock,
+            learning=self._learning(),
+            epistemic=self._epistemic(),
+            sandbox=self._sandbox(),
+            event_bus=bus,
+        )
+
+    def _vault(self):
+        cog = self._cognition()
+        eng = getattr(cog, "vault", None) if cog is not None else None
+        return eng if eng is not None else ObsidianVaultSync(self.store, self.clock)
+
+    def _tools(self):
+        cog = self._cognition()
+        if cog is not None:
+            eng = getattr(cog, "tools", None) or getattr(cog, "tool_registry", None)
+            if eng is not None:
+                return eng
+        reg = getattr(self, "_fallback_tools", None)
+        if reg is None or reg.store is not self.store:
+            reg = ToolRegistry(self.store, self.clock, mind=self.mind)
+            reg.register_builtin_tools(self.mind)
+            self._fallback_tools = reg
+        if cog is not None and getattr(cog, "event_bus", None) is not None:
+            reg.event_bus = cog.event_bus
+        return reg
 
     def _toggles(self):
         toggles = {"agi.enabled": is_agi_enabled(self.store)}
@@ -470,6 +548,253 @@ class Panel:
             row["updated_str"] = self.ts(row.get("updated"))
             profiles.append(row)
         return {"edges": edges, "profiles": profiles}
+
+    def _format_bus_event(self, ev):
+        row = dict(ev)
+        hb = row.get("handled_by")
+        if isinstance(hb, str):
+            try:
+                parsed = json.loads(hb) if hb.strip() else []
+                row["handled_by"] = parsed if isinstance(parsed, list) else []
+            except ValueError:
+                row["handled_by"] = []
+        elif not isinstance(hb, list):
+            row["handled_by"] = []
+        pl = row.get("payload")
+        if isinstance(pl, str):
+            try:
+                parsed = json.loads(pl) if pl.strip() else {}
+                row["payload"] = parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                row["payload"] = {}
+        elif not isinstance(pl, dict):
+            row["payload"] = {}
+        row["ts_str"] = self.ts(row.get("ts"))
+        return row
+
+    def _format_research(self, s):
+        row = dict(s)
+        for fld in ("queries", "sources", "gaps_left", "concepts_created"):
+            val = row.get(fld)
+            if isinstance(val, str):
+                try:
+                    parsed = json.loads(val) if val.strip() else []
+                    row[fld] = parsed if isinstance(parsed, list) else []
+                except ValueError:
+                    row[fld] = []
+            elif not isinstance(val, list):
+                row[fld] = []
+        row["hops"] = int(row.get("hops") or 0)
+        row["created_str"] = self.ts(row.get("created"))
+        row["updated_str"] = self.ts(row.get("updated"))
+        row["completed_str"] = self.ts(row.get("completed"))
+        return row
+
+    def _format_prospective(self, item, now=None):
+        t = float(now) if now is not None else float(self.clock.time())
+        row = dict(item)
+        sched = row.get("schedule")
+        if isinstance(sched, str):
+            try:
+                parsed = json.loads(sched) if sched.strip() else {}
+                row["schedule"] = parsed if isinstance(parsed, dict) else {}
+            except ValueError:
+                row["schedule"] = {}
+        elif not isinstance(sched, dict):
+            row["schedule"] = {}
+        row["confidence"] = round(max(0.0, min(1.0, float(row.get("confidence") or 0.6))), 4)
+        nd = row.get("next_due")
+        row["next_due_str"] = self.ts(nd) if nd else ""
+        if nd is not None:
+            diff = float(nd) - t
+            row["due_in"] = human_gap(diff) if diff > 0 else "сейчас"
+        else:
+            row["due_in"] = ""
+        row["last_triggered_str"] = self.ts(row.get("last_triggered"))
+        row["created_str"] = self.ts(row.get("created"))
+        row["updated_str"] = self.ts(row.get("updated"))
+        return row
+
+    def _format_calibration(self, cal):
+        if not isinstance(cal, dict):
+            return None
+        row = dict(cal)
+        for fld in ("params", "metrics"):
+            val = row.get(fld)
+            if isinstance(val, str):
+                try:
+                    parsed = json.loads(val) if val.strip() else {}
+                    row[fld] = parsed if isinstance(parsed, dict) else {}
+                except ValueError:
+                    row[fld] = {}
+            elif not isinstance(val, dict):
+                row[fld] = {}
+        row["version"] = int(row.get("version") or 0)
+        row["active"] = int(row.get("active") or 0)
+        row["created_str"] = self.ts(row.get("created"))
+        return row
+
+    def _format_ingested_doc(self, doc):
+        row = dict(doc)
+        ce = row.get("concepts_extracted")
+        if isinstance(ce, str):
+            try:
+                parsed = json.loads(ce) if ce.strip() else []
+                row["concepts_extracted"] = parsed if isinstance(parsed, list) else []
+            except ValueError:
+                row["concepts_extracted"] = []
+        elif not isinstance(ce, list):
+            row["concepts_extracted"] = []
+        row["chunks_count"] = int(row.get("chunks_count") or 0)
+        row["ts_str"] = self.ts(row.get("ts"))
+        return row
+
+    def _format_vault_status(self, st):
+        if not isinstance(st, dict):
+            return {
+                "ok": False,
+                "enabled": is_agi_enabled(self.store, "agi.vault"),
+                "dir": str(getattr(config, "AGI_VAULT_DIR", "data/vault")),
+                "exists": False,
+                "tracked_files": 0,
+                "disk_files": 0,
+                "modified_on_disk": 0,
+                "missing_on_disk": 0,
+                "last_synced": 0.0,
+                "last_synced_str": "",
+            }
+        row = dict(st)
+        row["last_synced_str"] = self.ts(row.get("last_synced"))
+        return row
+
+    def _format_tool(self, tool):
+        row = dict(tool)
+        row["enabled"] = bool(row.get("enabled"))
+        row["require_confirm"] = bool(row.get("require_confirm"))
+        row["calls_count"] = int(row.get("calls_count") or 0)
+        row["last_called_str"] = self.ts(row.get("last_called"))
+        return row
+
+    def _attach_deep_snapshot(self, snap, iid, now):
+        empty_bus_stats = {
+            "instance_id": int(iid or 0),
+            "total": 0,
+            "by_type": {},
+            "by_source": {},
+            "subscribers": {},
+            "subscribers_count": 0,
+            "last_ts": None,
+            "last_ts_str": "",
+        }
+        default_cal_cur = {
+            "id": 0,
+            "instance_id": int(iid or 0),
+            "version": 0,
+            "params": dict(STYLE_DEFAULT_PARAMS),
+            "metrics": {},
+            "changelog": "",
+            "active": 1,
+            "created": 0.0,
+            "created_str": "",
+        }
+        if not iid:
+            snap["event_bus"] = {"recent": [], "stats": empty_bus_stats}
+            snap["research"] = {"sessions": []}
+            snap["prospective"] = {"items": []}
+            snap["calibration"] = {"current": default_cal_cur, "history": []}
+            snap["ingested_docs"] = {"docs": []}
+            snap["vault"] = self._format_vault_status(None)
+            snap["tools"] = [self._format_tool(t) for t in self._tools().list_tools(None)]
+            return snap
+
+        # 1. Event Bus (recent + stats)
+        eb = self._event_bus()
+        raw_eb = snap.get("event_bus")
+        if isinstance(raw_eb, dict) and "recent" in raw_eb and "stats" in raw_eb:
+            eb_recent = raw_eb.get("recent") or []
+            eb_stats = dict(raw_eb.get("stats") or {})
+        else:
+            eb_recent = eb.recent(iid, limit=25)
+            eb_stats = eb.stats(iid)
+        eb_stats["last_ts_str"] = self.ts(eb_stats.get("last_ts"))
+        snap["event_bus"] = {
+            "recent": [self._format_bus_event(x) for x in eb_recent if isinstance(x, dict)],
+            "stats": eb_stats,
+        }
+
+        # 2. Deep Research (sessions)
+        raw_res = snap.get("research")
+        if isinstance(raw_res, dict) and isinstance(raw_res.get("sessions"), list):
+            res_sessions = raw_res["sessions"]
+        elif isinstance(raw_res, list):
+            res_sessions = raw_res
+        else:
+            res_sessions = self._research().list_sessions(iid, limit=15)
+        snap["research"] = {
+            "sessions": [self._format_research(s) for s in res_sessions if isinstance(s, dict)],
+        }
+
+        # 3. Prospective Memory (items)
+        raw_prosp = snap.get("prospective")
+        if isinstance(raw_prosp, dict) and isinstance(raw_prosp.get("items"), list):
+            prosp_items = raw_prosp["items"]
+        elif isinstance(raw_prosp, list):
+            prosp_items = raw_prosp
+        else:
+            prosp_items = self._prospective().list_all(iid, include_inactive=False, limit=30)
+        snap["prospective"] = {
+            "items": [self._format_prospective(it, now=now) for it in prosp_items if isinstance(it, dict)],
+        }
+
+        # 4. Style Calibration (current + history)
+        cal = self._calibration()
+        raw_cal = snap.get("calibration")
+        if isinstance(raw_cal, dict) and "current" in raw_cal and "history" in raw_cal:
+            cal_cur = raw_cal.get("current") or default_cal_cur
+            cal_hist = raw_cal.get("history") or []
+        else:
+            cal_cur = cal.current(iid)
+            cal_hist = cal.history(iid, limit=10)
+        snap["calibration"] = {
+            "current": self._format_calibration(cal_cur) or default_cal_cur,
+            "history": [self._format_calibration(h) for h in cal_hist if isinstance(h, dict)],
+        }
+
+        # 5. Ingested Documents (docs)
+        raw_docs = snap.get("ingested_docs")
+        if isinstance(raw_docs, dict) and isinstance(raw_docs.get("docs"), list):
+            docs_list = raw_docs["docs"]
+        elif isinstance(raw_docs, list):
+            docs_list = raw_docs
+        else:
+            docs_list = self._ingestion().list_docs(iid, limit=20)
+        snap["ingested_docs"] = {
+            "docs": [self._format_ingested_doc(d) for d in docs_list if isinstance(d, dict)],
+        }
+
+        # 6. Obsidian Vault (status)
+        raw_vault = snap.get("vault")
+        if isinstance(raw_vault, dict) and "dir" in raw_vault:
+            vault_st = raw_vault
+        elif isinstance(raw_vault, dict) and isinstance(raw_vault.get("status"), dict):
+            vault_st = raw_vault["status"]
+        else:
+            try:
+                vault_st = self._vault().status(iid)
+            except Exception:
+                vault_st = None
+        snap["vault"] = self._format_vault_status(vault_st)
+
+        # 7. Tool Registry (list_tools)
+        raw_tools = snap.get("tools")
+        if isinstance(raw_tools, list):
+            tools_list = raw_tools
+        elif isinstance(raw_tools, dict) and isinstance(raw_tools.get("tools"), list):
+            tools_list = raw_tools["tools"]
+        else:
+            tools_list = self._tools().list_tools(iid)
+        snap["tools"] = [self._format_tool(t) for t in tools_list if isinstance(t, dict)]
+        return snap
 
     def _attach_advanced_snapshot(self, snap, iid, now):
         if not iid:
@@ -1029,12 +1354,15 @@ class Panel:
             snap["prediction_errors"] = [self._format_error(pe) for pe in (snap.get("prediction_errors") or [])]
             self._attach_skill_snapshot(snap, iid, now_ts)
             self._attach_advanced_snapshot(snap, iid, now_ts)
+            self._attach_deep_snapshot(snap, iid, now_ts)
             counters = dict(snap.get("counters") or {})
             cfg_now = snap.get("config") or get_mind_config(self.store)
             counters.setdefault("studied_today", snap["learning_stats"].get("studied_today", 0))
             counters.setdefault("max_study_day", cfg_now.get("agi.max_study_day", 3))
             counters.setdefault("creative_today", self._creative().creative_count_today(iid, now_ts))
             counters.setdefault("max_creative_day", cfg_now.get("agi.max_creative_day", 2))
+            counters.setdefault("research_today", self._research().research_count_today(iid, now_ts))
+            counters.setdefault("max_research_day", cfg_now.get("agi.max_research_day", 2))
             counters.update({
                 "llm_today": llm_today,
                 "llm_smart_today": llm_smart_today,
@@ -1077,6 +1405,8 @@ class Panel:
                 "max_study_day": cfg["agi.max_study_day"],
                 "creative_today": self._creative().creative_count_today(iid, now_ts) if iid else 0,
                 "max_creative_day": cfg["agi.max_creative_day"],
+                "research_today": self._research().research_count_today(iid, now_ts) if iid else 0,
+                "max_research_day": cfg["agi.max_research_day"],
                 "llm_today": llm_today,
                 "llm_smart_today": llm_smart_today,
                 "llm_embed_today": llm_embed_today,
@@ -1086,6 +1416,7 @@ class Panel:
         }
         self._attach_skill_snapshot(base, iid, now_ts)
         self._attach_advanced_snapshot(base, iid, now_ts)
+        self._attach_deep_snapshot(base, iid, now_ts)
         base["counters"]["studied_today"] = base["learning_stats"].get("studied_today", 0)
         return base
 
@@ -1932,6 +2263,313 @@ class Panel:
             "timeline": timeline,
             "budget_scale": scale,
         }
+
+    # ---------- глубокие когнитивные системы (Deep AGI Wave 3) ----------
+    @staticmethod
+    def _parse_opt_bool(val):
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        if isinstance(val, str):
+            s = val.strip().lower()
+            if s in ("1", "true", "yes", "on"):
+                return True
+            if s in ("0", "false", "no", "off"):
+                return False
+        raise ValueError("invalid boolean value")
+
+    def _parse_prospective_when(self, kind, when_str):
+        raw = str(when_str or "").strip()
+        if not raw:
+            return None
+        if kind == "anniversary":
+            m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", raw)
+            if m:
+                return {"month": int(m.group(2)), "day": int(m.group(3)), "origin_year": int(m.group(1))}
+            m = re.fullmatch(r"(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?", raw)
+            if m:
+                sched = {"month": int(m.group(2)), "day": int(m.group(1))}
+                if m.group(3):
+                    sched["origin_year"] = int(m.group(3))
+                return sched
+            m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", raw)
+            if m:
+                return {"month": int(m.group(1)), "day": int(m.group(2))}
+        mem = getattr(self.mind, "memory", None)
+        if mem is not None and callable(getattr(mem, "parse_when", None)):
+            due = mem.parse_when(raw, self.clock.time())
+            if due:
+                return {"due_ts": float(due)}
+        m_iv = re.search(r"(\d+(?:\.\d+)?)\s*(?:d|дн|д\b)", raw.lower())
+        if m_iv:
+            return {"interval_days": float(m_iv.group(1))}
+        return None
+
+    async def do_research_now(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса", "session": None}
+        topic = " ".join(str(b.get("topic") or "").split()).strip()[:200]
+        if not topic:
+            return self._json({"ok": False, "error": "нужна тема для исследования", "session": None}, status=400)
+        max_hops = None
+        if b.get("max_hops") not in (None, ""):
+            raw_mh = b.get("max_hops")
+            if isinstance(raw_mh, bool):
+                return self._json({"ok": False, "error": "некорректное число шагов (max_hops)"}, status=400)
+            try:
+                max_hops = clamp_mind_config("agi.research_hops", int(raw_mh))
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "некорректное число шагов (max_hops)"}, status=400)
+        res = await self._research().investigate(iid, self.mind, topic, max_hops=max_hops, force=True)
+        if not res:
+            return {
+                "ok": False,
+                "error": "не удалось провести исследование (нет активной модели или сбой)",
+                "session": None,
+            }
+        return {"ok": True, "session": self._format_research(res)}
+
+    async def do_ingest(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса", "doc": None}
+        url = str(b.get("url") or "").strip()
+        text = str(b.get("text") or "").strip()
+        if not url and not text:
+            return self._json(
+                {"ok": False, "error": "нужна ссылка (url) или текст (text)", "doc": None},
+                status=400,
+            )
+        ing = self._ingestion()
+        if url:
+            res = await ing.ingest_url(iid, url, mind=self.mind)
+        else:
+            title = " ".join(str(b.get("title") or "").split()).strip()[:140]
+            source_type = str(b.get("source_type") or "text").strip().lower()[:32] or "text"
+            source_ref = str(b.get("source_ref") or "panel").strip()[:300] or "panel"
+            res = await ing.ingest_text(
+                iid,
+                text,
+                title=title,
+                source_type=source_type,
+                source_ref=source_ref,
+                mind=self.mind,
+            )
+        if not isinstance(res, dict) or not res.get("ok"):
+            err = str((res or {}).get("error") or "не удалось усвоить материал")
+            status = 400 if err.startswith(("ssrf_blocked", "empty_")) else 200
+            return self._json({"ok": False, "error": err, "doc": None}, status=status)
+        doc = self._format_ingested_doc(res)
+        return {
+            "ok": True,
+            "id": int(doc.get("id") or 0),
+            "dedup": bool(res.get("dedup")),
+            "doc": doc,
+        }
+
+    async def do_prospective_add(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса", "item": None}
+        title = " ".join(str(b.get("title") or "").split()).strip()[:180]
+        if not title:
+            return self._json({"ok": False, "error": "нужно название события или ритма", "item": None}, status=400)
+        kind = str(b.get("kind") or "reminder").strip().lower()
+        if kind not in PROSPECTIVE_KINDS:
+            return self._json({"ok": False, "error": f"неизвестный тип: {kind}"}, status=400)
+        schedule = b.get("schedule")
+        if schedule is not None and not isinstance(schedule, dict):
+            return self._json({"ok": False, "error": "schedule должен быть объектом"}, status=400)
+        if not schedule and b.get("when"):
+            parsed_sched = self._parse_prospective_when(kind, b.get("when"))
+            if parsed_sched is None:
+                return self._json(
+                    {"ok": False, "error": "не удалось разобрать дату/расписание (формат ГГГГ-ММ-ДД или ДД.ММ)"},
+                    status=400,
+                )
+            schedule = parsed_sched
+        next_due = None
+        if b.get("next_due") not in (None, ""):
+            if isinstance(b["next_due"], bool):
+                return self._json({"ok": False, "error": "некорректный next_due"}, status=400)
+            try:
+                next_due = float(b["next_due"])
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "некорректный next_due"}, status=400)
+        prosp = self._prospective()
+        try:
+            item_id = prosp.add_item(
+                iid,
+                title,
+                kind=kind,
+                schedule=schedule,
+                source="panel",
+                next_due=next_due,
+            )
+        except ValueError as e:
+            return self._json({"ok": False, "error": str(e)[:200]}, status=400)
+        row = (
+            self.store.one("SELECT * FROM prospective_items WHERE id=? AND instance_id=?", item_id, iid)
+            if item_id
+            else None
+        )
+        return {
+            "ok": bool(item_id),
+            "id": int(item_id or 0),
+            "item": self._format_prospective(prosp._row_to_dict(row)) if row else None,
+        }
+
+    async def do_prospective_delete(self, b):
+        iid = self.owner_instance()
+        pid = self.num(b.get("id"))
+        if not (iid and pid):
+            return self._json({"ok": False, "error": "нужен id элемента"}, status=400)
+        if not self.store.val("SELECT id FROM prospective_items WHERE id=? AND instance_id=?", pid, iid):
+            return self._json({"ok": False, "error": "элемент не найден"}, status=404)
+        self._prospective().delete(iid, pid)
+        return {"ok": True, "id": pid}
+
+    async def do_calibrate_now(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса", "calibration": None}
+        cal = self._calibration()
+        res = await cal.calibrate(iid, mind=self.mind, force=True)
+        if not res:
+            return {"ok": False, "error": "не удалось откалибровать стиль", "calibration": None}
+        formatted = self._format_calibration(res)
+        history = [self._format_calibration(h) for h in cal.history(iid, limit=10)]
+        return {"ok": True, "calibration": formatted, "current": formatted, "history": history}
+
+    async def do_calibrate_rollback(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса", "calibration": None}
+        raw_ver = b.get("version") if "version" in b else b.get("to_version")
+        to_version = None
+        if raw_ver not in (None, ""):
+            if isinstance(raw_ver, bool):
+                return self._json({"ok": False, "error": "некорректный номер версии"}, status=400)
+            try:
+                to_version = int(raw_ver)
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "некорректный номер версии"}, status=400)
+            if to_version <= 0:
+                return self._json({"ok": False, "error": "номер версии должен быть положительным"}, status=400)
+        cal = self._calibration()
+        res = cal.rollback(iid, to_version=to_version)
+        if not res:
+            return self._json(
+                {"ok": False, "error": "нет подходящей версии для отката", "calibration": None},
+                status=404,
+            )
+        formatted = self._format_calibration(res)
+        history = [self._format_calibration(h) for h in cal.history(iid, limit=10)]
+        return {"ok": True, "calibration": formatted, "current": formatted, "history": history}
+
+    async def do_vault_sync(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса"}
+        mode = str(b.get("mode") or "sync").strip().lower()
+        if mode not in ("sync", "export", "import"):
+            return self._json(
+                {"ok": False, "error": f"неизвестный режим синхронизации: {mode}"},
+                status=400,
+            )
+        raw_dir = b.get("dir") if "dir" in b else b.get("vault_dir")
+        vault_dir = None
+        if raw_dir not in (None, ""):
+            if not isinstance(raw_dir, str):
+                return self._json({"ok": False, "error": "некорректный путь vault"}, status=400)
+            vault_dir = raw_dir.strip()
+            parts = vault_dir.replace("\\", "/").split("/")
+            if not vault_dir or "\x00" in vault_dir or ".." in Path(vault_dir).parts or ".." in parts:
+                return self._json(
+                    {"ok": False, "error": "небезопасный путь: path traversal запрещён"},
+                    status=400,
+                )
+        v = self._vault()
+        try:
+            if mode == "export":
+                res = v.export_vault(iid, vault_dir=vault_dir)
+            elif mode == "import":
+                res = v.import_vault(iid, vault_dir=vault_dir)
+            else:
+                res = v.sync(iid, vault_dir=vault_dir)
+            st = v.status(iid, vault_dir=vault_dir)
+        except ValueError as e:
+            return self._json({"ok": False, "error": str(e)[:200]}, status=400)
+        out = dict(res)
+        out["mode"] = mode
+        out["status"] = self._format_vault_status(st)
+        if out.get("disabled") and not out.get("error"):
+            out["error"] = "синхронизация Obsidian Vault выключена (agi.vault)"
+        return out
+
+    async def do_tool_toggle(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса", "tool": None}
+        name = str(b.get("name") or b.get("tool") or "").strip().lower()
+        if not name:
+            return self._json({"ok": False, "error": "нужно имя инструмента (name)"}, status=400)
+        try:
+            enabled = (
+                self._parse_opt_bool(b["enabled"])
+                if "enabled" in b
+                else (self._parse_opt_bool(b["on"]) if "on" in b else None)
+            )
+            require_confirm = self._parse_opt_bool(b["require_confirm"]) if "require_confirm" in b else None
+        except ValueError:
+            return self._json({"ok": False, "error": "некорректное булево значение"}, status=400)
+        tools = self._tools()
+        if enabled is None and require_confirm is None:
+            cur_tool = next((t for t in tools.list_tools(iid) if t["name"] == name), None)
+            if cur_tool is None:
+                return self._json({"ok": False, "error": f"инструмент не найден: {name}"}, status=404)
+            enabled = not bool(cur_tool["enabled"])
+        updated = tools.set_permission(iid, name, enabled=enabled, require_confirm=require_confirm)
+        if not updated:
+            return self._json({"ok": False, "error": f"инструмент не найден: {name}"}, status=404)
+        return {
+            "ok": True,
+            "tool": self._format_tool(updated),
+            "tools": [self._format_tool(t) for t in tools.list_tools(iid)],
+        }
+
+    async def do_tool_run(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса", "result": None}
+        name = str(b.get("name") or b.get("tool") or "").strip().lower()
+        if not name:
+            return self._json({"ok": False, "error": "нужно имя инструмента (name)"}, status=400)
+        args = b.get("args")
+        if args is None:
+            args = {}
+        elif not isinstance(args, dict):
+            return self._json({"ok": False, "error": "args должен быть JSON-объектом"}, status=400)
+        try:
+            confirmed = bool(self._parse_opt_bool(b.get("confirmed", False)))
+        except ValueError:
+            return self._json({"ok": False, "error": "некорректное значение confirmed"}, status=400)
+        res = await self._tools().execute(
+            iid,
+            name,
+            args=args,
+            confirmed=confirmed,
+            mind=self.mind,
+        )
+        out = dict(res)
+        out["tool"] = name
+        if str(out.get("error") or "").startswith("unknown_tool:"):
+            return self._json(out, status=404)
+        return out
 
     async def do_mc_action(self, b):
         mc = self.mind.platforms.get("minecraft")

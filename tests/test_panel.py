@@ -8,6 +8,7 @@ import hmac
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlencode
@@ -27,15 +28,22 @@ from pur.cognition import (  # noqa: E402
     MIND_CONFIG_BOUNDS,
     AffectiveMemory,
     CognitiveEngine,
+    CognitiveEventBus,
     CreativeStudio,
+    DeepResearcher,
+    DocumentIngestor,
     EpistemicVigilance,
     LearningEngine,
     NarrativeIdentity,
+    ObsidianVaultSync,
+    ProspectiveMemory,
     ReasoningEngine,
     SelfDiagnostics,
     SkillLibrary,
     SocialGraph,
+    StyleCalibrator,
     TheoryOfMind,
+    ToolRegistry,
 )
 from pur.llm import Gateway, Provider  # noqa: E402
 from pur.clock import FakeClock  # noqa: E402
@@ -53,6 +61,7 @@ class FakeGateway(Gateway):
         self.queue = self.fake.queue
         self.embed_calls = []
         self._bg_n = 0
+        self._cal_n = 0
 
     async def chat(self, role, messages, **kw):
         self._stat(role, self.chain(role)[0][0], self.providers["main"], True, 0.5, 100, 10)
@@ -107,6 +116,70 @@ class FakeGateway(Gateway):
                     "verdict": "verified",
                     "reliability": 0.88,
                     "evidence": "Подтверждено точными физическими справочниками.",
+                }, ensure_ascii=False)
+            if "[RESEARCH_PLAN]" in joined:
+                return json.dumps({
+                    "queries": ["квазары радиоастрономия"],
+                    "focus": "природа и механизм излучения квазаров",
+                    "stop": False,
+                }, ensure_ascii=False)
+            if "[RESEARCH_SYNTH]" in joined:
+                return json.dumps({
+                    "summary": "Квазары — сверхяркие активные ядра галактик, питаемые аккрецией вещества на сверхмассивную чёрную дыру.",
+                    "concepts": [
+                        {
+                            "name": "Квазары",
+                            "domain": "science",
+                            "summary": "Активные ядра галактик с релятивистскими джетами и огромной светимостью",
+                            "gaps": ["механизм формирования релятивистских джетов"],
+                        }
+                    ],
+                    "links": [],
+                    "claims": [
+                        {"claim": "Квазары питаются аккрецией вещества на сверхмассивную чёрную дыру", "reliability": 0.9}
+                    ],
+                    "gaps_left": [],
+                    "done": True,
+                }, ensure_ascii=False)
+            if "[DOC_INGEST]" in joined:
+                return json.dumps({
+                    "title": "Конспект по фотонике",
+                    "summary": "Фотоника изучает генерацию, передачу и детектирование фотонов в оптических системах.",
+                    "concepts": [
+                        {
+                            "name": "Фотоника",
+                            "domain": "science",
+                            "summary": "Раздел физики и техники об управлении потоками фотонов",
+                            "gaps": ["интегральные фотонные чипы"],
+                        }
+                    ],
+                    "claims": [
+                        {"claim": "Скорость фотона в вакууме составляет 299792458 м/с", "reliability": 0.95}
+                    ],
+                    "calc_expressions": ["299792458 / 1e6"],
+                }, ensure_ascii=False)
+            if "[CALIBRATE_STYLE]" in joined:
+                self._cal_n += 1
+                if self._cal_n == 1:
+                    return json.dumps({
+                        "params": {
+                            "verbosity": 0.12,
+                            "humor": 0.55,
+                            "analogy_depth": 0.58,
+                            "curiosity_rate": 1.08,
+                            "directness": 0.56,
+                        },
+                        "changelog": "Первая калибровка: чуть живее аналогии и лёгкий юмор.",
+                    }, ensure_ascii=False)
+                return json.dumps({
+                    "params": {
+                        "verbosity": -0.02,
+                        "humor": 0.42,
+                        "analogy_depth": 0.65,
+                        "curiosity_rate": 1.15,
+                        "directness": 0.68,
+                    },
+                    "changelog": "Вторая калибровка: лаконичнее и прямее в ответах.",
                 }, ensure_ascii=False)
         return await self.fake.chat(role, messages, **kw)
 
@@ -1100,6 +1173,283 @@ async def main():
               and store.val("SELECT id FROM affective_tags WHERE id=?", other_af_id) == other_af_id
               and not leaked,
               "изоляция instance_id: чужие проекты, утверждения, аффект и узлы графа нельзя читать, менять или удалять")
+
+        # ---------- Слой 9 (Deep AGI Wave 3): 8 новых систем, 9 POST-эндпоинтов, CSRF и изоляция ----------
+        # 42. UI-токены для всех 8 новых тумблеров, 2 конфигов, подвкладки «Системы» и кнопок управления
+        deep_ui_tokens = (
+            "Шина событий разума",
+            "Режим System 2",
+            "Deep Research",
+            "Ритмы и календарь",
+            "Калибровка стиля",
+            "Чтение ссылок/документов",
+            "Obsidian Vault",
+            "Реестр инструментов",
+            "agi.max_research_day",
+            "agi.research_hops",
+            "Системы",
+            "Исследовать",
+            "Загрузить в память",
+            "Калибровать сейчас",
+            "Откатить",
+            "Синхронизировать",
+            "Экспорт",
+        )
+        check(all(tok in html_page for tok in deep_ui_tokens),
+              "UI содержит все 8 новых Deep AGI тумблеров, research-конфиги, подвкладку «Системы» и элементы управления")
+
+        # 43. GET /api/mind при cognition=None всегда возвращает все 7 новых ключей Deep AGI
+        deep_keys = ("event_bus", "research", "prospective", "calibration", "ingested_docs", "vault", "tools")
+        check(all(k in m_none for k in deep_keys)
+              and isinstance(m_none["event_bus"], dict)
+              and "recent" in m_none["event_bus"] and "stats" in m_none["event_bus"]
+              and isinstance(m_none["research"], dict) and "sessions" in m_none["research"]
+              and isinstance(m_none["prospective"], dict) and "items" in m_none["prospective"]
+              and isinstance(m_none["calibration"], dict)
+              and "current" in m_none["calibration"] and "history" in m_none["calibration"]
+              and isinstance(m_none["ingested_docs"], dict) and "docs" in m_none["ingested_docs"]
+              and isinstance(m_none["vault"], dict) and "dir" in m_none["vault"]
+              and isinstance(m_none["tools"], list) and len(m_none["tools"]) >= 7,
+              "GET /api/mind при cognition=None всегда возвращает event_bus, research, prospective, calibration, ingested_docs, vault, tools")
+
+        # 44. Все 8 новых Deep AGI тумблеров через POST /api/mind_toggle
+        deep_toggles = (
+            "agi.event_bus", "agi.system2", "agi.deep_research", "agi.prospective",
+            "agi.calibration", "agi.ingestion", "agi.vault", "agi.tools",
+        )
+        deep_tog_ok = True
+        for tk in deep_toggles:
+            r_off = (await c.post("/api/mind_toggle", json={"key": tk, "on": False}, headers=H)).json()
+            r_on = (await c.post("/api/mind_toggle", json={"key": tk, "on": True}, headers=H)).json()
+            if not (r_off["ok"] and r_off["toggles"][tk] is False and r_on["ok"] and r_on["toggles"][tk] is True):
+                deep_tog_ok = False
+        check(deep_tog_ok, "POST /api/mind_toggle переключает все 8 новых Deep AGI тумблеров")
+
+        # 45. Клампинг agi.max_research_day [0, 6] и agi.research_hops [1, 4]
+        r_res_lo = (await c.post("/api/mind_config", json={"config": {
+            "agi.max_research_day": -5, "agi.research_hops": 0,
+        }}, headers=H)).json()
+        r_res_hi = (await c.post("/api/mind_config", json={"config": {
+            "agi.max_research_day": 99, "agi.research_hops": 99,
+        }}, headers=H)).json()
+        check(r_res_lo["ok"] and r_res_lo["config"]["agi.max_research_day"] == 0 and r_res_lo["config"]["agi.research_hops"] == 1
+              and r_res_hi["ok"] and r_res_hi["config"]["agi.max_research_day"] == 6 and r_res_hi["config"]["agi.research_hops"] == 4
+              and store.setting("agi.max_research_day") == "6" and store.setting("agi.research_hops") == "4",
+              "POST /api/mind_config жёстко клампит agi.max_research_day [0,6] и agi.research_hops [1,4]")
+        await c.post("/api/mind_config", json={"config": {"agi.max_research_day": 2, "agi.research_hops": 3}}, headers=H)
+
+        # 46. POST /api/research_now (валидация пустой темы + реальный запуск исследования)
+        res_empty = await c.post("/api/research_now", json={"topic": "   "}, headers=H)
+        res_ok = (await c.post("/api/research_now", json={"topic": "Квазары", "max_hops": 2}, headers=H)).json()
+        check(res_empty.status_code == 400
+              and res_ok["ok"] is True and res_ok["session"] is not None
+              and res_ok["session"]["status"] == "done"
+              and res_ok["session"]["hops"] >= 1
+              and "Квазары" in (res_ok["session"]["concepts_created"] or [])
+              and "аккрец" in (res_ok["session"]["summary"] or "").lower()
+              and store.val("SELECT COUNT(*) FROM research_sessions WHERE instance_id=?", iid) >= 1,
+              "POST /api/research_now отклоняет пустую тему (400) и проводит многошаговое исследование с сохранением понятий")
+
+        # 47. POST /api/ingest (пустой запрос 400, SSRF 400, текст + дедупликация, URL через stub fetcher)
+        ing_empty = await c.post("/api/ingest", json={}, headers=H)
+        ing_ssrf = await c.post("/api/ingest", json={"url": "http://127.0.0.1/admin"}, headers=H)
+        sample_doc = (
+            "# Фотоника\n"
+            "Фотоника изучает генерацию, передачу и детектирование фотонов. "
+            "Скорость света в вакууме равна 299792458 м/с, что задаёт базовый масштаб в оптике."
+        )
+        ing_txt = (await c.post("/api/ingest", json={
+            "text": sample_doc, "title": "Конспект по фотонике", "source_type": "text",
+        }, headers=H)).json()
+        ing_dup = (await c.post("/api/ingest", json={
+            "text": sample_doc, "title": "Конспект по фотонике", "source_type": "text",
+        }, headers=H)).json()
+
+        # Проверка ветки url с офлайн-заглушкой fetcher (без реальной сети)
+        async def _stub_url_fetch(u):
+            html = b"<html><head><title>Optics Note</title></head><body><p>Laser interferometry measures sub-nanometer displacement.</p></body></html>"
+            return html, "text/html", u
+
+        had_cog_ing = hasattr(mind.cognition, "ingestion")
+        orig_cog_ing = getattr(mind.cognition, "ingestion", None)
+        mind.cognition.ingestion = DocumentIngestor(store, clock, fetcher=_stub_url_fetch)
+        try:
+            ing_url = (await c.post("/api/ingest", json={"url": "https://example.org/optics"}, headers=H)).json()
+        finally:
+            if had_cog_ing:
+                mind.cognition.ingestion = orig_cog_ing
+            else:
+                delattr(mind.cognition, "ingestion")
+
+        check(ing_empty.status_code == 400
+              and ing_ssrf.status_code == 400 and ing_ssrf.json()["ok"] is False
+              and ing_txt["ok"] is True and ing_txt["dedup"] is False
+              and ing_txt["doc"]["chunks_count"] >= 1
+              and "Фотоника" in (ing_txt["doc"]["concepts_extracted"] or [])
+              and ing_dup["ok"] is True and ing_dup["dedup"] is True and ing_dup["id"] == ing_txt["id"]
+              and ing_url["ok"] is True and ing_url["doc"]["source_type"] == "url",
+              "POST /api/ingest отклоняет пустой ввод и SSRF (400), усваивает текст (с дедупликацией) и URL в SM-2")
+
+        # 48. POST /api/prospective_add и POST /api/prospective_delete
+        pr_empty = await c.post("/api/prospective_add", json={"title": "  "}, headers=H)
+        pr_badkind = await c.post("/api/prospective_add", json={"title": "Тест", "kind": "unknown"}, headers=H)
+        pr_ann = (await c.post("/api/prospective_add", json={
+            "title": "День запуска Пур", "kind": "anniversary", "schedule": {"month": 11, "day": 10},
+        }, headers=H)).json()
+        pr_rem = (await c.post("/api/prospective_add", json={
+            "title": "Посмотреть звёзды вечером", "kind": "reminder", "when": "2026-11-10 21:00",
+        }, headers=H)).json()
+        pr_del = (await c.post("/api/prospective_delete", json={"id": pr_rem["id"]}, headers=H)).json()
+        pr_del_miss = await c.post("/api/prospective_delete", json={"id": 999999}, headers=H)
+        check(pr_empty.status_code == 400 and pr_badkind.status_code == 400
+              and pr_ann["ok"] is True and pr_ann["item"]["source"] == "panel"
+              and pr_ann["item"]["next_due"] is not None and bool(pr_ann["item"]["next_due_str"])
+              and pr_rem["ok"] is True and pr_rem["item"]["next_due"] is not None
+              and pr_del["ok"] is True and store.val("SELECT id FROM prospective_items WHERE id=?", pr_rem["id"]) is None
+              and pr_del_miss.status_code == 404,
+              "POST /api/prospective_add и /api/prospective_delete создают, валидируют и удаляют ритмы/даты")
+
+        # 49. POST /api/calibrate_now и POST /api/calibrate_rollback (предыдущая и явная версия)
+        cal_rb_empty = await c.post("/api/calibrate_rollback", json={}, headers=H)
+        cal1 = (await c.post("/api/calibrate_now", json={}, headers=H)).json()
+        cal2 = (await c.post("/api/calibrate_now", json={}, headers=H)).json()
+        cal_rb1 = (await c.post("/api/calibrate_rollback", json={}, headers=H)).json()
+        cal_rb2 = (await c.post("/api/calibrate_rollback", json={"version": 2}, headers=H)).json()
+        check(cal_rb_empty.status_code == 404
+              and cal1["ok"] is True and cal1["calibration"]["version"] == 1
+              and cal2["ok"] is True and cal2["calibration"]["version"] == 2
+              and cal1["calibration"]["params"] != cal2["calibration"]["params"]
+              and cal_rb1["ok"] is True and cal_rb1["calibration"]["version"] == 1
+              and cal_rb1["calibration"]["params"] == cal1["calibration"]["params"]
+              and cal_rb2["ok"] is True and cal_rb2["calibration"]["version"] == 2
+              and cal_rb2["calibration"]["params"] == cal2["calibration"]["params"],
+              "POST /api/calibrate_now и /api/calibrate_rollback версионируют стиль и чисто откатываются")
+
+        # 50. POST /api/vault_sync (в tempfile.TemporaryDirectory + защита от path traversal 400)
+        vs_bad1 = await c.post("/api/vault_sync", json={"mode": "sync", "dir": "../escape"}, headers=H)
+        vs_bad2 = await c.post("/api/vault_sync", json={"mode": "export", "dir": "sub/../../etc"}, headers=H)
+        vs_badmode = await c.post("/api/vault_sync", json={"mode": "destroy"}, headers=H)
+        with tempfile.TemporaryDirectory() as tmp_vault:
+            vs_exp = (await c.post("/api/vault_sync", json={"mode": "export", "dir": tmp_vault}, headers=H)).json()
+            md_files = list(Path(tmp_vault).rglob("*.md"))
+            # Вносим ручную правку в один из экспортированных файлов понятий и проверяем двусторонний sync
+            concept_mds = sorted((Path(tmp_vault) / "concepts").glob("*.md"))
+            edited_marker = "Ручная заметка из Obsidian для проверки импорта."
+            if concept_mds:
+                orig_md = concept_mds[0].read_text(encoding="utf-8")
+                patched_md = orig_md.replace("## Понимание\n", f"## Понимание\n{edited_marker} ", 1)
+                concept_mds[0].write_text(patched_md, encoding="utf-8", newline="\n")
+            vs_sync = (await c.post("/api/vault_sync", json={"mode": "sync", "dir": tmp_vault}, headers=H)).json()
+            imported_in_db = store.val(
+                "SELECT COUNT(*) FROM concepts WHERE instance_id=? AND summary LIKE ?",
+                iid, f"%{edited_marker}%",
+            )
+        check(vs_bad1.status_code == 400 and vs_bad2.status_code == 400 and vs_badmode.status_code == 400
+              and vs_exp["ok"] is True and vs_exp["exported"] >= 1 and len(md_files) >= 1
+              and vs_sync["ok"] is True and vs_sync["imported"] >= 1 and int(imported_in_db or 0) >= 1,
+              "POST /api/vault_sync блокирует path traversal (400), экспортирует .md и импортирует ручные правки")
+
+        # 51. POST /api/tool_toggle и POST /api/tool_run (включая выключение и confirm-gate)
+        tt_miss = await c.post("/api/tool_toggle", json={"name": "no_such_tool", "enabled": False}, headers=H)
+        tr_miss = await c.post("/api/tool_run", json={"name": "no_such_tool", "args": {}}, headers=H)
+        tr_calc1 = (await c.post("/api/tool_run", json={"name": "calc", "args": {"code": "6 * 7"}}, headers=H)).json()
+        tt_off = (await c.post("/api/tool_toggle", json={"name": "calc", "enabled": False}, headers=H)).json()
+        tr_dis = (await c.post("/api/tool_run", json={"name": "calc", "args": {"code": "1 + 1"}}, headers=H)).json()
+        tt_conf = (await c.post("/api/tool_toggle", json={"name": "calc", "enabled": True, "require_confirm": True}, headers=H)).json()
+        tr_need_c = (await c.post("/api/tool_run", json={"name": "calc", "args": {"code": "21 * 2"}}, headers=H)).json()
+        tr_with_c = (await c.post("/api/tool_run", json={"name": "calc", "args": {"code": "21 * 2"}, "confirmed": True}, headers=H)).json()
+        await c.post("/api/tool_toggle", json={"name": "calc", "enabled": True, "require_confirm": False}, headers=H)
+        check(tt_miss.status_code == 404 and tr_miss.status_code == 404
+              and tr_calc1["ok"] is True and tr_calc1["result"]["result"] == "42"
+              and tt_off["ok"] is True and tt_off["tool"]["enabled"] is False
+              and tr_dis["ok"] is False and "tool_disabled" in tr_dis["error"]
+              and tt_conf["ok"] is True and tt_conf["tool"]["require_confirm"] is True
+              and tr_need_c["ok"] is False and tr_need_c.get("needs_confirm") is True
+              and tr_with_c["ok"] is True and tr_with_c["result"]["result"] == "42",
+              "POST /api/tool_toggle и /api/tool_run управляют правами, выполняют calc и соблюдают require_confirm")
+
+        # 52. Event Bus + полный обогащённый GET /api/mind для всех 7 новых Deep AGI секций
+        eb_eng = CognitiveEventBus(store, clock)
+        eb_eng.subscribe("research_done", lambda ev: True, name="narrative_touch")
+        eb_eng.emit(iid, "research_done", {"topic": "Квазары"}, source="research")
+
+        mind_deep = (await c.get("/api/mind", headers=H)).json()
+        calc_tool_entry = next((t for t in mind_deep["tools"] if t["name"] == "calc"), None)
+        check(len(mind_deep["event_bus"]["recent"]) >= 1
+              and mind_deep["event_bus"]["stats"]["total"] >= 1
+              and "narrative_touch" in (mind_deep["event_bus"]["recent"][0]["handled_by"] or [])
+              and len(mind_deep["research"]["sessions"]) >= 1
+              and len(mind_deep["prospective"]["items"]) >= 1
+              and mind_deep["calibration"]["current"]["version"] == 2
+              and len(mind_deep["calibration"]["history"]) >= 2
+              and len(mind_deep["ingested_docs"]["docs"]) >= 2
+              and isinstance(mind_deep["vault"], dict) and "dir" in mind_deep["vault"]
+              and calc_tool_entry is not None and calc_tool_entry["calls_count"] >= 2
+              and "research_today" in mind_deep["counters"] and "max_research_day" in mind_deep["counters"],
+              "GET /api/mind возвращает заполненные event_bus, research, prospective, calibration, ingested_docs, vault, tools")
+
+        # 53. CSRF защита (403) на всех 9 новых POST-эндпоинтах Deep AGI Wave 3
+        csrf_deep_eps = [
+            ("/api/research_now", {"topic": "csrf topic"}),
+            ("/api/ingest", {"text": "csrf text"}),
+            ("/api/prospective_add", {"title": "csrf reminder"}),
+            ("/api/prospective_delete", {"id": pr_ann["id"]}),
+            ("/api/calibrate_now", {}),
+            ("/api/calibrate_rollback", {}),
+            ("/api/vault_sync", {"mode": "export"}),
+            ("/api/tool_toggle", {"name": "calc", "enabled": False}),
+            ("/api/tool_run", {"name": "calc", "args": {"code": "1+1"}}),
+        ]
+        csrf_deep_st = [(await c.post(ep, json=payload)).status_code for ep, payload in csrf_deep_eps]
+        check(all(st == 403 for st in csrf_deep_st),
+              f"CSRF отклоняет все {len(csrf_deep_eps)} новых Deep AGI POST-эндпоинтов без заголовка (403)")
+
+        # 54. Кросс-инстанс изоляция instance_id для всех новых Deep AGI таблиц и эндпоинтов
+        other_prosp_id = ProspectiveMemory(store, clock).add_item(
+            other_iid, "Чужое секретное напоминание", kind="reminder", schedule={"due_ts": clock.time() + 3600}, source="panel"
+        )
+        eb_eng.emit(other_iid, "research_done", {"topic": "Чужая тайна"}, source="other")
+        store.run(
+            "INSERT INTO research_sessions(instance_id, topic, status, hops, queries, sources, summary, gaps_left, concepts_created, created, updated) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            other_iid, "Чужое секретное исследование", "done", 1, "[]", "[]", "секрет", "[]", "[]", clock.time(), clock.time(),
+        )
+        store.run(
+            "INSERT INTO ingested_docs(instance_id, source_type, source_ref, content_hash, title, summary, chunks_count, concepts_extracted, ts) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            other_iid, "text", "other", "other-hash-999", "Чужой секретный документ", "секрет", 1, "[]", clock.time(),
+        )
+        store.run(
+            "INSERT INTO style_calibration(instance_id, version, params, metrics, changelog, active, created) "
+            "VALUES(?,?,?,?,?,1,?)",
+            other_iid, 99, json.dumps({"verbosity": 0.5, "humor": 0.5, "analogy_depth": 0.5, "curiosity_rate": 1.0, "directness": 0.5}),
+            "{}", "Чужая калибровка", clock.time(),
+        )
+        other_tools = ToolRegistry(store, clock)
+        other_tools.register_builtin_tools(mind)
+        other_tools.set_permission(other_iid, "calc", enabled=False)
+
+        r_opr_del = await c.post("/api/prospective_delete", json={"id": other_prosp_id}, headers=H)
+        r_ocal_rb = await c.post("/api/calibrate_rollback", json={"version": 99}, headers=H)
+        mind_deep_iso = (await c.get("/api/mind", headers=H)).json()
+        owner_calc = next((t for t in mind_deep_iso["tools"] if t["name"] == "calc"), None)
+        other_calc_enabled = store.val(
+            "SELECT enabled FROM tool_permissions WHERE instance_id=? AND tool_name='calc'", other_iid
+        )
+        deep_leaked = (
+            any(ev.get("payload", {}).get("topic") == "Чужая тайна" for ev in mind_deep_iso["event_bus"]["recent"])
+            or any("Чужое" in s.get("topic", "") for s in mind_deep_iso["research"]["sessions"])
+            or any(it["id"] == other_prosp_id for it in mind_deep_iso["prospective"]["items"])
+            or any(h["version"] == 99 for h in mind_deep_iso["calibration"]["history"])
+            or any("Чужой" in d.get("title", "") for d in mind_deep_iso["ingested_docs"]["docs"])
+        )
+        check(r_opr_del.status_code == 404
+              and r_ocal_rb.status_code == 404
+              and store.val("SELECT id FROM prospective_items WHERE id=?", other_prosp_id) == other_prosp_id
+              and owner_calc is not None and owner_calc["enabled"] is True
+              and other_calc_enabled == 0
+              and not deep_leaked,
+              "изоляция instance_id: чужие события шины, исследования, ритмы, калибровки, документы и права инструментов изолированы")
     await panel.stop()
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)
