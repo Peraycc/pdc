@@ -306,6 +306,25 @@ async def main():
     res_c = await Runner(llm_factory=lambda st, cl: HypLLM(st, cl, True), reply_timeout=30, seed=1).run(custom_sc)
     check(res_c["ok"], f"посев concepts/claims/interests/calibration + expect(action_used, concepts_min, hypotheses_min, claims_disputed_min)")
 
+    # регрессия: Runner изолирован от TG_ALLOWED_IDS и OWNER_TG из .env
+    from pur import config
+    prev_allowed, prev_admins, prev_owner = config.TG_ALLOWED, config.TG_ADMINS, config.OWNER_TG
+    try:
+        config.TG_ALLOWED = {"999999"}
+        config.TG_ADMINS = {"999999"}
+        config.OWNER_TG = "999999"
+        res_iso = await Runner(
+            llm_factory=lambda st, cl: ScenarioLLM(st, cl, True),
+            reply_timeout=30,
+            seed=1,
+        ).run(next(s for s in scs if s["id"] == "system2_dilemma"))
+        check(
+            res_iso["ok"] and res_iso["calls"] >= 1,
+            f"Runner отвечает при чужом TG_ALLOWED_IDS/OWNER_TG: calls={res_iso['calls']}, ok={res_iso['ok']}",
+        )
+    finally:
+        config.TG_ALLOWED, config.TG_ADMINS, config.OWNER_TG = prev_allowed, prev_admins, prev_owner
+
     print(f"\n{sum(ok)}/{len(ok)} проверок пройдено")
     return all(ok)
 

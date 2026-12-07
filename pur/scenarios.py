@@ -166,6 +166,9 @@ class Runner:
         llm.chat = chat
         rng = random.Random(self.seed) if self.seed is not None else None
         mind, life = build({"telegram": plat}, clock=clock, store=store, llm=llm, search=search, rng=rng)
+        mind.is_allowed = lambda platform, ext_id: True
+        mind.is_admin = lambda platform, ext_id: True
+        mind.ident.owner_accounts = lambda: {("telegram", "111")}
         store.set_setting("fast", "0")  # сценарии — всегда с её жизнью: сон, глушь, паузы (даже если в .env FAST_MODE=1)
         # он, разговор и копия её жизни — без первого сообщения
         uid = mind.ident.user_for("telegram", "111", "Алекс")
