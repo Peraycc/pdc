@@ -29,6 +29,14 @@ AGI_TOGGLES: tuple[str, ...] = (
     "agi.sandbox",
     "agi.social_graph",
     "agi.auto_budget",
+    "agi.event_bus",
+    "agi.system2",
+    "agi.deep_research",
+    "agi.prospective",
+    "agi.calibration",
+    "agi.ingestion",
+    "agi.vault",
+    "agi.tools",
 )
 
 MIND_CONFIG_BOUNDS: dict[str, tuple[int, int]] = {
@@ -41,6 +49,8 @@ MIND_CONFIG_BOUNDS: dict[str, tuple[int, int]] = {
     "agi.max_study_day": (0, 12),
     "agi.creative_min": (30, 1440),
     "agi.max_creative_day": (0, 6),
+    "agi.max_research_day": (0, 6),
+    "agi.research_hops": (1, 4),
 }
 
 _MIND_CONFIG_ATTRS: dict[str, str] = {
@@ -53,11 +63,14 @@ _MIND_CONFIG_ATTRS: dict[str, str] = {
     "agi.max_study_day": "AGI_MAX_STUDY_DAY",
     "agi.creative_min": "AGI_CREATIVE_MIN",
     "agi.max_creative_day": "AGI_MAX_CREATIVE_DAY",
+    "agi.max_research_day": "AGI_MAX_RESEARCH_DAY",
+    "agi.research_hops": "AGI_RESEARCH_HOPS",
 }
 
 _TOGGLE_CONFIG_ATTRS: dict[str, str] = {
     "agi.sandbox": "AGI_SANDBOX_ENABLED",
     "agi.auto_budget": "AGI_AUTO_BUDGET",
+    "agi.system2": "AGI_SYSTEM2_ENABLED",
 }
 
 COGNITION_BIAS_KEY: str = "cognition_bias"
@@ -713,3 +726,235 @@ class SelfDiagnosticsProto(Protocol):
     def history(self, iid: int, days: int = 14) -> list[dict[str, Any]]: ...
 
     def latest(self, iid: int) -> dict[str, Any] | None: ...
+
+
+@runtime_checkable
+class EventBusProto(Protocol):
+    def subscribe(self, event_type: str, handler: Any, name: str = "") -> Any: ...
+
+    def emit(
+        self,
+        iid: int,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+        source: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def recent(
+        self,
+        iid: int,
+        event_type: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]: ...
+
+
+@runtime_checkable
+class DeliberationProto(Protocol):
+    def should_deliberate(
+        self,
+        iid: int,
+        user_text: str,
+        tom: dict[str, Any] | None = None,
+        conflicts: Sequence[Any] | None = None,
+        mood_v: float = 0.0,
+    ) -> bool: ...
+
+    async def deliberate(
+        self,
+        iid: int,
+        mind: Any,
+        situation: str,
+        user_text: str,
+        tom: dict[str, Any] | None = None,
+        beliefs: Sequence[Any] | None = None,
+        conflicts: Sequence[Any] | None = None,
+        affect: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    def render_prompt(
+        self,
+        result: dict[str, Any] | None,
+        max_chars: int = 320,
+    ) -> str: ...
+
+
+@runtime_checkable
+class DeepResearchProto(Protocol):
+    async def run(
+        self,
+        iid: int,
+        mind: Any,
+        topic: str,
+        max_hops: int | None = None,
+        now: float | None = None,
+        force: bool = False,
+    ) -> dict[str, Any] | None: ...
+
+    def list_sessions(
+        self,
+        iid: int,
+        status: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]: ...
+
+    def get_session(self, iid: int, session_id: int) -> dict[str, Any] | None: ...
+
+    def render_prompt(
+        self,
+        iid: int,
+        query: str = "",
+        max_chars: int = 320,
+    ) -> str: ...
+
+
+@runtime_checkable
+class ProspectiveMemoryProto(Protocol):
+    def upsert(
+        self,
+        iid: int,
+        title: str,
+        kind: str = "rhythm",
+        schedule: dict[str, Any] | None = None,
+        next_due: float | None = None,
+        user_id: int | None = None,
+        confidence: float = 0.6,
+        source: str = "auto",
+        now: float | None = None,
+    ) -> int: ...
+
+    def detect_rhythms(
+        self,
+        iid: int,
+        user_id: int | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def due(
+        self,
+        iid: int,
+        now: float | None = None,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]: ...
+
+    def mark_triggered(
+        self,
+        iid: int,
+        item_id: int,
+        now: float | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    def list_items(
+        self,
+        iid: int,
+        status: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]: ...
+
+    def render_prompt(
+        self,
+        iid: int,
+        now: float | None = None,
+        max_chars: int = 260,
+    ) -> str: ...
+
+
+@runtime_checkable
+class StyleCalibrationProto(Protocol):
+    def current(self, iid: int) -> dict[str, Any]: ...
+
+    async def calibrate(
+        self,
+        iid: int,
+        mind: Any,
+        now: float | None = None,
+        force: bool = False,
+    ) -> dict[str, Any] | None: ...
+
+    def rollback(
+        self,
+        iid: int,
+        version: int | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    def history(self, iid: int, limit: int = 10) -> list[dict[str, Any]]: ...
+
+    def render_prompt(self, iid: int, max_chars: int = 240) -> str: ...
+
+
+@runtime_checkable
+class DocumentIngestorProto(Protocol):
+    async def ingest_text(
+        self,
+        iid: int,
+        mind: Any,
+        text: str,
+        title: str = "",
+        source_type: str = "text",
+        source_ref: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def ingest_file(
+        self,
+        iid: int,
+        mind: Any,
+        path: str,
+        now: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def ingest_url(
+        self,
+        iid: int,
+        mind: Any,
+        url: str,
+        now: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def list_docs(self, iid: int, limit: int = 20) -> list[dict[str, Any]]: ...
+
+
+@runtime_checkable
+class VaultSyncProto(Protocol):
+    def export_vault(self, iid: int, now: float | None = None) -> dict[str, Any]: ...
+
+    def import_vault(self, iid: int, now: float | None = None) -> dict[str, Any]: ...
+
+    def sync(self, iid: int, now: float | None = None) -> dict[str, Any]: ...
+
+    def status(self, iid: int) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class ToolRegistryProto(Protocol):
+    def register(
+        self,
+        name: str,
+        handler: Any,
+        description: str = "",
+        schema: dict[str, Any] | None = None,
+        require_confirm: bool = False,
+    ) -> None: ...
+
+    def list_tools(self, iid: int | None = None) -> list[dict[str, Any]]: ...
+
+    def set_permission(
+        self,
+        iid: int,
+        tool_name: str,
+        enabled: bool | None = None,
+        require_confirm: bool | None = None,
+        config_patch: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+
+    async def call(
+        self,
+        iid: int,
+        tool_name: str,
+        args: dict[str, Any] | None = None,
+        confirmed: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def render_prompt(self, iid: int, max_chars: int = 320) -> str: ...

@@ -134,6 +134,7 @@ class Identity:
         self.store.run("UPDATE accounts SET user_id=? WHERE user_id=?", target, user_id)
         self.store.run("UPDATE messages SET user_id=? WHERE user_id=?", target, user_id)
         self.store.run("UPDATE beliefs SET about_user_id=? WHERE about_user_id=?", target, user_id)
+        self.store.run("UPDATE prospective_items SET user_id=? WHERE user_id=?", target, user_id)
         old_inst = self.store.val("SELECT id FROM instances WHERE owner_id=?", user_id)
         target_inst = self.instance_for(target, create=False)
         for mm in self.store.all("SELECT * FROM mental_models WHERE user_id=?", user_id):
@@ -214,7 +215,10 @@ class Identity:
                           "creative_projects", "goals", "beliefs", "embeddings",
                           "hypotheses", "concept_links", "concepts", "skills", "mental_models",
                           "social_edges", "group_profiles", "affective_tags", "life_chapters",
-                          "interests", "epistemic_claims", "diagnostics_log"):
+                          "interests", "epistemic_claims", "diagnostics_log",
+                          "cognition_events", "research_sessions", "prospective_items",
+                          "style_calibration", "ingested_docs", "vault_sync_state",
+                          "tool_permissions"):
                 self.store.run(f"DELETE FROM {table} WHERE instance_id=?", old_inst)
             self.store.run("DELETE FROM instances WHERE id=?", old_inst)
         self.store.run("DELETE FROM users WHERE id=?", user_id)

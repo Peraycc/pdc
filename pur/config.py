@@ -89,6 +89,10 @@ AGI_MAX_CREATIVE_DAY = env_int("AGI_MAX_CREATIVE_DAY", 2)
 AGI_CHAPTER_DAYS = env_int("AGI_CHAPTER_DAYS", 7)
 AGI_SANDBOX_ENABLED = env("AGI_SANDBOX_ENABLED", "1") == "1"
 AGI_AUTO_BUDGET = env("AGI_AUTO_BUDGET", "1") == "1"
+AGI_VAULT_DIR = env("AGI_VAULT_DIR", "data/vault")
+AGI_MAX_RESEARCH_DAY = env_int("AGI_MAX_RESEARCH_DAY", 2)
+AGI_RESEARCH_HOPS = env_int("AGI_RESEARCH_HOPS", 3)
+AGI_SYSTEM2_ENABLED = env_int("AGI_SYSTEM2_ENABLED", 1)
 
 # --- пульт (мини-приложение в Telegram) ---
 PANEL = env("PANEL", "1") == "1"
