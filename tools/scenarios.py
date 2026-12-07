@@ -22,6 +22,7 @@ except Exception:
     pass
 
 from pur import config  # noqa: E402
+from pur.benchmark import SUITES  # noqa: E402
 from pur.scenarios import Runner, load, report_md  # noqa: E402
 
 
@@ -30,21 +31,25 @@ async def main():
     ap.add_argument("ids", nargs="*")
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--world", default=config.WORLD)
+    ap.add_argument("--suite", choices=SUITES, default=None, help="набор сценариев: quick, agi, core, all")
+    ap.add_argument("--chat", default=None, help="переопределить модель chat")
+    ap.add_argument("--smart", default=None, help="переопределить модель smart")
+    ap.add_argument("--judge", default=None, help="нейтральная модель-судья")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--log", action="store_true", help="показывать лог ядра")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO if a.log else logging.CRITICAL, format="%(name)s: %(message)s")
-    scs = load(a.world)
+    scs = load(a.world, suite=a.suite)
     if a.list:
         for sc in scs:
-            print(f"{sc['id']:10} {sc.get('title', '')}")
+            print(f"{sc['id']:22} {sc.get('suite', 'core'):5} {sc.get('category', 'core'):12} {sc.get('title', '')}")
         return 0
     if a.ids:
         scs = [s for s in scs if s["id"] in a.ids]
     if not config.LLM_API_KEY:
         print("Нет LLM_API_KEY в .env — сценариям нужна настоящая модель.")
         return 2
-    runner = Runner()
+    runner = Runner(chat_model=a.chat, smart_model=a.smart, judge_model=a.judge)
     results = []
     for sc in scs:
         for k in range(a.repeat):
@@ -62,8 +67,15 @@ async def main():
     from pur.llm import Gateway
     from pur.clock import Clock
     from pur.store import Store
-    g = Gateway(Store(":memory:"), Clock())
+    st_m = Store(":memory:")
+    if a.chat:
+        st_m.set_setting("model.chat", a.chat)
+    if a.smart:
+        st_m.set_setting("model.smart", a.smart)
+    g = Gateway(st_m, Clock())
     models = ", ".join(f"{role}: {g.chain(role)[0][0]}" for role in ("chat", "smart", "vision"))
+    if a.judge:
+        models += f", judge: {a.judge}"
     await g.close()
     out = ROOT / "reports"
     out.mkdir(exist_ok=True)

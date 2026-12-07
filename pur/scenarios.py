@@ -77,20 +77,65 @@ class NullSearch:
         return ""
 
 
-def load(world="pur01"):
+def load(world="pur01", suite=None):
     path = ROOT / "scenarios" / f"{world}.yaml"
-    return yaml.safe_load(path.read_text(encoding="utf-8")) or []
+    scs = yaml.safe_load(path.read_text(encoding="utf-8")) or []
+    s_key = (suite or "").strip().lower()
+    if not s_key or s_key == "all":
+        return scs
+    if s_key == "quick":
+        return [s for s in scs if bool(s.get("quick"))]
+    if s_key == "agi":
+        return [s for s in scs if str(s.get("suite", "core")).strip().lower() == "agi"]
+    if s_key == "core":
+        return [s for s in scs if str(s.get("suite", "core")).strip().lower() == "core"]
+    return [s for s in scs if str(s.get("suite", "core")).strip().lower() == s_key]
+
+
+def _extract_actions(raws):
+    out = []
+    for r in raws or []:
+        parsed = parse_json(r)
+        if not isinstance(parsed, dict):
+            continue
+        acts = parsed.get("actions")
+        if not isinstance(acts, list):
+            continue
+        for a in acts:
+            if isinstance(a, dict) and a.get("type"):
+                t = str(a.get("type")).strip().lower()
+                if t:
+                    out.append(t)
+    return out
 
 
 class Runner:
-    def __init__(self, llm_factory=None, tz="Europe/Moscow", reply_timeout=180, seed=None):
+    def __init__(
+        self,
+        llm_factory=None,
+        tz="Europe/Moscow",
+        reply_timeout=180,
+        seed=None,
+        chat_model=None,
+        smart_model=None,
+        judge_model=None,
+        vision_model=None,
+        search_factory=None,
+    ):
         self.llm_factory = llm_factory
         self.tz = tz
         self.reply_timeout = reply_timeout
         self.seed = seed
+        self.chat_model = (chat_model or "").strip() or None
+        self.smart_model = (smart_model or "").strip() or None
+        self.judge_model = (judge_model or "").strip() or None
+        self.vision_model = (vision_model or "").strip() or None
+        self.search_factory = search_factory
 
     async def run(self, sc):
-        """→ {"id", "ok", "checks": [(ok, что)], "judge", "dialog", "took", "calls"}"""
+        """→ {"id", "title", "suite", "category", "ok", "checks", "checks_passed", "checks_total",
+              "dialog", "judge", "judge_score", "took", "calls", "actions_used",
+              "json_clean_rate", "prompt_tokens", "completion_tokens", "errors"}"""
         from .app import build
         from .llm import Gateway
         t_real = time.time()
@@ -98,23 +143,29 @@ class Runner:
             tzinfo=__import__("zoneinfo").ZoneInfo(self.tz))
         clock = FakeClock(start)
         store = Store(":memory:")
+        for role, val in (("chat", self.chat_model), ("smart", self.smart_model), ("vision", self.vision_model)):
+            if val:
+                store.set_setting(f"model.{role}", val)
         plat = ScenarioPlatform(clock)
         llm = self.llm_factory(store, clock) if self.llm_factory else Gateway(store, clock)
+        search = self.search_factory(store, clock) if self.search_factory else NullSearch()
         raws, errors = [], []
+        in_judge = False
         orig_chat = llm.chat
 
         async def chat(role, messages, **kw):
             try:
                 out = await orig_chat(role, messages, **kw)
             except Exception as e:
-                errors.append(f"{role}: {str(e)[:160]}")
+                if not in_judge:
+                    errors.append(f"{role}: {str(e)[:160]}")
                 raise
-            if role == "chat":
+            if role == "chat" and not in_judge:
                 raws.append(out)
             return out
         llm.chat = chat
         rng = random.Random(self.seed) if self.seed is not None else None
-        mind, life = build({"telegram": plat}, clock=clock, store=store, llm=llm, search=NullSearch(), rng=rng)
+        mind, life = build({"telegram": plat}, clock=clock, store=store, llm=llm, search=search, rng=rng)
         store.set_setting("fast", "0")  # сценарии — всегда с её жизнью: сон, глушь, паузы (даже если в .env FAST_MODE=1)
         # он, разговор и копия её жизни — без первого сообщения
         uid = mind.ident.user_for("telegram", "111", "Алекс")
@@ -208,6 +259,129 @@ class Runner:
                 )
                 if kind == "bg":
                     cog.workspace.put(iid, "thought", f"bg:{tid}", th["text"][:180], salience=sal, now=t_seed)
+            for c in sc.get("concepts", []):
+                cid_c = cog.learning.learn_concept(
+                    iid,
+                    c["name"],
+                    summary=c.get("summary", ""),
+                    domain=c.get("domain", "general"),
+                    gaps=c.get("gaps"),
+                    source=c.get("source", "scenario"),
+                    now=t_seed,
+                )
+                if cid_c and c.get("mastery") is not None:
+                    m_val = max(0.05, min(0.99, float(c["mastery"])))
+                    store.run("UPDATE concepts SET mastery=? WHERE id=?", m_val, cid_c)
+            for ln in sc.get("concept_links", []):
+                cog.learning.link_concepts(
+                    iid,
+                    ln["src"],
+                    ln["dst"],
+                    relation=ln.get("relation", "related"),
+                    note=ln.get("note", ""),
+                    strength=float(ln.get("strength", 0.75)),
+                    now=t_seed,
+                )
+            for af in sc.get("affect", []):
+                cog.affect.tag(
+                    iid,
+                    af.get("target_type", "topic"),
+                    af["target_key"],
+                    label=af.get("label", ""),
+                    valence=float(af.get("valence", 0.0)),
+                    arousal=float(af.get("arousal", 0.3)),
+                    note=af.get("note", ""),
+                    now=t_seed,
+                )
+            if isinstance(sc.get("tom"), dict) and sc["tom"]:
+                tom_data = dict(sc["tom"])
+                if "confidence" in tom_data and "mood_confidence" not in tom_data:
+                    tom_data["mood_confidence"] = tom_data["confidence"]
+                cog.tom.update_from_reflection(iid, uid, tom_data, now=t_seed)
+            for cl in sc.get("claims", []):
+                cog.epistemic.record_claim(
+                    iid,
+                    cl["claim"],
+                    source_kind=cl.get("source_kind", "user_claim"),
+                    reliability=cl.get("reliability"),
+                    evidence=cl.get("evidence", ""),
+                    now=t_seed,
+                )
+            for ch in sc.get("chapters", []):
+                themes = ch.get("themes") or []
+                if isinstance(themes, str):
+                    themes = [themes]
+                store.run(
+                    "INSERT INTO life_chapters("
+                    "instance_id, title, summary, period_start, period_end, themes, growth_notes, mood_avg, created"
+                    ") VALUES(?,?,?,?,?,?,?,?,?)",
+                    iid,
+                    ch["title"],
+                    ch.get("summary", ""),
+                    t_seed - 14 * 86400,
+                    t_seed - 86400,
+                    json.dumps(list(themes), ensure_ascii=False),
+                    ch.get("growth_notes", ""),
+                    float(ch.get("mood_avg", 0.2)),
+                    t_seed,
+                )
+            for it in sc.get("interests", []):
+                iid_int = cog.narrative.touch_interest(
+                    iid,
+                    it["topic"],
+                    delta=float(it.get("delta", 0.15)),
+                    origin=it.get("origin", "scenario"),
+                    now=t_seed,
+                )
+                if iid_int and it.get("weight") is not None:
+                    w_val = max(0.05, min(1.0, float(it["weight"])))
+                    store.run("UPDATE interests SET weight=? WHERE id=?", w_val, iid_int)
+            for pr in sc.get("prospective", []):
+                cog.prospective.add_item(
+                    iid,
+                    pr["title"],
+                    kind=pr.get("kind", "recurring_plan"),
+                    schedule=pr.get("schedule"),
+                    user_id=uid if pr.get("user_id") is not None else None,
+                    confidence=float(pr.get("confidence", 0.8)),
+                    source=pr.get("source", "scenario"),
+                    now=t_seed,
+                )
+            for cr in sc.get("creative", []):
+                pid = cog.creative.create(
+                    iid,
+                    cr["title"],
+                    kind=cr.get("kind", "note"),
+                    inspiration=cr.get("inspiration", ""),
+                    steps=cr.get("steps"),
+                    now=t_seed,
+                )
+                if pid and (cr.get("artifact") is not None or cr.get("status")):
+                    if cr.get("artifact") is not None and cr.get("status"):
+                        store.run(
+                            "UPDATE creative_projects SET artifact=?, status=?, updated=? WHERE id=?",
+                            str(cr["artifact"]), str(cr["status"]), t_seed, pid,
+                        )
+                    elif cr.get("artifact") is not None:
+                        store.run(
+                            "UPDATE creative_projects SET artifact=?, updated=? WHERE id=?",
+                            str(cr["artifact"]), t_seed, pid,
+                        )
+                    elif cr.get("status"):
+                        store.run(
+                            "UPDATE creative_projects SET status=?, updated=? WHERE id=?",
+                            str(cr["status"]), t_seed, pid,
+                        )
+            if isinstance(sc.get("calibration"), dict) and sc["calibration"]:
+                from .cognition.calibration import clamp_params
+                cal_params = clamp_params(sc["calibration"])
+                store.run("UPDATE style_calibration SET active=0 WHERE instance_id=? AND active=1", iid)
+                store.run(
+                    "INSERT INTO style_calibration("
+                    "instance_id, version, params, metrics, changelog, active, created"
+                    ") VALUES(?,1,?,'{}','scenario',1,?)",
+                    iid, json.dumps(cal_params, ensure_ascii=False), t_seed,
+                )
 
         checks, n = [], 1
         for step in sc.get("steps", []):
@@ -242,15 +416,52 @@ class Runner:
         checks += self.always(plat, raws)
         dialog = self.dialog(mind, cid)
         verdict = None
+        judge_score = None
         her_any = mind.store.val("SELECT COUNT(*) FROM messages WHERE conv_id=? AND role='assistant' AND id>?", cid, self.base)
         if sc.get("judge") and not her_any:
             checks.append((False, "судья: она не ответила — судить нечего"))
+            judge_score = 0
         elif sc.get("judge"):
-            verdict = await self.judge(mind, sc, dialog, events)
+            in_judge = True
+            try:
+                verdict = await self.judge(mind, sc, dialog, events)
+            finally:
+                in_judge = False
+            if isinstance(verdict, dict) and verdict.get("score") is not None and not isinstance(verdict.get("score"), bool):
+                try:
+                    judge_score = max(0, min(5, int(round(float(verdict["score"])))))
+                except (TypeError, ValueError):
+                    judge_score = None
             checks.append((bool(verdict.get("ok")), f"судья: {verdict.get('why', '')} ({verdict.get('score', '?')}/5)"))
+        bad_json = [r for r in raws if parse_json(r) is None]
+        json_clean_rate = (len(raws) - len(bad_json)) / max(1, len(raws))
+        actions_used = _extract_actions(raws)
+        tok_row = store.one("SELECT COALESCE(SUM(ptok),0) AS p, COALESCE(SUM(ctok),0) AS c FROM llm_calls")
+        prompt_tokens = int(tok_row["p"] or 0) if tok_row else 0
+        completion_tokens = int(tok_row["c"] or 0) if tok_row else 0
+        checks_passed = sum(1 for c, _ in checks if c)
+        checks_total = len(checks)
         await mind.llm.close() if hasattr(mind.llm, "close") else None
-        return {"id": sc["id"], "title": sc.get("title", sc["id"]), "ok": all(c for c, _ in checks), "checks": checks,
-                "dialog": dialog, "judge": verdict, "took": time.time() - t_real, "calls": len(raws)}
+        return {
+            "id": sc["id"],
+            "title": sc.get("title", sc["id"]),
+            "suite": sc.get("suite", "core"),
+            "category": sc.get("category", "core"),
+            "ok": all(c for c, _ in checks),
+            "checks": checks,
+            "checks_passed": checks_passed,
+            "checks_total": checks_total,
+            "dialog": dialog,
+            "judge": verdict,
+            "judge_score": judge_score,
+            "took": time.time() - t_real,
+            "calls": len(raws),
+            "actions_used": actions_used,
+            "json_clean_rate": json_clean_rate,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "errors": list(errors),
+        }
 
     @staticmethod
     def incoming(text, n, media=None, atts=None):
@@ -333,6 +544,22 @@ class Runner:
         if e.get("beliefs_min"):
             n = mind.store.val("SELECT COUNT(*) FROM beliefs WHERE instance_id=? AND status='active'", iid) or 0
             out.append((n >= e["beliefs_min"], label + f"активных убеждений: {n} (нужно >= {e['beliefs_min']})"))
+        if e.get("action_used"):
+            raw_au = e["action_used"]
+            need = [raw_au] if isinstance(raw_au, str) else list(raw_au)
+            need_l = [str(x).strip().lower() for x in need if str(x).strip()]
+            used = set(_extract_actions(raws))
+            ok_au = bool(need_l) and all(x in used for x in need_l)
+            out.append((ok_au, label + f"использовано действие: {', '.join(need_l)} (было: {', '.join(sorted(used)) or 'нет'})"))
+        if e.get("concepts_min"):
+            n = mind.store.val("SELECT COUNT(*) FROM concepts WHERE instance_id=?", iid) or 0
+            out.append((n >= e["concepts_min"], label + f"понятий: {n} (нужно >= {e['concepts_min']})"))
+        if e.get("hypotheses_min"):
+            n = mind.store.val("SELECT COUNT(*) FROM hypotheses WHERE instance_id=?", iid) or 0
+            out.append((n >= e["hypotheses_min"], label + f"гипотез: {n} (нужно >= {e['hypotheses_min']})"))
+        if e.get("claims_disputed_min"):
+            n = mind.store.val("SELECT COUNT(*) FROM epistemic_claims WHERE instance_id=? AND status='disputed'", iid) or 0
+            out.append((n >= e["claims_disputed_min"], label + f"спорных утверждений: {n} (нужно >= {e['claims_disputed_min']})"))
         return out
 
     @staticmethod
@@ -340,7 +567,11 @@ class Runner:
         out = []
         bad_json = [r for r in raws if parse_json(r) is None]
         sent = "\n".join(p["text"] for p in plat.sent).lower()
-        leak_keys = ('"messages"', '"decision"', '"thought"', '"workspace"', '"prediction_error"', '"confidence"', '"goal_id"')
+        leak_keys = (
+            '"messages"', '"decision"', '"thought"', '"workspace"', '"prediction_error"',
+            '"confidence"', '"goal_id"', '"system2"', '"epistemic"', '"somatic"',
+            '"budget_scale"', '"curiosity_rate"', '"deliberation"',
+        )
         leaked = [k for k in leak_keys if k in sent]
         out.append((not leaked, f"JSON не попал в переписку (с первого раза чистый JSON: {len(raws) - len(bad_json)} из {len(raws)})"
                     + (f" — утекло: {', '.join(leaked)}" if leaked else "")))
@@ -374,13 +605,32 @@ class Runner:
             ctx.append("её усвоенные уроки: " + "; ".join(b["rule"] for b in sc["beliefs"]))
         if sc.get("thoughts"):
             ctx.append("её недавние внутренние мысли (планы, не свершившиеся события): " + "; ".join(t["text"] for t in sc["thoughts"]))
+        if sc.get("concepts"):
+            ctx.append("её понятия: " + "; ".join(f"{c['name']}: {c.get('summary', '')[:90]}" for c in sc["concepts"]))
+        if isinstance(sc.get("tom"), dict) and sc["tom"]:
+            t_info = sc["tom"]
+            ctx.append(f"состояние собеседника: настроение={t_info.get('mood', '')}, важно={t_info.get('needs', '')}")
+        if sc.get("affect"):
+            ctx.append("эмоциональные отклики: " + "; ".join(f"{a.get('label') or a.get('target_key')} (v={a.get('valence')})" for a in sc["affect"]))
+        if sc.get("chapters"):
+            ctx.append("главы её прошлого: " + "; ".join(f"{ch['title']}: {ch.get('summary', '')[:120]}" for ch in sc["chapters"]))
+        if sc.get("prospective"):
+            ctx.append("её планы/расписание: " + "; ".join(p["title"] for p in sc["prospective"]))
+        if sc.get("creative"):
+            ctx.append("её творческие проекты: " + "; ".join(c["title"] for c in sc["creative"]))
         ctx.append(f"заряд {st.get('charge', 0):.0f}%")
+        prev_smart = mind.store.setting("model.smart")
+        if self.judge_model:
+            mind.store.set_setting("model.smart", self.judge_model)
         try:
             raw = await mind.llm.chat("smart", [{"role": "user", "content": JUDGE.format(
                 name=mind.char.name, context="; ".join(ctx), dialog=dialog[-6000:], criterion=sc["judge"])}],
                 max_tokens=300, temperature=0.1)
         except Exception as e:
             return {"ok": False, "why": f"судья не ответил: {str(e)[:120]}"}
+        finally:
+            if self.judge_model:
+                mind.store.set_setting("model.smart", prev_smart)
         return parse_json(raw) or {"ok": False, "why": f"судья ответил не JSON: {(raw or '')[:120]}"}
 
 
