@@ -127,7 +127,9 @@ nav button.on{color:var(--link)}
 table{width:100%;border-collapse:collapse;font-size:13px}
 td,th{padding:7px 4px;border-top:1px solid var(--line);text-align:left;vertical-align:top}
 th{color:var(--hint);font-weight:500;border-top:0}
-td.n{text-align:right;white-space:nowrap}
+td.n,th.n{text-align:right;white-space:nowrap}
+.tbl-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.tbl-scroll table{min-width:440px}
 .log{font:12px/1.45 var(--mono);white-space:pre-wrap;word-break:break-word;background:var(--bg2);border-radius:10px;padding:10px;max-height:65vh;overflow:auto}
 .log .w{color:var(--accent)}.log .e{color:var(--danger)}
 .chain{font-family:var(--mono);font-size:13px}
@@ -193,6 +195,8 @@ let tab = "she", state = {}, timer = null, convOpen = null, memSeg = "facts", mi
 let graphData = null, graphSelectedId = null, graphKinds = { concept: true, belief: true, hypothesis: true, interest: true, affect: true };
 let calcCode = "sum(x**2 for x in range(1, 11))", calcResult = null;
 let toolRunArgs = "", toolRunResult = null;
+let desktopUI = { question: "", lastInspect: null };
+let benchUI = { models: "", modelsInit: false, suite: "quick", judge: "", repeat: 1, data: null, loadedName: "", loadedReport: null, pollTimer: null };
 function recallModeBadge(mode, model, fts) {
   const lex = fts === false ? "LIKE" : "FTS5";
   if (mode === "hybrid_api") return ["ok", lex + " + API" + (model ? " (" + model + ")" : "")];
@@ -294,7 +298,7 @@ async function renderShe() {
 }
 
 // ---------- Разум ----------
-const SLOT_RU = { thought: "мысль", goal: "цель", error: "неожиданность", prediction_error: "неожиданность", uncertainty: "сомнение", curiosity: "интерес", plan: "план", mc: "майнкрафт", mc_plan: "майнкрафт", mood: "настроение", study: "учёба", skill: "навык", tom: "собеседник", hypothesis: "гипотеза", creative: "творчество", affect: "эмоции", narrative: "глава", epistemic: "фактчек", counterfactual: "что если", diagnostics: "диагностика", research: "исследование", prospective: "ритм", calibration: "стиль", ingestion: "документ", tools: "инструмент" };
+const SLOT_RU = { thought: "мысль", goal: "цель", error: "неожиданность", prediction_error: "неожиданность", uncertainty: "сомнение", curiosity: "интерес", plan: "план", mc: "майнкрафт", mc_plan: "майнкрафт", mood: "настроение", study: "учёба", skill: "навык", tom: "собеседник", hypothesis: "гипотеза", creative: "творчество", affect: "эмоции", narrative: "глава", epistemic: "фактчек", counterfactual: "что если", diagnostics: "диагностика", research: "исследование", prospective: "ритм", calibration: "стиль", ingestion: "документ", tools: "инструмент", env: "экран", desktop: "экран" };
 const TOGGLE_META = [
   ["agi.enabled", "Разум (главный рубильник)", "включает или ставит на паузу весь когнитивный слой"],
   ["agi.bg_thoughts", "Фоновые мысли", "внутренний поток размышлений вне чата и сна"],
@@ -322,6 +326,7 @@ const TOGGLE_META = [
   ["agi.ingestion", "Чтение ссылок/документов", "усвоение статей, PDF и заметок прямо в память SM-2 и поиск"],
   ["agi.vault", "Obsidian Vault", "двусторонняя синхронизация понятий, проектов и дневника с Markdown"],
   ["agi.tools", "Реестр инструментов", "декларативные инструменты с правами доступа, лимитами и подтверждением"],
+  ["agi.desktop_vision", "Зрение экрана (приватность)", "выключено по умолчанию · блок-лист паролей и банков, PNG не сохраняются"],
 ];
 const CFG_META = [
   ["agi.thought_min", "Интервал фоновых мыслей", "мин"],
@@ -2213,6 +2218,54 @@ async function renderLife() {
   if (l.senses) {
     html += `<div class="card"><h2>Зрение и слух</h2><p class="muted small" style="margin:0">видит через <b style="color:var(--text)">${esc(l.senses.vision)}</b> · слышит через <b style="color:var(--text)">${esc(l.senses.audio)}</b> · ffmpeg ${l.senses.ffmpeg ? "есть" : "нет — у видео только превью"}</p></div>`;
   }
+  const dv = l.desktop;
+  if (dv) {
+    const dvWin = dv.last_window && (dv.last_window.title || dv.last_window.process)
+      ? `${dv.last_window.title || ""}${dv.last_window.title && dv.last_window.process ? " (" + dv.last_window.process + ")" : (dv.last_window.process || "")}`
+      : "";
+    const lastIns = desktopUI.lastInspect;
+    const insWin = lastIns && lastIns.window && (lastIns.window.title || lastIns.window.process)
+      ? `${lastIns.window.title || ""}${lastIns.window.title && lastIns.window.process ? " (" + lastIns.window.process + ")" : (lastIns.window.process || "")}`
+      : "";
+    html += `<div class="card stack">
+      <div class="row between wrap" style="gap:6px">
+        <h2 style="margin:0">Зрение рабочего стола</h2>
+        <span class="pill"><span class="dot ${dv.enabled ? "ok" : ""}"></span>${dv.enabled ? "включено" : "выключено"}</span>
+      </div>
+      <div class="row between">
+        <div class="grow"><div style="font-weight:600">Включено (приватность)</div><div class="muted small">выкл. по умолчанию · блок-лист ${dv.blocklist_count || 0} правил · PNG не сохраняются${dv.supported === false ? " · захват недоступен на этой ОС" : ""}</div></div>
+        <button class="switch ${dv.enabled ? "on" : ""}" id="dvEnabled" aria-label="Включено (приватность)"></button>
+      </div>
+      <div class="row between">
+        <div class="grow"><div style="font-weight:600">Только активное окно</div><div class="muted small">снимать только активное окно вместо всего экрана</div></div>
+        <button class="switch ${dv.window_only ? "on" : ""}" id="dvWinOnly" aria-label="Только активное окно"></button>
+      </div>
+      <div class="cfg-row">
+        <div class="grow"><div>Авто-просмотр (сек)</div><div class="muted small">0 = только вручную, 30–600 с</div></div>
+        <input type="number" id="dvAutoSec" min="0" max="600" value="${dv.auto_interval_sec || 0}">
+      </div>
+      <div class="stack" style="gap:5px">
+        <div class="muted small">Кастомный блоклист окон (через запятую):</div>
+        <div class="row" style="gap:6px">
+          <input id="dvBlocklist" placeholder="например: telegram, бухгалтерия, mybank" value="${esc(dv.blocklist_custom || "")}">
+          <button class="btn sec sm" id="dvSaveCfg" style="flex:none">Сохранить</button>
+        </div>
+      </div>
+      <div class="row" style="gap:6px">
+        <input id="dvQuestion" placeholder="Вопрос к экрану (необязательно)" value="${esc(desktopUI.question)}">
+        <button class="btn sm" id="dvInspect" style="flex:none">Посмотреть экран</button>
+      </div>
+      ${lastIns && !lastIns.ok ? `<div class="conflict-box">🔒 ${esc(lastIns.reason || "просмотр заблокирован")}${insWin ? `<div class="muted small" style="margin-top:2px">окно: ${esc(insWin)}</div>` : ""}</div>` : ""}
+      ${dv.last_text ? `<div class="thought">
+        <div class="row between wrap" style="gap:5px;margin-bottom:4px">
+          <span class="small" style="font-weight:600">${esc(dvWin || "экран")}</span>
+          <span class="muted small">${dv.last_ts_str ? esc(dv.last_ts_str) : ""}${dv.fresh ? " · свежее" : (dv.last_ts ? " · устарело" : "")}</span>
+        </div>
+        <div>${esc(dv.last_text)}</div>
+      </div>` : '<div class="muted small">наблюдений экрана пока нет</div>'}
+      <div class="muted small">снимков: ${dv.captures_count || 0} · скрыто приватных окон: ${dv.blocked_count || 0}</div>
+    </div>`;
+  }
   html += `<div class="card stack"><h2>Проверка на противоречия</h2>
     <p class="muted small" style="margin:0">Сверяет её жизнь и переписку: спит ли ночью, не пишет ли во сне и из глуши, события там ли, где она была, обещания, ответы, дневник, повторы.</p>
     <div class="row"><button class="btn sec" id="audit" style="flex:1">Проверить неделю</button><button class="btn sec" id="judge" style="flex:1">Проверить моделью</button></div>
@@ -2244,6 +2297,48 @@ async function renderLife() {
   view.querySelectorAll("[data-cancel]").forEach(b => b.onclick = async () => { await act("task_cancel", { id: +b.dataset.cancel }, "Отменено"); renderLife(); });
   const mcStop = $("#mcStop"); if (mcStop) mcStop.onclick = async () => { await act("mc_action", { action: "stop" }, "Остановлено"); renderLife(); };
   const mcGo = $("#mcGo"); if (mcGo) mcGo.onclick = async () => { const goal = $("#mcGoal").value.trim(); if (!goal) return toast("Укажи цель"); await act("mc_action", { action: "goal", goal }, "План запущен"); renderLife(); };
+  const dvEnabled = $("#dvEnabled");
+  if (dvEnabled) dvEnabled.onclick = async () => {
+    desktopUI.lastInspect = null;
+    await act("desktop_toggle", { on: !dv.enabled }, !dv.enabled ? "Зрение экрана включено" : "Зрение экрана выключено");
+    renderLife();
+  };
+  const dvWinOnly = $("#dvWinOnly");
+  if (dvWinOnly) dvWinOnly.onclick = async () => {
+    await act("desktop_toggle", { window_only: !dv.window_only }, !dv.window_only ? "Только активное окно" : "Весь экран");
+    renderLife();
+  };
+  const dvSaveCfg = $("#dvSaveCfg");
+  if (dvSaveCfg) dvSaveCfg.onclick = async () => {
+    const auto_sec = Number($("#dvAutoSec") ? $("#dvAutoSec").value : 0);
+    const blocklist = $("#dvBlocklist") ? $("#dvBlocklist").value : "";
+    await act("desktop_toggle", { auto_sec: Number.isFinite(auto_sec) ? auto_sec : 0, blocklist }, "Настройки экрана сохранены");
+    renderLife();
+  };
+  const dvQ = $("#dvQuestion");
+  if (dvQ) dvQ.oninput = () => { desktopUI.question = dvQ.value; };
+  const dvInspect = $("#dvInspect");
+  if (dvInspect) {
+    const doInspect = async () => {
+      desktopUI.question = dvQ ? dvQ.value : desktopUI.question;
+      dvInspect.disabled = true; dvInspect.textContent = "Смотрит…";
+      try {
+        haptic();
+        const r = await api("desktop_inspect", { question: desktopUI.question.trim() });
+        desktopUI.lastInspect = r;
+        if (r.ok) toast(r.cached ? "Экран (из кэша)" : "Экран просмотрен");
+        else if (r.blocked) toast("Скрыто: " + (r.reason || "приватность"));
+        else toast(r.reason || "Не удалось посмотреть экран");
+      } catch (e) {
+        desktopUI.lastInspect = { ok: false, blocked: false, reason: e.message };
+        toast("Ошибка: " + e.message);
+      } finally {
+        renderLife();
+      }
+    };
+    dvInspect.onclick = doInspect;
+    if (dvQ) dvQ.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); doInspect(); } };
+  }
   $("#addev").onclick = async () => { const t = $("#ev").value.trim(); if (!t) return toast("Опиши событие"); await act("event_add", { text: t, significance: +$("#sig").value }, "Записано"); renderLife(); };
   bindDeletes(renderLife);
 }
@@ -2282,8 +2377,282 @@ function renderCatalogRows() {
     renderModels(await act("model", { role, chain: cur.join(", ") }, `${role}: +${item}`));
   });
 }
+const BENCH_CAT_RU = { tools: "инструменты", tom: "ToM", epistemic: "фактчек", beliefs: "убеждения", metacog: "метаког", affect: "эмоции", narrative: "главы", reasoning: "гипотезы", system2: "System2", learning: "учёба", goals: "цели", prospective: "ритмы", core: "база" };
+function stopBenchPoll() {
+  if (benchUI.pollTimer) { clearInterval(benchUI.pollTimer); benchUI.pollTimer = null; }
+}
+function renderBenchLiveHtml(bd) {
+  const job = (bd && bd.job) || {};
+  let out = "";
+  if (job.running) {
+    const done = Number(job.done || 0), total = Math.max(1, Number(job.total || 1));
+    out += `<div class="stack" style="gap:4px">
+      <div class="row between small">
+        <span><b>${job.cancelling ? "Останавливается…" : "Выполняется бенчмарк"}</b></span>
+        <span class="muted">${done}/${job.total || 0}</span>
+      </div>
+      ${meter(done, total, "var(--accent)")}
+      <div class="muted small">${job.current_model ? `модель: <span class="chain">${esc(job.current_model)}</span>` : ""}${job.current_scenario ? ` · сценарий: <span class="chain">${esc(job.current_scenario)}</span>` : ""}</div>
+    </div>`;
+  } else if (job.cancelled) {
+    out += `<div class="muted small">Последний прогон остановлен досрочно (${job.done || 0}/${job.total || 0}).</div>`;
+  }
+  if (job.error) {
+    out += `<div class="conflict-box">${esc(job.error)}</div>`;
+  }
+  return out;
+}
+function renderBenchReportHtml(rep) {
+  if (!rep || !Array.isArray(rep.leaderboard) || !rep.leaderboard.length) {
+    return '<div class="muted small">Результатов пока нет — укажи модели и нажми «Запустить бенчмарк».</div>';
+  }
+  const lb = rep.leaderboard;
+  const rec = rep.recommendations || {};
+  const scoreColor = sc => sc >= 75 ? "var(--ok)" : sc >= 50 ? "var(--accent)" : "var(--danger)";
+  const catCls = sc => sc >= 75 ? "ok" : sc >= 50 ? "warn" : "bad";
+  const rowsHtml = lb.map((e, idx) => {
+    const sc = Number(e.agi_score || 0);
+    const jTxt = e.avg_judge != null ? Number(e.avg_judge).toFixed(1) + "/5" : "—";
+    const jsonPct = Math.round(Number(e.json_clean_rate || 0) * 100) + "%";
+    const secTxt = Number(e.avg_sec || 0).toFixed(1);
+    const costTxt = e.est_cost_rub != null ? Number(e.est_cost_rub).toFixed(2) : "—";
+    return `<tr>
+      <td><span class="muted small">#${e.rank || (idx + 1)}</span> <span class="chain">${esc(e.model)}</span>${e.errors_count ? ` <span class="tag bad">ош. ${e.errors_count}</span>` : ""}</td>
+      <td class="n"><b style="color:${scoreColor(sc)}">${sc.toFixed(1)}</b></td>
+      <td class="n">${e.passed || 0}/${e.total || 0}</td>
+      <td class="n">${esc(jTxt)}</td>
+      <td class="n">${jsonPct}</td>
+      <td class="n">${secTxt}</td>
+      <td class="n muted">${esc(costTxt)}</td>
+    </tr>`;
+  }).join("");
+  const catsHtml = lb.filter(e => e.categories && Object.keys(e.categories).length).map(e => {
+    const pills = Object.entries(e.categories).map(([cat, cd]) => {
+      const cs = Number((cd && cd.score) || 0);
+      return `<span class="tag ${catCls(cs)}">${esc(BENCH_CAT_RU[cat] || cat)} ${Math.round(cs)}</span>`;
+    }).join("");
+    return `<div class="stack" style="gap:4px">
+      <div class="small"><span class="chain">${esc(e.model)}</span></div>
+      <div class="row wrap" style="gap:4px">${pills}</div>
+    </div>`;
+  }).join("");
+  const hasRec = !!(rec.chat || rec.smart);
+  const recHtml = hasRec ? `<div class="thought stack" style="gap:6px">
+    ${rec.summary ? `<div class="small" style="font-weight:600">${esc(rec.summary)}</div>` : ""}
+    ${rec.chat ? `<div class="small"><b>MODEL_CHAT:</b> <span class="chain">${esc(rec.chat.model)}</span> <span class="muted">— ${esc(rec.chat.reason || "")}</span></div>` : ""}
+    ${rec.smart ? `<div class="small"><b>MODEL_SMART:</b> <span class="chain">${esc(rec.smart.model)}</span> <span class="muted">— ${esc(rec.smart.reason || "")}</span></div>` : ""}
+    <button class="btn sec sm" id="benchApplyRec" style="width:100%">Применить рекомендации</button>
+  </div>` : "";
+  return `<div class="stack" style="gap:10px">
+    <div class="muted small">Набор: <span class="chain">${esc(rep.suite || "quick")}</span> · сценариев: ${rep.scenarios_count || 0}${rep.repeat > 1 ? " × " + rep.repeat : ""} · судья: <span class="chain">${esc(rep.judge_model || "smart кандидата")}</span>${rep.cancelled ? ' · <span class="err">остановлен</span>' : ""}</div>
+    <div class="tbl-scroll"><table>
+      <tr><th>Модель</th><th class="n">AGI /100</th><th class="n">Прошло</th><th class="n">Судья</th><th class="n">JSON</th><th class="n">Сек</th><th class="n">₽</th></tr>
+      ${rowsHtml}
+    </table></div>
+    ${catsHtml ? `<div class="stack" style="gap:6px"><div class="muted small">Разбивка по категориям:</div>${catsHtml}</div>` : ""}
+    ${recHtml}
+  </div>`;
+}
+function renderBenchCardInner(bd) {
+  const suites = (bd && bd.suites) || { quick: 5, agi: 14, core: 18, all: 32 };
+  const job = (bd && bd.job) || {};
+  const reports = (bd && Array.isArray(bd.reports)) ? bd.reports : [];
+  const activeRep = benchUI.loadedName ? benchUI.loadedReport : (job.report || benchUI.loadedReport);
+  const suiteOpts = [
+    ["quick", `quick (${suites.quick ?? 5} AGI)`],
+    ["agi", `agi (${suites.agi ?? 14} AGI)`],
+    ["core", `core (${suites.core ?? 18})`],
+    ["all", `all (${suites.all ?? 32})`],
+  ];
+  return `
+    <div class="row between wrap" style="gap:6px">
+      <h2 style="margin:0">Бенчмарк моделей (AGI)</h2>
+      <span class="pill"><span class="dot ${job.running ? "warn" : (activeRep ? "ok" : "")}"></span>${job.running ? `идёт ${job.done || 0}/${job.total || 0}` : "готов"}</span>
+    </div>
+    <div class="stack" style="gap:6px">
+      <div class="row" style="gap:6px">
+        <input id="benchModels" class="chain" list="models-dl" placeholder="Модели через запятую (до 8 шт.)" value="${esc(benchUI.models)}" ${job.running ? "disabled" : ""}>
+        <button class="btn ghost sm" id="benchCopyCatalog" style="flex:none" title="Вставить модели из списка провайдера" ${job.running ? "disabled" : ""}>Из списка</button>
+      </div>
+      <div class="row wrap" style="gap:6px">
+        <select id="benchSuite" style="flex:1 1 150px" ${job.running ? "disabled" : ""}>${suiteOpts.map(([k, lbl]) => `<option value="${k}" ${benchUI.suite === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}</select>
+        <select id="benchRepeat" style="width:auto" ${job.running ? "disabled" : ""}>${[1, 2, 3].map(n => `<option value="${n}" ${benchUI.repeat === n ? "selected" : ""}>${n}× повт.</option>`).join("")}</select>
+      </div>
+      <input id="benchJudge" class="chain" list="models-dl" placeholder="Нейтральный судья (необязательно, напр. gpt-5)" value="${esc(benchUI.judge)}" ${job.running ? "disabled" : ""}>
+      <div class="row" style="gap:6px">
+        ${job.running
+          ? `<button class="btn danger sm" id="benchCancel" style="flex:1" ${job.cancelling ? "disabled" : ""}>${job.cancelling ? "Отменяется…" : "Отменить"}</button>`
+          : `<button class="btn sm" id="benchStart" style="flex:1">Запустить бенчмарк</button>`}
+      </div>
+    </div>
+    <div id="benchLive">${renderBenchLiveHtml(bd)}</div>
+    <div class="row" style="gap:6px">
+      <select id="benchReportSel">
+        <option value="" ${!benchUI.loadedName ? "selected" : ""}>${job.report ? "Последний прогон (" + esc(job.report.name || job.report_name || "текущий") + ")" : (reports.length ? "Выбрать сохранённый отчёт…" : "Сохранённых отчётов пока нет")}</option>
+        ${reports.map(r => `<option value="${esc(r.name)}" ${benchUI.loadedName === r.name ? "selected" : ""}>${esc(r.name)} · ${esc(r.suite || "")}${r.top_model ? " · " + esc(r.top_model) + (r.top_score != null ? " (" + Number(r.top_score).toFixed(1) + ")" : "") : ""}</option>`).join("")}
+      </select>
+    </div>
+    <div id="benchResult">${renderBenchReportHtml(activeRep)}</div>`;
+}
+function bindBenchResultEvents() {
+  const applyBtn = $("#benchApplyRec");
+  if (!applyBtn) return;
+  applyBtn.onclick = async () => {
+    const bd = benchUI.data || {};
+    const job = bd.job || {};
+    const activeRep = benchUI.loadedName ? benchUI.loadedReport : (job.report || benchUI.loadedReport);
+    const rec = (activeRep && activeRep.recommendations) || {};
+    const chatM = rec.chat && rec.chat.model;
+    const smartM = rec.smart && rec.smart.model;
+    if (!chatM && !smartM) return toast("Нет рекомендаций для применения");
+    applyBtn.disabled = true; applyBtn.textContent = "Применяю…";
+    try {
+      let latestModels = null;
+      const applied = [];
+      if (chatM) {
+        latestModels = await act("model", { role: "chat", chain: chatM });
+        applied.push("chat=" + chatM);
+      }
+      if (smartM) {
+        latestModels = await act("model", { role: "smart", chain: smartM });
+        applied.push("smart=" + smartM);
+      }
+      toast("Применено: " + applied.join(", "));
+      if (latestModels) renderModels(latestModels);
+    } catch (e) {
+      applyBtn.disabled = false; applyBtn.textContent = "Применить рекомендации";
+    }
+  };
+}
+function ensureBenchPoll() {
+  const running = !!(benchUI.data && benchUI.data.job && benchUI.data.job.running);
+  if (!running || tab !== "models") { stopBenchPoll(); return; }
+  if (benchUI.pollTimer) return;
+  benchUI.pollTimer = setInterval(async () => {
+    if (tab !== "models") { stopBenchPoll(); return; }
+    try {
+      const bd = await api("benchmark");
+      benchUI.data = bd;
+      const live = $("#benchLive");
+      if (live) live.innerHTML = renderBenchLiveHtml(bd);
+      const pill = view.querySelector("#benchCard .pill");
+      if (pill && bd.job && bd.job.running) {
+        pill.innerHTML = `<span class="dot warn"></span>идёт ${bd.job.done || 0}/${bd.job.total || 0}`;
+      }
+      if (!bd.job || !bd.job.running) {
+        stopBenchPoll();
+        benchUI.loadedName = "";
+        benchUI.loadedReport = null;
+        const card = $("#benchCard");
+        if (card) {
+          card.innerHTML = renderBenchCardInner(bd);
+          bindBenchCardEvents();
+        }
+        if (bd.job && bd.job.error) toast("Бенчмарк: " + bd.job.error);
+        else if (bd.job && bd.job.cancelled) toast("Бенчмарк остановлен");
+        else toast("Бенчмарк завершён");
+      }
+    } catch (e) {}
+  }, 2000);
+}
+function bindBenchCardEvents() {
+  const bm = $("#benchModels"); if (bm) bm.oninput = () => { benchUI.models = bm.value; };
+  const bs = $("#benchSuite"); if (bs) bs.onchange = () => { benchUI.suite = bs.value; };
+  const br = $("#benchRepeat"); if (br) br.onchange = () => { benchUI.repeat = Number(br.value) || 1; };
+  const bj = $("#benchJudge"); if (bj) bj.oninput = () => { benchUI.judge = bj.value; };
+  const cp = $("#benchCopyCatalog");
+  if (cp) cp.onclick = () => {
+    if (!modelCatalog.models.length) return toast("Сначала запроси список моделей у провайдера");
+    const f = (modelCatalog.filter || "").trim().toLowerCase();
+    const list = (f ? modelCatalog.models.filter(x => x.toLowerCase().includes(f)) : modelCatalog.models)
+      .slice(0, 8)
+      .map(id => formatChainItem(id, modelCatalog.provider));
+    if (!list.length) return toast("В фильтре нет моделей");
+    benchUI.models = list.join(", ");
+    if (bm) bm.value = benchUI.models;
+    toast(`Подставлено моделей: ${list.length}`);
+  };
+  const startBtn = $("#benchStart");
+  if (startBtn) startBtn.onclick = async () => {
+    const rawModels = (bm ? bm.value : benchUI.models).trim();
+    benchUI.models = rawModels;
+    if (!rawModels) return toast("Укажи хотя бы одну модель");
+    startBtn.disabled = true; startBtn.textContent = "Запуск…";
+    try {
+      const r = await act("benchmark_run", {
+        models: rawModels,
+        suite: benchUI.suite,
+        judge_model: (bj ? bj.value : benchUI.judge).trim(),
+        repeat: benchUI.repeat,
+      }, "Бенчмарк запущен");
+      benchUI.loadedName = "";
+      benchUI.loadedReport = null;
+      if (!benchUI.data) benchUI.data = { suites: { quick: 5, agi: 14, core: 18, all: 32 }, reports: [] };
+      benchUI.data.job = r.job;
+      const card = $("#benchCard");
+      if (card) { card.innerHTML = renderBenchCardInner(benchUI.data); bindBenchCardEvents(); }
+      ensureBenchPoll();
+    } catch (e) {
+      const b2 = $("#benchStart"); if (b2) { b2.disabled = false; b2.textContent = "Запустить бенчмарк"; }
+    }
+  };
+  const cancelBtn = $("#benchCancel");
+  if (cancelBtn) cancelBtn.onclick = async () => {
+    cancelBtn.disabled = true; cancelBtn.textContent = "Отменяется…";
+    try {
+      const r = await act("benchmark_cancel", {}, "Останавливаю бенчмарк…");
+      if (benchUI.data && r.job) benchUI.data.job = r.job;
+      const card = $("#benchCard");
+      if (card && benchUI.data) { card.innerHTML = renderBenchCardInner(benchUI.data); bindBenchCardEvents(); }
+    } catch (e) {}
+  };
+  const repSel = $("#benchReportSel");
+  if (repSel) repSel.onchange = async () => {
+    const name = repSel.value;
+    if (!name) {
+      benchUI.loadedName = "";
+      benchUI.loadedReport = null;
+      const resBox = $("#benchResult");
+      if (resBox) {
+        const job = (benchUI.data && benchUI.data.job) || {};
+        resBox.innerHTML = renderBenchReportHtml(job.report || null);
+        bindBenchResultEvents();
+      }
+      return;
+    }
+    const resBox = $("#benchResult");
+    if (resBox) resBox.innerHTML = '<div class="muted small">Загружаю отчёт…</div>';
+    try {
+      const rep = await api("benchmark_report?name=" + encodeURIComponent(name));
+      benchUI.loadedName = name;
+      benchUI.loadedReport = rep.report || rep;
+      if (resBox) {
+        resBox.innerHTML = renderBenchReportHtml(benchUI.loadedReport);
+        bindBenchResultEvents();
+      }
+    } catch (e) {
+      toast("Ошибка отчёта: " + e.message);
+      if (resBox) resBox.innerHTML = `<div class="conflict-box">${esc(e.message)}</div>`;
+    }
+  };
+  bindBenchResultEvents();
+}
 async function renderModels(data) {
-  const m = data || await api("models");
+  const [m, bFetched] = data
+    ? [data, benchUI.data || await api("benchmark").catch(() => null)]
+    : await Promise.all([api("models"), api("benchmark").catch(() => null)]);
+  if (bFetched) benchUI.data = bFetched;
+  if (!benchUI.modelsInit) {
+    const uniq = [];
+    for (const rk of ["chat", "smart"]) {
+      for (const x of (m.roles[rk] || [])) {
+        const item = formatChainItem(x.model, x.provider);
+        if (item && !uniq.includes(item)) uniq.push(item);
+      }
+    }
+    benchUI.models = uniq.join(", ");
+    benchUI.modelsInit = true;
+  }
   if (!m.providers.includes(modelCatalog.provider)) modelCatalog.provider = m.providers[0] || "main";
   const dlOpts = modelCatalog.models.map(id => `<option value="${esc(formatChainItem(id, modelCatalog.provider))}">`).join("");
   view.innerHTML = `<datalist id="models-dl">${dlOpts}</datalist>` + Object.keys(m.roles).map(r => {
@@ -2310,6 +2679,7 @@ async function renderModels(data) {
     ${modelCatalog.error ? `<div class="small err">${esc(modelCatalog.error)}</div>` : ""}
     ${modelCatalog.models.length ? `<input id="mlFilter" placeholder="Фильтр по названию…" value="${esc(modelCatalog.filter)}"><div id="mlList" style="max-height:260px;overflow:auto"></div>` : (!modelCatalog.error ? '<div class="muted small">Нажми «Запросить список», чтобы получить доступные модели через /models и подставлять их в один клик.</div>' : "")}
   </div>
+  <div class="card stack" id="benchCard">${renderBenchCardInner(benchUI.data)}</div>
   <div class="card"><h2>За сутки</h2>${m.stats.length ? `<table><tr><th>модель</th><th class="n">ок</th><th class="n">время</th><th class="n">токены</th></tr>${m.stats.map(s => `<tr><td><span class="chain">${esc(s.model)}</span><div class="muted small">${esc(s.role)}</div></td><td class="n ${s.ok < s.calls ? "err" : ""}">${s.ok || 0}/${s.calls}</td><td class="n">${s.lat != null ? s.lat + " с" : "—"}</td><td class="n muted">${s.ptok}→${s.ctok}</td></tr>`).join("")}</table>` : '<div class="empty">запросов не было</div>'}</div>
   ${m.errors.length ? `<div class="card"><h2>Последние сбои</h2><ul class="list">${m.errors.map(e => `<li><div class="grow"><span class="chain">${esc(e.model)}</span> <span class="muted small">${esc(e.role)} · ${esc(e.ts)}</span><div class="small err">${esc(e.err)}</div></div></li>`).join("")}</ul></div>` : ""}
   <p class="muted small" style="padding:0 4px">Провайдеры: ${m.providers.map(esc).join(", ")}. Модель у другого провайдера — <span class="chain">имя@провайдер</span>.</p>`;
@@ -2370,6 +2740,8 @@ async function renderModels(data) {
     mlFilter.oninput = () => { modelCatalog.filter = mlFilter.value; renderCatalogRows(); };
     renderCatalogRows();
   }
+  bindBenchCardEvents();
+  ensureBenchPoll();
 }
 
 // ---------- Лог ----------
@@ -2395,6 +2767,7 @@ const RENDER = { she: renderShe, chats: renderChats, mind: renderMind, memory: r
 const TITLES = { chats: "Разговоры", mind: "Разум", memory: "Память", life: "Жизнь", models: "Модели", log: "Лог" };
 async function show(t, quiet) {
   tab = t;
+  if (t !== "models") stopBenchPoll();
   document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === t));
   if (t !== "chats") { convOpen = null; view.classList.remove("wide"); }
   if (tg && !(t === "chats" && convOpen)) tg.BackButton.hide();

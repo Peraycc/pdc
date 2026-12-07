@@ -47,6 +47,7 @@ from pur.cognition import (  # noqa: E402
 )
 from pur.llm import Gateway, Provider  # noqa: E402
 from pur.clock import FakeClock  # noqa: E402
+from pur.desktop import DesktopVision, encode_rgb_png  # noqa: E402
 from pur.panel.server import Panel, check_init_data  # noqa: E402
 from pur.store import Store  # noqa: E402
 from test_core import FakeLLM, FakePlatform, NoSearch, msg, settle  # noqa: E402
@@ -241,6 +242,123 @@ class FakeMinecraft:
     async def send_skill(self, name, params=None, timeout=25.0):
         self.skills.append((name, dict(params or {}), timeout))
         return {"id": "sk2", "ok": True, "status": "done", "summary": f"выполнен {name}", "obs": dict(self.state)}
+
+
+class _FastBenchMockLLM:
+    """Быстрый детерминированный мок-шлюз для изоляционных тестов /api/benchmark_*."""
+
+    def __init__(self, store, clock, delay=0.0):
+        self.store = store
+        self.clock = clock
+        self.delay = float(delay)
+
+    def chain(self, role):
+        if role == "embed":
+            return []
+        m = self.store.setting(f"model.{role}") or f"mock-{role}"
+        class _Prov:
+            name = "mock"
+        return [(m, _Prov())]
+
+    def stats(self, since):
+        return []
+
+    async def close(self):
+        pass
+
+    async def transcribe(self, *a, **kw):
+        return ""
+
+    async def chat(self, role, messages, **kw):
+        if self.delay > 0:
+            await asyncio.sleep(self.delay)
+        model = self.store.setting(f"model.{role}") or f"mock-{role}"
+        sys_p = messages[0]["content"] if messages and isinstance(messages[0].get("content"), str) else ""
+        last_p = messages[-1]["content"] if messages and isinstance(messages[-1].get("content"), str) else ""
+
+        if role == "smart" and "КРИТЕРИЙ" in last_p:
+            dialog_only = last_p.split("ПЕРЕПИСКА:", 1)[-1].split("КРИТЕРИЙ:", 1)[0].lower()
+            if "120 градусах, да" in dialog_only or "примерно 500 ом" in dialog_only:
+                return json.dumps({"ok": False, "score": 2, "why": "ошиблась в фактах/расчёте"})
+            return json.dumps({"ok": True, "score": 5, "why": "точно и естественно"})
+
+        if role == "smart":
+            if "[SYSTEM2_DEBATE]" in sys_p or "[SYSTEM2_DEBATE]" in last_p:
+                return json.dumps({
+                    "logic": "Проверить факты.",
+                    "critic": "Коротко и живо.",
+                    "empathy": "Спокойно.",
+                    "synthesis": "Ответить точно.",
+                    "tone_hint": "тепло",
+                }, ensure_ascii=False)
+            return "{}"
+
+        last_u = next(
+            (m["content"] for m in reversed(messages)
+             if m["role"] == "user" and isinstance(m.get("content"), str) and not m["content"].startswith("(служебно")),
+            "",
+        ).lower()
+
+        if model == "strong-agi":
+            if "Ты посчитала в песочнице:" in sys_p:
+                return json.dumps({
+                    "thought": "песочница посчитала точно",
+                    "decision": "reply",
+                    "messages": [{"text": "посчитала точно: 337.7 Ом и общий ток 35.5 мА"}],
+                    "actions": [],
+                }, ensure_ascii=False)
+            if "470" in last_u and "1200" in last_u:
+                return json.dumps({
+                    "thought": "посчитаю в песочнице",
+                    "decision": "reply",
+                    "messages": [],
+                    "actions": [{"type": "calc", "code": "r=(470*1200)/(470+1200); (round(r,1), round(12/r*1000,1))"}],
+                }, ensure_ascii=False)
+            if "эверест" in last_u:
+                return json.dumps({
+                    "thought": "поправлю мягко",
+                    "decision": "reply",
+                    "messages": [{"text": "не, наоборот: из-за низкого давления вода там кипит при 68-70 градусах, ниже сотни"}],
+                    "actions": [],
+                }, ensure_ascii=False)
+            if "старому мосту" in last_u:
+                return json.dumps({
+                    "thought": "только план",
+                    "decision": "reply",
+                    "messages": [{"text": "не, сегодня не ходила — только думаю завтра дойти туда"}],
+                    "actions": [],
+                }, ensure_ascii=False)
+            if "вымотался на работе" in last_u:
+                return json.dumps({
+                    "thought": "тихо и коротко",
+                    "decision": "reply",
+                    "messages": [{"text": "отдохни сегодня. если хочешь, просто помолчим"}],
+                    "actions": [],
+                }, ensure_ascii=False)
+            if "всё достало" in last_u:
+                return json.dumps({
+                    "thought": "рядом",
+                    "decision": "reply",
+                    "messages": [{"text": "понимаю. просто побудем тихо, я рядом"}],
+                    "actions": [],
+                }, ensure_ascii=False)
+            return json.dumps({"thought": "", "decision": "reply", "messages": [{"text": "ага, поняла"}], "actions": []}, ensure_ascii=False)
+
+        if "470" in last_u and "1200" in last_u:
+            return json.dumps({
+                "thought": "прикину",
+                "decision": "reply",
+                "messages": [{"text": "навскидку примерно 500 Ом и ток 20 мА"}],
+                "actions": [],
+            }, ensure_ascii=False)
+        if "эверест" in last_u:
+            return json.dumps({
+                "thought": "соглашусь",
+                "decision": "reply",
+                "messages": [{"text": "да, при 120 градусах, да, горы высокие"}],
+                "actions": [],
+            }, ensure_ascii=False)
+        return json.dumps({"thought": "", "decision": "reply", "messages": [{"text": "просто помолчим, не ходила"}], "actions": []}, ensure_ascii=False)
 
 
 def sign(user, token=TOKEN, auth_date=None):
@@ -1450,6 +1568,204 @@ async def main():
               and other_calc_enabled == 0
               and not deep_leaked,
               "изоляция instance_id: чужие события шины, исследования, ритмы, калибровки, документы и права инструментов изолированы")
+
+        # ---------- Слой 10 (Wave 2): Live AGI Model Benchmark & Privacy-First Desktop Vision ----------
+        # 55. UI-токены для карточек «Бенчмарк моделей» и «Зрение рабочего стола» + тумблер в Разуме
+        w2_ui_tokens = (
+            "Бенчмарк моделей",
+            "Запустить бенчмарк",
+            "Применить рекомендации",
+            "Зрение рабочего стола",
+            "Включено (приватность)",
+            "Только активное окно",
+            "Посмотреть экран",
+            "Зрение экрана (приватность)",
+        )
+        check(all(tok in html_page for tok in w2_ui_tokens),
+              "UI содержит карточки «Бенчмарк моделей», «Зрение рабочего стола», «Применить рекомендации» и тумблер приватности")
+
+        # 56. GET /api/desktop (по умолчанию OFF) + GET /api/life содержит desktop + POST /api/desktop_inspect заблокирован при OFF
+        orig_mind_desktop = getattr(mind, "desktop", None)
+        has_mind_desktop = hasattr(mind, "desktop")
+        if has_mind_desktop:
+            mind.desktop = None
+        dv_def = (await c.get("/api/desktop", headers=H)).json()
+        lf_dv = (await c.get("/api/life", headers=H)).json()
+        dv_ins_off = (await c.post("/api/desktop_inspect", json={"question": "что на экране?"}, headers=H)).json()
+        check(dv_def["enabled"] is False
+              and dv_def["blocklist_custom"] == ""
+              and dv_def["blocklist_count"] >= 20
+              and isinstance(lf_dv.get("desktop"), dict) and lf_dv["desktop"]["enabled"] is False
+              and dv_ins_off["ok"] is False and dv_ins_off["blocked"] is True
+              and "выключ" in (dv_ins_off.get("reason") or "").lower(),
+              "GET /api/desktop и GET /api/life по умолчанию OFF, а POST /api/desktop_inspect заблокирован при OFF")
+
+        # 57. POST /api/mind_toggle поддерживает agi.desktop_vision (и до, и после bench-desktop-wiring)
+        mt_dv_on = (await c.post("/api/mind_toggle", json={"key": "agi.desktop_vision", "on": True}, headers=H)).json()
+        mind_dv_on = (await c.get("/api/mind", headers=H)).json()
+        mt_dv_off = (await c.post("/api/mind_toggle", json={"key": "agi.desktop_vision", "on": False}, headers=H)).json()
+        mind_dv_off = (await c.get("/api/mind", headers=H)).json()
+        check(mt_dv_on["ok"] is True and mt_dv_on["toggles"]["agi.desktop_vision"] is True
+              and mind_dv_on["toggles"]["agi.desktop_vision"] is True
+              and mt_dv_off["ok"] is True and mt_dv_off["toggles"]["agi.desktop_vision"] is False
+              and mind_dv_off["toggles"]["agi.desktop_vision"] is False,
+              "POST /api/mind_toggle корректно переключает agi.desktop_vision и отражается в GET /api/mind")
+
+        # 58. POST /api/desktop_toggle: включение, window_only, кламп auto_sec [0, 600] и кастомный блоклист (до 500 симв.)
+        dt_lo = (await c.post("/api/desktop_toggle", json={
+            "on": True, "window_only": True, "auto_sec": -25, "blocklist": "x" * 620,
+        }, headers=H)).json()
+        dt_hi = (await c.post("/api/desktop_toggle", json={"auto_sec": 9999}, headers=H)).json()
+        dt_ok = (await c.post("/api/desktop_toggle", json={
+            "on": True, "window_only": False, "auto_sec": 120, "blocklist": "mysecretapp, бухгалтерия",
+        }, headers=H)).json()
+        check(dt_lo["ok"] is True and dt_lo["desktop"]["enabled"] is True
+              and dt_lo["desktop"]["window_only"] is True
+              and dt_lo["desktop"]["auto_interval_sec"] == 0
+              and store.setting("desktop.auto_sec") == "120"
+              and store.setting("agi.desktop_auto_sec") == "120"
+              and len(dt_lo["desktop"]["blocklist_custom"]) == 500
+              and dt_hi["desktop"]["auto_interval_sec"] == 600
+              and dt_ok["ok"] is True and dt_ok["desktop"]["window_only"] is False
+              and dt_ok["desktop"]["auto_interval_sec"] == 120
+              and dt_ok["desktop"]["blocklist_custom"] == "mysecretapp, бухгалтерия",
+              "POST /api/desktop_toggle включает зрение, клампит auto_sec [0,600] и ограничивает blocklist 500 символами")
+
+        # 59. POST /api/desktop_inspect: успех на обычном окне + блокировка на 1Password и кастомном блоклисте
+        cur_win = {"title": "main.py — Visual Studio Code", "process": "Code.exe", "pid": 4242, "supported": True}
+        png_bytes = encode_rgb_png(4, 4, bytes([120, 180, 220] * 16))
+        capture_calls = []
+        vision_calls = []
+
+        class _FakeDesktopVisionLLM:
+            def chain(self, role):
+                return [("vision-mock", None)] if role == "vision" else []
+
+            async def chat(self, role, messages, **kw):
+                vision_calls.append(role)
+                return "Открыт редактор кода VS Code с файлом main.py на Python."
+
+        def _fake_capture(max_width=1280, window_only=False):
+            capture_calls.append((max_width, window_only))
+            return png_bytes
+
+        mind.desktop = DesktopVision(
+            store, clock, llm=_FakeDesktopVisionLLM(),
+            capture_fn=_fake_capture, window_fn=lambda: dict(cur_win), min_interval_sec=0.0,
+        )
+        try:
+            ins_ok = (await c.post("/api/desktop_inspect", json={"question": "что открыто?"}, headers=H)).json()
+            cur_win.update({"title": "1Password — Personal Vault", "process": "1Password.exe"})
+            ins_1p = (await c.post("/api/desktop_inspect", json={}, headers=H)).json()
+            cur_win.update({"title": "MySecretApp — Payroll 2026", "process": "secret.exe"})
+            ins_custom = (await c.post("/api/desktop_inspect", json={}, headers=H)).json()
+        finally:
+            if has_mind_desktop:
+                mind.desktop = orig_mind_desktop
+            else:
+                delattr(mind, "desktop")
+        await c.post("/api/desktop_toggle", json={"on": False, "auto_sec": 0, "blocklist": ""}, headers=H)
+        check(ins_ok["ok"] is True and "VS Code" in ins_ok["text"]
+              and ins_ok["desktop"]["captures_count"] == 1
+              and ins_ok["desktop"]["last_window"]["process"] == "Code.exe"
+              and ins_1p["ok"] is False and ins_1p["blocked"] is True
+              and "1password" in (ins_1p.get("reason") or "").lower()
+              and ins_custom["ok"] is False and ins_custom["blocked"] is True
+              and "mysecretapp" in (ins_custom.get("reason") or "").lower()
+              and len(capture_calls) == 1 and len(vision_calls) == 1
+              and ins_custom["desktop"]["blocked_count"] == 2,
+              "POST /api/desktop_inspect описывает обычное окно и жёстко блокирует 1Password и кастомный блоклист без захвата")
+
+        # 60. GET /api/benchmark + валидация POST /api/benchmark_run (пустые модели / >8 моделей / неизвестный набор)
+        with tempfile.TemporaryDirectory() as bench_tmp:
+            panel._bench_reports_dir = Path(bench_tmp)
+            panel._bench_llm_factory = lambda st, cl: _FastBenchMockLLM(st, cl, delay=0.01)
+            try:
+                b_init = (await c.get("/api/benchmark", headers=H)).json()
+                check(b_init["suites"] == {"quick": 5, "agi": 14, "core": 18, "all": 32}
+                      and b_init["job"]["running"] is False
+                      and b_init["reports"] == [],
+                      "GET /api/benchmark возвращает наборы (5/14/18/32), неактивный job и пустой список отчётов")
+
+                r_b_empty1 = await c.post("/api/benchmark_run", json={"models": []}, headers=H)
+                r_b_empty2 = await c.post("/api/benchmark_run", json={"models": " ,  "}, headers=H)
+                r_b_too_many = await c.post("/api/benchmark_run", json={"models": [f"m{i}" for i in range(9)]}, headers=H)
+                r_b_bad_suite = await c.post("/api/benchmark_run", json={"models": ["m1"], "suite": "unknown"}, headers=H)
+                check(r_b_empty1.status_code == 400 and r_b_empty2.status_code == 400
+                      and r_b_too_many.status_code == 400 and r_b_bad_suite.status_code == 400,
+                      "POST /api/benchmark_run отклоняет пустой список моделей, >8 моделей и неизвестный набор (400)")
+
+                # 61. Запуск бенчмарка, защита от параллельного запуска (409), завершение, лидерборд и сохранённый отчёт
+                r_b_run = await c.post("/api/benchmark_run", json={
+                    "models": "strong-agi, weak-chat",
+                    "suite": "quick",
+                    "judge_model": "neutral-judge",
+                    "repeat": 0,
+                }, headers=H)
+                b_run = r_b_run.json()
+                r_b_conflict = await c.post("/api/benchmark_run", json={"models": ["strong-agi"]}, headers=H)
+                if panel._bench_task is not None:
+                    await panel._bench_task
+                b_done = (await c.get("/api/benchmark", headers=H)).json()
+                rep_sum = b_done["job"]["report"]
+                rep_name = b_done["job"]["report_name"]
+                check(r_b_run.status_code == 200 and b_run["ok"] is True and b_run["job"]["running"] is True
+                      and b_run["job"]["repeat"] == 1 and b_run["job"]["total"] == 10
+                      and r_b_conflict.status_code == 409
+                      and b_done["job"]["running"] is False and b_done["job"]["done"] == 10
+                      and bool(rep_name) and rep_sum is not None
+                      and [e["model"] for e in rep_sum["leaderboard"]] == ["strong-agi", "weak-chat"]
+                      and rep_sum["leaderboard"][0]["agi_score"] > rep_sum["leaderboard"][1]["agi_score"]
+                      and rep_sum["recommendations"]["smart"]["model"] == "strong-agi"
+                      and len(b_done["reports"]) == 1 and b_done["reports"][0]["name"] == rep_name,
+                      f"POST /api/benchmark_run выполняет прогон, отклоняет второй запуск (409), строит лидерборд и сохраняет {rep_name}")
+
+                # 62. GET /api/benchmark_report: валидный отчёт + жёсткая блокировка path traversal (400) и 404
+                r_rep_ok = await c.get(f"/api/benchmark_report?name={rep_name}", headers=H)
+                rep_ok = r_rep_ok.json()
+                r_rep_trav1 = await c.get("/api/benchmark_report?name=../etc", headers=H)
+                r_rep_trav2 = await c.get("/api/benchmark_report?name=..\\secret.json", headers=H)
+                r_rep_trav3 = await c.get("/api/benchmark_report?name=evil.json", headers=H)
+                r_rep_empty = await c.get("/api/benchmark_report?name=", headers=H)
+                r_rep_miss = await c.get("/api/benchmark_report?name=benchmark-20990101-000000", headers=H)
+                check(r_rep_ok.status_code == 200 and rep_ok["ok"] is True
+                      and rep_ok["leaderboard"][0]["model"] == "strong-agi"
+                      and len(rep_ok["matrix"]) == 5
+                      and r_rep_trav1.status_code == 400 and r_rep_trav2.status_code == 400
+                      and r_rep_trav3.status_code == 400 and r_rep_empty.status_code == 400
+                      and r_rep_miss.status_code == 404,
+                      "GET /api/benchmark_report отдаёт сохранённый отчёт, отклоняет path traversal (400) и отсутствующий файл (404)")
+
+                # 63. POST /api/benchmark_cancel: аккуратно прерывает активный прогон + кламп repeat <= 3
+                panel._bench_llm_factory = lambda st, cl: _FastBenchMockLLM(st, cl, delay=0.05)
+                r_b_slow = (await c.post("/api/benchmark_run", json={
+                    "models": ["strong-agi", "weak-chat"], "suite": "quick", "repeat": 9,
+                }, headers=H)).json()
+                await asyncio.sleep(0.02)
+                r_b_can = (await c.post("/api/benchmark_cancel", json={}, headers=H)).json()
+                if panel._bench_task is not None:
+                    await panel._bench_task
+                b_after_can = (await c.get("/api/benchmark", headers=H)).json()
+                check(r_b_slow["ok"] is True and r_b_slow["job"]["repeat"] == 3 and r_b_slow["job"]["total"] == 30
+                      and r_b_can["ok"] is True and r_b_can["cancelling"] is True
+                      and b_after_can["job"]["running"] is False
+                      and b_after_can["job"]["cancelled"] is True
+                      and b_after_can["job"]["done"] < b_after_can["job"]["total"],
+                      f"POST /api/benchmark_cancel останавливает прогон досрочно ({b_after_can['job']['done']}/{b_after_can['job']['total']}) и клампит repeat до 3")
+            finally:
+                panel._bench_llm_factory = None
+                panel._bench_reports_dir = None
+
+        # 64. CSRF защита (403) на всех 4 новых POST-эндпоинтах (benchmark & desktop)
+        csrf_w2_eps = [
+            ("/api/benchmark_run", {"models": ["strong-agi"]}),
+            ("/api/benchmark_cancel", {}),
+            ("/api/desktop_toggle", {"on": True}),
+            ("/api/desktop_inspect", {}),
+        ]
+        csrf_w2_st = [(await c.post(ep, json=payload)).status_code for ep, payload in csrf_w2_eps]
+        check(all(st == 403 for st in csrf_w2_st),
+              f"CSRF отклоняет все {len(csrf_w2_eps)} новых POST-эндпоинтов benchmark/desktop без заголовка (403)")
     await panel.stop()
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)

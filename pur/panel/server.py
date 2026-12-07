@@ -18,6 +18,13 @@ from urllib.parse import parse_qsl, urlparse
 from aiohttp import web
 
 from .. import config
+from ..benchmark import (
+    SUITES as BENCHMARK_SUITES,
+    _validate_report_filename,
+    list_saved_reports,
+    load_saved_report,
+    run_benchmark,
+)
 from ..cognition.affect import AffectiveMemory
 from ..cognition.beliefs import BeliefStore, VALID_STATUSES as BELIEF_STATUSES, clamp_confidence
 from ..cognition.calibration import DEFAULT_PARAMS as STYLE_DEFAULT_PARAMS, StyleCalibrator
@@ -46,8 +53,10 @@ from ..cognition.social_graph import SocialGraph
 from ..cognition.tom import TheoryOfMind
 from ..cognition.tool_registry import ToolRegistry
 from ..cognition.vault import ObsidianVaultSync
+from ..desktop import DesktopVision
 from ..llm import ROLES
 from ..repeats import content as content_stems, norm as norm_text
+from ..scenarios import ROOT as SCENARIOS_ROOT, load as load_scenarios
 from ..textutil import human_gap
 
 try:
@@ -89,6 +98,12 @@ class Panel:
         self.url = ""
         self.runner = None
         self.started = time.time()
+        self._bench_job = None
+        self._bench_task = None
+        self._bench_cancel = False
+        self._bench_llm_factory = None
+        self._bench_reports_dir = None
+        self._fallback_desktop = None
         self.app = web.Application(middlewares=[self.auth])
         self.app.router.add_get("/", self.index)
         self.app.router.add_get("/api/{name}", self.api)
@@ -103,6 +118,16 @@ class Panel:
         log.info("пульт: http://127.0.0.1:%d", self.port)
 
     async def stop(self):
+        self._bench_cancel = True
+        task = getattr(self, "_bench_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
         if self.runner:
             await self.runner.cleanup()
 
@@ -313,10 +338,91 @@ class Panel:
             reg.event_bus = cog.event_bus
         return reg
 
+    def _desktop(self):
+        eng = getattr(self.mind, "desktop", None)
+        if eng is not None:
+            return eng
+        cog = self._cognition()
+        ws = getattr(cog, "workspace", None) if cog is not None else None
+        fb = getattr(self, "_fallback_desktop", None)
+        if fb is None or fb.store is not self.store:
+            fb = DesktopVision(self.store, self.clock, llm=self.llm, workspace=ws)
+            self._fallback_desktop = fb
+        elif fb.workspace is None and ws is not None:
+            fb.workspace = ws
+        return fb
+
+    def _desktop_status(self, iid):
+        desk = self._desktop()
+        st = dict(desk.status(iid))
+        st["last_ts_str"] = self.ts(st.get("last_ts")) if st.get("last_ts") else ""
+        st["blocklist_custom"] = str(self.store.setting("desktop.blocklist") or "")
+        return st
+
+    def _bench_world(self):
+        w = getattr(config, "WORLD", "pur01") or "pur01"
+        if (SCENARIOS_ROOT / "scenarios" / f"{w}.yaml").is_file():
+            return w
+        return "pur01"
+
+    def _bench_suites(self):
+        w = self._bench_world()
+        out = {}
+        for s in BENCHMARK_SUITES:
+            try:
+                out[s] = len(load_scenarios(world=w, suite=s))
+            except Exception:
+                out[s] = 0
+        return out
+
+    @staticmethod
+    def _bench_report_summary(rep):
+        if not isinstance(rep, dict):
+            return None
+        return {
+            "name": rep.get("name", ""),
+            "created_at": rep.get("created_at", ""),
+            "suite": rep.get("suite", ""),
+            "repeat": int(rep.get("repeat") or 1),
+            "models": list(rep.get("models") or []),
+            "judge_model": rep.get("judge_model"),
+            "cancelled": bool(rep.get("cancelled")),
+            "completed_steps": int(rep.get("completed_steps") or 0),
+            "total_steps": int(rep.get("total_steps") or 0),
+            "scenarios_count": int(rep.get("scenarios_count") or 0),
+            "leaderboard": list(rep.get("leaderboard") or []),
+            "recommendations": rep.get("recommendations") or {},
+            "matrix": list(rep.get("matrix") or []),
+        }
+
+    def _bench_job_view(self):
+        job = self._bench_job
+        if not isinstance(job, dict):
+            return {
+                "running": False,
+                "cancelling": False,
+                "cancelled": False,
+                "suite": "quick",
+                "models": [],
+                "judge_model": None,
+                "repeat": 1,
+                "done": 0,
+                "total": 0,
+                "current_model": "",
+                "current_scenario": "",
+                "started_at": None,
+                "finished_at": None,
+                "error": "",
+                "report_name": "",
+                "report": None,
+            }
+        return dict(job)
+
     def _toggles(self):
         toggles = {"agi.enabled": is_agi_enabled(self.store)}
         for k in AGI_TOGGLES:
             toggles[k] = is_agi_enabled(self.store, k)
+        toggles["agi.desktop_vision"] = self._desktop().is_enabled()
         return toggles
 
     def _format_workspace(self, items):
@@ -1329,6 +1435,7 @@ class Panel:
         senses = getattr(self.mind, "senses", None)
         out["senses"] = {"vision": self.mind.llm.chain("vision")[0][0], "audio": self.mind.llm.chain("audio")[0][0],
                          "ffmpeg": bool(senses and senses.ffmpeg)} if senses else None
+        out["desktop"] = self._desktop_status(iid)
         return out
 
     # ---------- разум (когниция) ----------
@@ -1370,6 +1477,9 @@ class Panel:
                 "llm_fail_today": llm_fail_today,
             })
             snap["counters"] = counters
+            snap_toggles = dict(snap.get("toggles") or self._toggles())
+            snap_toggles["agi.desktop_vision"] = self._desktop().is_enabled()
+            snap["toggles"] = snap_toggles
             snap["recall"] = diag
             return snap
 
@@ -1732,7 +1842,7 @@ class Panel:
 
     async def do_mind_toggle(self, b):
         key = str(b.get("key") or "").strip()
-        allowed = set(AGI_TOGGLES) | {"agi.enabled"}
+        allowed = set(AGI_TOGGLES) | {"agi.enabled", "agi.desktop_vision"}
         if key not in allowed:
             return self._json({"ok": False, "error": f"неизвестный тумблер: {key}"}, status=400)
         if "on" in b:
@@ -1741,8 +1851,14 @@ class Panel:
             v = b.get("value")
             on = str(v).strip().lower() not in ("0", "false", "no", "off", "") if isinstance(v, str) else bool(v)
         else:
-            on = not is_agi_enabled(self.store, None if key == "agi.enabled" else key)
-        self.store.set_setting(key, "1" if on else "0")
+            if key == "agi.desktop_vision":
+                on = not self._desktop().is_enabled()
+            else:
+                on = not is_agi_enabled(self.store, None if key == "agi.enabled" else key)
+        if key == "agi.desktop_vision":
+            self._desktop().set_enabled(on)
+        else:
+            self.store.set_setting(key, "1" if on else "0")
         return {"ok": True, "key": key, "on": on, "toggles": self._toggles()}
 
     async def do_mind_config(self, b):
@@ -2754,6 +2870,215 @@ class Panel:
             return {"provider": prov, "models": models, "count": len(models)}
         except Exception as e:
             return {"provider": prov, "models": [], "count": 0, "error": str(e)[:200]}
+
+    # ---------- бенчмарк моделей (AGI) ----------
+    async def get_benchmark(self, q):
+        return {
+            "suites": self._bench_suites(),
+            "job": self._bench_job_view(),
+            "reports": list_saved_reports(reports_dir=self._bench_reports_dir, limit=10),
+        }
+
+    async def get_benchmark_report(self, q):
+        name = str(q.get("name") or "").strip()
+        if not name or _validate_report_filename(name) is None:
+            return self._json({"ok": False, "error": "некорректное имя отчёта"}, status=400)
+        rep = load_saved_report(name, reports_dir=self._bench_reports_dir)
+        if rep is None:
+            return self._json({"ok": False, "error": "отчёт не найден"}, status=404)
+        out = dict(rep)
+        out["ok"] = True
+        return out
+
+    async def do_benchmark_run(self, b):
+        if (self._bench_task is not None and not self._bench_task.done()) or (
+            isinstance(self._bench_job, dict) and self._bench_job.get("running")
+        ):
+            return self._json(
+                {"ok": False, "error": "бенчмарк уже выполняется", "job": self._bench_job_view()},
+                status=409,
+            )
+
+        raw_models = b.get("models")
+        if isinstance(raw_models, str):
+            parts = re.split(r"[,\r\n]+", raw_models)
+        elif isinstance(raw_models, (list, tuple)):
+            parts = [str(x or "") for x in raw_models]
+        else:
+            parts = []
+
+        models = []
+        for p in parts:
+            ms = " ".join(str(p).split()).strip()[:120]
+            if ms and ms not in models:
+                models.append(ms)
+        if not models:
+            return self._json({"ok": False, "error": "укажи хотя бы одну модель для бенчмарка"}, status=400)
+        if len(models) > 8:
+            return self._json({"ok": False, "error": "максимум 8 моделей за один запуск"}, status=400)
+
+        suite = str(b.get("suite") or "quick").strip().lower()
+        if suite not in BENCHMARK_SUITES:
+            return self._json(
+                {"ok": False, "error": f"неизвестный набор сценариев: {suite} ({', '.join(BENCHMARK_SUITES)})"},
+                status=400,
+            )
+
+        judge_model = " ".join(str(b.get("judge_model") or "").split()).strip()[:120] or None
+
+        raw_repeat = b.get("repeat", 1)
+        if raw_repeat in (None, ""):
+            repeat = 1
+        elif isinstance(raw_repeat, bool):
+            return self._json({"ok": False, "error": "repeat должен быть числом 1..3"}, status=400)
+        else:
+            try:
+                repeat = max(1, min(3, int(raw_repeat)))
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "repeat должен быть числом 1..3"}, status=400)
+
+        world = self._bench_world()
+        try:
+            scs_count = len(load_scenarios(world=world, suite=suite))
+        except Exception:
+            scs_count = 0
+        total = len(models) * scs_count * repeat
+
+        self._bench_cancel = False
+        job = {
+            "running": True,
+            "cancelling": False,
+            "cancelled": False,
+            "suite": suite,
+            "models": list(models),
+            "judge_model": judge_model,
+            "repeat": repeat,
+            "done": 0,
+            "total": total,
+            "current_model": models[0],
+            "current_scenario": "",
+            "started_at": time.time(),
+            "finished_at": None,
+            "error": "",
+            "report_name": "",
+            "report": None,
+        }
+        self._bench_job = job
+
+        async def _runner():
+            def _progress(ev):
+                job["done"] = int(ev.get("done") or 0)
+                job["total"] = int(ev.get("total") or job["total"])
+                job["current_model"] = str(ev.get("model") or "")
+                job["current_scenario"] = str(ev.get("scenario_id") or "")
+
+            def _is_cancelled():
+                return bool(self._bench_cancel)
+
+            try:
+                rep = await run_benchmark(
+                    models,
+                    suite=suite,
+                    world=world,
+                    repeat=repeat,
+                    judge_model=judge_model,
+                    llm_factory=self._bench_llm_factory,
+                    progress_cb=_progress,
+                    cancel_check=_is_cancelled,
+                    save_dir=self._bench_reports_dir,
+                )
+                job["done"] = int(rep.get("completed_steps") or job["done"])
+                job["total"] = int(rep.get("total_steps") or job["total"])
+                job["cancelled"] = bool(rep.get("cancelled"))
+                job["report_name"] = str(rep.get("name") or "")
+                job["report"] = self._bench_report_summary(rep)
+            except asyncio.CancelledError:
+                job["cancelled"] = True
+                job["error"] = "отменено"
+            except Exception as e:
+                log.exception("пульт: ошибка фонового бенчмарка")
+                job["error"] = str(e)[:300]
+            finally:
+                job["running"] = False
+                job["cancelling"] = False
+                job["finished_at"] = time.time()
+
+        self._bench_task = asyncio.create_task(_runner())
+        return {"ok": True, "job": self._bench_job_view()}
+
+    async def do_benchmark_cancel(self, b):
+        running = bool(
+            (self._bench_task is not None and not self._bench_task.done())
+            or (isinstance(self._bench_job, dict) and self._bench_job.get("running"))
+        )
+        self._bench_cancel = True
+        if running and isinstance(self._bench_job, dict):
+            self._bench_job["cancelling"] = True
+        return {"ok": True, "cancelling": running, "job": self._bench_job_view()}
+
+    # ---------- зрение рабочего стола (приватность) ----------
+    async def get_desktop(self, q):
+        iid = self.owner_instance()
+        return self._desktop_status(iid)
+
+    async def do_desktop_toggle(self, b):
+        iid = self.owner_instance()
+        try:
+            on_val = (
+                self._parse_opt_bool(b["on"])
+                if "on" in b
+                else (self._parse_opt_bool(b["enabled"]) if "enabled" in b else None)
+            )
+            win_only = self._parse_opt_bool(b["window_only"]) if "window_only" in b else None
+        except ValueError:
+            return self._json({"ok": False, "error": "некорректное булево значение"}, status=400)
+
+        auto_sec = None
+        if "auto_sec" in b and b["auto_sec"] is not None:
+            raw_auto = b["auto_sec"]
+            if isinstance(raw_auto, bool):
+                return self._json({"ok": False, "error": "некорректный интервал auto_sec"}, status=400)
+            try:
+                auto_sec = max(0, min(600, int(float(raw_auto))))
+            except (TypeError, ValueError):
+                return self._json({"ok": False, "error": "некорректный интервал auto_sec"}, status=400)
+
+        blocklist_val = None
+        if "blocklist" in b and b["blocklist"] is not None:
+            raw_bl = b["blocklist"]
+            if isinstance(raw_bl, (list, tuple)):
+                raw_bl = ", ".join(str(x or "").strip() for x in raw_bl if str(x or "").strip())
+            elif not isinstance(raw_bl, str):
+                return self._json({"ok": False, "error": "blocklist должен быть строкой"}, status=400)
+            blocklist_val = raw_bl.strip()[:500]
+
+        if on_val is not None:
+            self._desktop().set_enabled(on_val)
+        if win_only is not None:
+            self.store.set_setting("desktop.window_only", "1" if win_only else "0")
+        if auto_sec is not None:
+            self.store.set_setting("desktop.auto_sec", str(auto_sec))
+            self.store.set_setting("agi.desktop_auto_sec", str(auto_sec))
+        if blocklist_val is not None:
+            self.store.set_setting("desktop.blocklist", blocklist_val)
+
+        return {"ok": True, "desktop": self._desktop_status(iid)}
+
+    async def do_desktop_inspect(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "blocked": False, "reason": "нет активного инстанса", "desktop": self._desktop_status(None)}
+        question = " ".join(str(b.get("question") or "").split()).strip()[:300]
+        try:
+            win_only = self._parse_opt_bool(b["window_only"]) if "window_only" in b else None
+        except ValueError:
+            return self._json({"ok": False, "error": "некорректное значение window_only"}, status=400)
+        res = await self._desktop().inspect(iid, question=question, window_only=win_only)
+        out = dict(res) if isinstance(res, dict) else {"ok": False, "reason": "неизвестный ответ desktop.inspect"}
+        if out.get("ts"):
+            out["ts_str"] = self.ts(out.get("ts"))
+        out["desktop"] = self._desktop_status(iid)
+        return out
 
     # ---------- лог ----------
     async def get_log(self, q):
