@@ -32,6 +32,11 @@ CURIOSITY_FRESH = 12 * 3600
 CURIOSITY_COOLDOWN = 12 * 3600
 GOAL_FRESH = 24 * 3600
 GOAL_COOLDOWN = 12 * 3600
+CREATIVE_FRESH = 24 * 3600
+CREATIVE_COOLDOWN = 12 * 3600
+STRESS_DEFER_WINDOW = 3 * 3600
+STRESS_DEFER_CONF = 0.65
+LOW_URGENCY_KINDS = frozenset({"curiosity", "goal", "creative", "chess", "morning"})
 
 
 class Initiative:
@@ -160,6 +165,30 @@ class Initiative:
                 out.append({"kind": "goal", "score": 3.4, "sig": 3,
                             "goal_id": g["id"], "text": summary, "progress": progress, "reason": summary})
                 break
+        # 7. завершённый творческий мини-проект (когниция)
+        if tempo["initiative"] >= 0.9 and now - st.get("init_creative_ts", 0) >= CREATIVE_COOLDOWN:
+            try:
+                projects = self.store.all(
+                    "SELECT id, title, artifact, completed FROM creative_projects "
+                    "WHERE instance_id=? AND status='done' AND shared=0 AND completed>? "
+                    "ORDER BY completed DESC LIMIT 3",
+                    iid, now - CREATIVE_FRESH,
+                )
+            except Exception:
+                projects = []
+            for p in projects:
+                summary = self._creative_summary(p.get("title"), p.get("artifact"))
+                if not summary:
+                    continue
+                out.append({
+                    "kind": "creative",
+                    "score": 3.3,
+                    "sig": 3,
+                    "project_id": p["id"],
+                    "text": summary,
+                    "reason": summary,
+                })
+                break
         return sorted(out, key=lambda c: -c["score"])
 
     def _is_repeated_thought(self, cid, text):
@@ -181,6 +210,55 @@ class Initiative:
             return f"завершила цель «{title}»"
         pct = int(round(max(0.0, min(1.0, float(progress or 0.0))) * 100))
         return f"продвинулась по цели «{title}» ({pct}%)"
+
+    @staticmethod
+    def _creative_summary(title, artifact="", max_chars=240):
+        title = " ".join(str(title or "").split()).strip()
+        if not title:
+            return ""
+        art = " ".join(str(artifact or "").split()).strip()
+        text = f"«{title}» — {art}" if art else f"«{title}»"
+        if len(text) > max_chars:
+            text = text[: max_chars - 1].rstrip(" —,.;:") + "…"
+        return text
+
+    def _user_is_stressed(self, iid, conv, now):
+        user_id = conv.get("user_id") if isinstance(conv, dict) else None
+        if not user_id:
+            return False
+        cog = getattr(self.mind, "cognition", None)
+        tom = getattr(cog, "tom", None) if cog is not None else None
+        if tom is not None and hasattr(tom, "get"):
+            try:
+                model = tom.get(iid, user_id, now=now)
+            except Exception:
+                model = None
+            if isinstance(model, dict):
+                mood = str(model.get("inferred_mood") or "").lower()
+                raw_mood = str(model.get("raw_mood") or "").lower()
+                conf = float(model.get("mood_confidence") or 0.0)
+                mood_ts = float(model.get("mood_ts") or 0.0)
+                ts = mood_ts if mood_ts > 0 else float(model.get("updated") or 0.0)
+                if mood == "stressed" and conf >= STRESS_DEFER_CONF and ts > 0 and (now - ts) < STRESS_DEFER_WINDOW:
+                    return True
+                if mood != "stressed" and raw_mood != "stressed":
+                    return False
+        try:
+            row = self.store.one(
+                "SELECT inferred_mood, mood_confidence, mood_ts, updated FROM mental_models "
+                "WHERE instance_id=? AND user_id=?",
+                iid, user_id,
+            )
+        except Exception:
+            return False
+        if not row:
+            return False
+        mood = str(row.get("inferred_mood") or "").lower()
+        conf = float(row.get("mood_confidence") or 0.0)
+        ts = float(row.get("mood_ts") or row.get("updated") or 0.0)
+        if mood != "stressed" or conf < STRESS_DEFER_CONF or ts <= 0:
+            return False
+        return (now - ts) < STRESS_DEFER_WINDOW
 
     def night_overlap(self, t0, t1):
         """Сколько секунд между t0 и t1 пришлось на её ночь (сон) — это не «давно не говорили»."""
@@ -253,6 +331,11 @@ class Initiative:
         cap = max(1, round(2 * tempo["initiative"]))
         if st.get("init_day") == day and st.get("init_count", 0) >= cap:
             return f"сегодня уже {cap} раз"
+        if (cand
+                and cand.get("kind") in LOW_URGENCY_KINDS
+                and cand.get("sig", 0) <= 3
+                and self._user_is_stressed(iid, conv, now)):
+            return "собеседник сейчас на взводе — лучше не отвлекать"
         return None
 
     # ---------- тик ----------
@@ -342,6 +425,30 @@ class Initiative:
                 progress = float(row["progress"] or 0.0)
                 summary = self._goal_summary(row["title"], row["status"], progress)
                 cand = dict(plan, goal_id=row["id"], text=summary, progress=progress, reason=summary) if summary else None
+        elif plan["kind"] == "creative":
+            pid = plan.get("project_id")
+            row = None
+            if pid is not None:
+                try:
+                    row = self.store.one(
+                        "SELECT id, title, artifact, shared, status FROM creative_projects "
+                        "WHERE id=? AND instance_id=?",
+                        pid, iid,
+                    )
+                except Exception:
+                    row = None
+            st_now = self.mind.conv_state(cid)
+            if (not row or row["shared"] != 0
+                    or row.get("status", "done") != "done"
+                    or self.tempo(conv)["initiative"] < 0.9
+                    or now - st_now.get("init_creative_ts", 0) < CREATIVE_COOLDOWN):
+                cand = None
+            else:
+                summary = self._creative_summary(row["title"], row.get("artifact"))
+                cand = (
+                    dict(plan, project_id=row["id"], text=summary, reason=summary, sig=plan.get("sig", 3))
+                    if summary else None
+                )
         if not cand:
             log.info("повод «%s» пропал — не пишет", plan["kind"])
             return
@@ -351,9 +458,17 @@ class Initiative:
             return
         st = self.mind.conv_state(cid)
         last = max(st.get("last_user_ts", 0), st.get("last_bot_ts", 0))
+        if cand["kind"] == "creative":
+            reason_line = prompts.INIT_REASON["creative"].format(text=cand.get("text") or cand["reason"])
+        else:
+            reason_line = prompts.INIT_REASON[cand["kind"]].format(
+                reason=cand["reason"],
+                text=cand.get("text") or cand["reason"],
+                id=cand.get("beat", ""),
+            )
         situation = prompts.INITIATIVE.format(
             silence=f", вы не переписывались {human_gap(now - last)}" if last else "",
-            reason=prompts.INIT_REASON[cand["kind"]].format(reason=cand["reason"], id=cand.get("beat", "")))
+            reason=reason_line)
         if st.get("init_waiting"):
             situation += "\n" + prompts.INIT_FOLLOWUP
         style = ("one", 2, prompts.INIT_STYLE)
@@ -399,6 +514,12 @@ class Initiative:
                 except Exception:
                     log.exception("goal shared update")
                 upd["init_goal_ts"] = now
+            elif cand["kind"] == "creative":
+                try:
+                    self.store.run("UPDATE creative_projects SET shared=1 WHERE id=?", cand["project_id"])
+                except Exception:
+                    log.exception("creative shared update")
+                upd["init_creative_ts"] = now
         else:
             log.info("решила всё-таки не писать")
         self.mind.patch_conv(cid, **upd)
