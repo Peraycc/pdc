@@ -18,9 +18,11 @@
 """
 import json
 import logging
+import math
 import random
 
-from . import prompts
+from . import config, prompts
+from .cognition.contracts import is_agi_enabled
 from .textutil import human_gap
 
 log = logging.getLogger("initiative")
@@ -34,6 +36,18 @@ GOAL_FRESH = 24 * 3600
 GOAL_COOLDOWN = 12 * 3600
 CREATIVE_FRESH = 24 * 3600
 CREATIVE_COOLDOWN = 12 * 3600
+PROSPECTIVE_LOOKAHEAD = 1800
+PROSPECTIVE_LOOKBACK = 12 * 3600
+PROSPECTIVE_COOLDOWN = 20 * 3600
+PROSPECTIVE_KIND_LABELS = {
+    "anniversary": "памятная дата",
+    "recurring_plan": "регулярный план",
+    "reminder": "напоминание",
+    "rhythm": "ритм",
+}
+CAL_CURIOSITY_MIN = 0.5
+CAL_CURIOSITY_MAX = 1.5
+DAILY_CAP_MAX = 4
 STRESS_DEFER_WINDOW = 3 * 3600
 STRESS_DEFER_CONF = 0.65
 LOW_URGENCY_KINDS = frozenset({"curiosity", "goal", "creative", "chess", "morning"})
@@ -45,6 +59,7 @@ class Initiative:
         self.store, self.clock, self.ident = mind.store, mind.clock, mind.ident
         self.rng = random.Random(random.random())  # от общего random — в стенде неделя повторяется
         self._repeat_cache = {}  # (conv_id, thought_id, text, last_bot_msg_id) -> bool
+        self._cal_cache = {}  # (iid, int(now // 300)) -> (sig, curiosity_rate)
 
     # ---------- кому она может написать ----------
     def targets(self):
@@ -57,8 +72,52 @@ class Initiative:
                 out.append((inst["id"], conv))
         return out
 
-    def tempo(self, conv):
-        return self.mind.char.tempo(self.mind.bond(conv))
+    def _curiosity_rate(self, iid, now):
+        if iid is None:
+            return 1.0
+        bucket = int(float(now) // 300)
+        changes = getattr(getattr(self.store, "db", None), "total_changes", None)
+        sig = (changes, getattr(config, "AGI_ENABLED", True))
+        key = (iid, bucket)
+        cached = self._cal_cache.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        rate = 1.0
+        try:
+            if is_agi_enabled(self.store, "agi.calibration"):
+                raw = self.store.val(
+                    "SELECT params FROM style_calibration WHERE instance_id=? AND active=1 "
+                    "ORDER BY id DESC LIMIT 1",
+                    iid,
+                )
+                if raw:
+                    params = json.loads(raw) if isinstance(raw, str) else raw
+                    if isinstance(params, dict) and "curiosity_rate" in params:
+                        val = params.get("curiosity_rate")
+                        if val is not None and not isinstance(val, bool):
+                            fv = float(val)
+                            if math.isfinite(fv):
+                                rate = max(CAL_CURIOSITY_MIN, min(CAL_CURIOSITY_MAX, fv))
+        except Exception:
+            rate = 1.0
+        if len(self._cal_cache) >= 256:
+            self._cal_cache.clear()
+        self._cal_cache[key] = (sig, rate)
+        return rate
+
+    @staticmethod
+    def _daily_cap(tempo):
+        return min(DAILY_CAP_MAX, max(1, round(2 * tempo["initiative"])))
+
+    def tempo(self, conv, now=None, iid=None):
+        t = dict(self.mind.char.tempo(self.mind.bond(conv)))
+        inst_id = iid if iid is not None else (conv.get("instance_id") if isinstance(conv, dict) else None)
+        if inst_id is not None:
+            ts = self.clock.time() if now is None else now
+            rate = self._curiosity_rate(inst_id, ts)
+            if rate != 1.0:
+                t["initiative"] = round(float(t.get("initiative", 1.0)) * rate, 4)
+        return t
 
     # ---------- его время ----------
     def quiet(self, conv, now):
@@ -88,7 +147,7 @@ class Initiative:
     def candidates(self, iid, conv, now, _st=None, _tempo=None):
         out = []
         mind = self.mind
-        tempo = _tempo if _tempo is not None else self.tempo(conv)
+        tempo = _tempo if _tempo is not None else self.tempo(conv, now=now, iid=iid)
         st = _st if _st is not None else mind.conv_state(conv["id"])
         ist, life = self._load_instance_and_life(iid)
         # 1. значимые нерассказанные события
@@ -204,6 +263,38 @@ class Initiative:
                     "reason": summary,
                 })
                 break
+        # 8. проспективная память: памятные даты, регулярные планы и напоминания
+        if is_agi_enabled(self.store, "agi.prospective"):
+            try:
+                p_rows = self.store.all(
+                    "SELECT id, user_id, kind, title, next_due, last_triggered FROM prospective_items "
+                    "WHERE instance_id=? AND status='active' "
+                    "AND kind IN ('anniversary', 'recurring_plan', 'reminder') "
+                    "AND next_due IS NOT NULL AND next_due <= ? AND next_due >= ? "
+                    "AND (last_triggered=0 OR ? - last_triggered >= 20*3600) "
+                    "ORDER BY next_due ASC LIMIT 3",
+                    iid, now + PROSPECTIVE_LOOKAHEAD, now - PROSPECTIVE_LOOKBACK, now,
+                )
+            except Exception:
+                p_rows = []
+            conv_uid = conv.get("user_id") if isinstance(conv, dict) else None
+            for item in p_rows:
+                item_uid = item.get("user_id")
+                if item_uid is not None and conv_uid is not None and item_uid != conv_uid:
+                    continue
+                text = self._prospective_text(item.get("title"), item.get("kind"))
+                if not text:
+                    continue
+                out.append({
+                    "kind": "prospective",
+                    "score": 3.8,
+                    "sig": 3,
+                    "prospective_id": item["id"],
+                    "prospective_kind": item.get("kind") or "",
+                    "text": text,
+                    "reason": text,
+                })
+                break
         return sorted(out, key=lambda c: -c["score"])
 
     def _is_repeated_thought(self, cid, text, thought_id=None):
@@ -252,6 +343,78 @@ class Initiative:
         if len(text) > max_chars:
             text = text[: max_chars - 1].rstrip(" —,.;:") + "…"
         return text
+
+    @staticmethod
+    def _prospective_text(title, kind):
+        title = " ".join(str(title or "").split()).strip()
+        if not title:
+            return ""
+        label = PROSPECTIVE_KIND_LABELS.get(str(kind or "").strip().lower(), "")
+        return f"{title} ({label})" if label else title
+
+    def _mark_prospective_triggered(self, iid, cand, now):
+        pid = cand.get("prospective_id")
+        if pid is None:
+            return
+        cog = getattr(self.mind, "cognition", None)
+        prosp = getattr(cog, "prospective", None) if cog is not None else None
+        if prosp is not None and hasattr(prosp, "mark_triggered"):
+            try:
+                prosp.mark_triggered(iid, pid, now=now)
+                return
+            except Exception:
+                log.exception("prospective mark_triggered")
+        try:
+            row = self.store.one(
+                "SELECT kind, schedule, next_due FROM prospective_items WHERE id=? AND instance_id=?",
+                pid, iid,
+            )
+            if not row:
+                return
+            kind = str(row.get("kind") or cand.get("prospective_kind") or "").strip().lower()
+            sched = {}
+            raw_sched = row.get("schedule")
+            if raw_sched:
+                try:
+                    parsed = json.loads(raw_sched) if isinstance(raw_sched, str) else raw_sched
+                    if isinstance(parsed, dict):
+                        sched = parsed
+                except (TypeError, ValueError):
+                    sched = {}
+            has_repeat = bool(
+                sched.get("interval_days")
+                or sched.get("weekdays")
+                or sched.get("repeat")
+                or sched.get("month") is not None
+            )
+            if kind == "reminder" and not has_repeat:
+                self.store.run(
+                    "UPDATE prospective_items SET last_triggered=?, status='done', updated=? "
+                    "WHERE id=? AND instance_id=?",
+                    now, now, pid, iid,
+                )
+            else:
+                step_sec = 86400.0
+                if kind == "anniversary":
+                    step_sec = 365 * 86400.0
+                else:
+                    iv = sched.get("interval_days")
+                    if iv is not None and not isinstance(iv, bool):
+                        try:
+                            step_sec = max(1, int(float(iv))) * 86400.0
+                        except (TypeError, ValueError):
+                            step_sec = 86400.0
+                base_due = row.get("next_due")
+                new_due = (float(base_due) if base_due is not None else float(now)) + step_sec
+                if new_due <= now:
+                    new_due = float(now) + step_sec
+                self.store.run(
+                    "UPDATE prospective_items SET last_triggered=?, next_due=?, updated=? "
+                    "WHERE id=? AND instance_id=?",
+                    now, new_due, now, pid, iid,
+                )
+        except Exception:
+            log.exception("prospective fallback update")
 
     def _user_is_stressed(self, iid, conv, now):
         user_id = conv.get("user_id") if isinstance(conv, dict) else None
@@ -360,7 +523,7 @@ class Initiative:
         """None — можно; иначе — почему нельзя."""
         mind = self.mind
         st = _st if _st is not None else mind.conv_state(conv["id"])
-        tempo = _tempo if _tempo is not None else self.tempo(conv)
+        tempo = _tempo if _tempo is not None else self.tempo(conv, now=now, iid=iid)
         if not st.get("last_user_ts"):
             return "он ещё ни разу не писал"
         if mind.last_user_id(conv["id"]) > st.get("answered_id", 0) or st.get("check_at"):
@@ -387,7 +550,7 @@ class Initiative:
         if now - st.get("init_ts", 0) < cooldown:
             return f"недавно писала сама ({human_gap(now - st.get('init_ts', 0))} назад)"
         day = self.clock.local(now).strftime("%Y-%m-%d")
-        cap = max(1, round(2 * tempo["initiative"]))
+        cap = self._daily_cap(tempo)
         if st.get("init_day") == day and st.get("init_count", 0) >= cap:
             return f"сегодня уже {cap} раз"
         if (cand
@@ -410,7 +573,7 @@ class Initiative:
                     self.mind.patch_conv(cid, init_plan=None)
                     await self.fire(iid, conv, plan, now)
                 continue
-            tempo = self.tempo(conv)
+            tempo = self.tempo(conv, now=now, iid=iid)
             if not custom_gate:
                 # Быстрые проверки ворот, не зависящие от кандидата (без загрузки instances.state и повторов).
                 if not st.get("last_user_ts"):
@@ -424,7 +587,7 @@ class Initiative:
                 if now - st.get("init_ts", 0) < cooldown:
                     continue
                 day = self.clock.local(now).strftime("%Y-%m-%d")
-                cap = max(1, round(2 * tempo["initiative"]))
+                cap = self._daily_cap(tempo)
                 if st.get("init_day") == day and st.get("init_count", 0) >= cap:
                     continue
                 if st.get("init_waiting") and now - st.get("init_ts", 0) <= 12 * 3600 / max(tempo["followup"], 0.3):
@@ -470,7 +633,7 @@ class Initiative:
                     row = None
             st_now = self.mind.conv_state(cid)
             if (not row or row["shared"] != 0
-                    or self.tempo(conv)["initiative"] < 0.9
+                    or self.tempo(conv, now=now, iid=iid)["initiative"] < 0.9
                     or now - st_now.get("init_curiosity_ts", 0) < CURIOSITY_COOLDOWN):
                 cand = None
             else:
@@ -499,7 +662,7 @@ class Initiative:
                          and float(row["progress"] or 0.0) - float(row["notified_progress"] or 0.0) >= 0.35))
             )
             if (not still_ok
-                    or self.tempo(conv)["initiative"] < 0.9
+                    or self.tempo(conv, now=now, iid=iid)["initiative"] < 0.9
                     or now - st_now.get("init_goal_ts", 0) < GOAL_COOLDOWN):
                 cand = None
             else:
@@ -521,7 +684,7 @@ class Initiative:
             st_now = self.mind.conv_state(cid)
             if (not row or row["shared"] != 0
                     or row.get("status", "done") != "done"
-                    or self.tempo(conv)["initiative"] < 0.9
+                    or self.tempo(conv, now=now, iid=iid)["initiative"] < 0.9
                     or now - st_now.get("init_creative_ts", 0) < CREATIVE_COOLDOWN):
                 cand = None
             else:
@@ -529,6 +692,42 @@ class Initiative:
                 cand = (
                     dict(plan, project_id=row["id"], text=summary, reason=summary, sig=plan.get("sig", 3))
                     if summary else None
+                )
+        elif plan["kind"] == "prospective":
+            pid = plan.get("prospective_id")
+            row = None
+            if pid is not None and is_agi_enabled(self.store, "agi.prospective"):
+                try:
+                    row = self.store.one(
+                        "SELECT id, user_id, kind, title, next_due, last_triggered, status "
+                        "FROM prospective_items WHERE id=? AND instance_id=?",
+                        pid, iid,
+                    )
+                except Exception:
+                    row = None
+            conv_uid = conv.get("user_id") if isinstance(conv, dict) else None
+            last_tr = float(row.get("last_triggered") or 0.0) if row else 0.0
+            next_due = row.get("next_due") if row else None
+            uid_ok = not row or row.get("user_id") is None or conv_uid is None or row.get("user_id") == conv_uid
+            due_ok = next_due is not None and float(next_due) <= now + PROSPECTIVE_LOOKAHEAD
+            if (not row
+                    or row.get("status") != "active"
+                    or not uid_ok
+                    or not due_ok
+                    or (last_tr > 0 and now - last_tr < PROSPECTIVE_COOLDOWN)):
+                cand = None
+            else:
+                text = self._prospective_text(row.get("title"), row.get("kind")) or str(plan.get("text") or "").strip()
+                cand = (
+                    dict(
+                        plan,
+                        prospective_id=row["id"],
+                        prospective_kind=row.get("kind") or plan.get("prospective_kind") or "",
+                        text=text,
+                        reason=text,
+                        sig=plan.get("sig", 3),
+                    )
+                    if text else None
                 )
         if not cand:
             log.info("повод «%s» пропал — не пишет", plan["kind"])
@@ -539,8 +738,8 @@ class Initiative:
             return
         st = self.mind.conv_state(cid)
         last = max(st.get("last_user_ts", 0), st.get("last_bot_ts", 0))
-        if cand["kind"] == "creative":
-            reason_line = prompts.INIT_REASON["creative"].format(text=cand.get("text") or cand["reason"])
+        if cand["kind"] in ("creative", "prospective"):
+            reason_line = prompts.INIT_REASON[cand["kind"]].format(text=cand.get("text") or cand["reason"])
         else:
             reason_line = prompts.INIT_REASON[cand["kind"]].format(
                 reason=cand["reason"],
@@ -601,6 +800,8 @@ class Initiative:
                 except Exception:
                     log.exception("creative shared update")
                 upd["init_creative_ts"] = now
+            elif cand["kind"] == "prospective":
+                self._mark_prospective_triggered(iid, cand, now)
         else:
             log.info("решила всё-таки не писать")
         self.mind.patch_conv(cid, **upd)
@@ -626,13 +827,13 @@ class Initiative:
         now = now or self.clock.time()
         st = self.mind.conv_state(conv["id"])
         cands = self.candidates(iid, conv, now)
-        tempo = self.tempo(conv)
+        tempo = self.tempo(conv, now=now, iid=iid)
         day = self.clock.local(now).strftime("%Y-%m-%d")
         return {
             "plan": st.get("init_plan"), "candidates": cands[:4],
             "blocked": self.gate(iid, conv, now, cands[0] if cands else None),
             "last": st.get("init_ts"), "waiting": bool(st.get("init_waiting")),
             "today": st.get("init_count", 0) if st.get("init_day") == day else 0,
-            "cap": max(1, round(2 * tempo["initiative"])), "initiative": round(tempo["initiative"], 2),
+            "cap": self._daily_cap(tempo), "initiative": round(tempo["initiative"], 2),
             "next_beat": (self.ripe_beat(iid, conv, now) or {}).get("summary"),
         }
