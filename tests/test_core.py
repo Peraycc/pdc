@@ -1192,6 +1192,90 @@ async def main():
         "команды /bench и /benchmark показывают CLI-подсказку, путь в Пульт и сводку последних отчётов",
     )
 
+    # 14д. Метка платформы в промпте + блокировка чата/событий Minecraft при mc.chat=0 и во сне
+    from pur.platforms.minecraft import MinecraftPlatform
+
+    # Одноплатформенный Telegram-чат не добавляет лишнюю метку [в Telegram], а смешанная история (TG+DC) добавляет метки
+    llm.queue.append({"decision": "reply", "messages": [{"text": "вижу оба канала"}]})
+    await mind.on_incoming(msg("discord", "D-dm", "222", "привет из дискорда"))
+    await settle(mind, clock)
+    mixed_msgs = chat_calls()[-1][1]
+    has_tg_tag = any("[в Telegram]" in (m.get("content") or "") for m in mixed_msgs if m.get("role") == "user")
+    has_dc_tag = any("[в Discord]" in (m.get("content") or "") for m in mixed_msgs if m.get("role") == "user")
+    check(has_tg_tag and has_dc_tag, "Mind.think(): при межплатформенной истории добавляет метки [в Telegram] и [в Discord]")
+
+    # Изолированный кейс для одноплатформенного Telegram (без [в Telegram])
+    st_tg_only = Store(":memory:")
+    cl_tg_only = FakeClock(datetime(2026, 11, 8, 12, 0, tzinfo=ZoneInfo("Europe/Moscow")))
+    tg_only = FakePlatform("telegram")
+    llm_tg_only = FakeLLM()
+    m_tg_only, _ = build({"telegram": tg_only}, clock=cl_tg_only, store=st_tg_only, llm=llm_tg_only, search=NoSearch(), rng=random.Random(1))
+    llm_tg_only.queue.append({"decision": "reply", "messages": [{"text": "привет"}]})
+    await m_tg_only.on_incoming(msg("telegram", "111", "111", "проверка тега"))
+    await settle(m_tg_only, cl_tg_only)
+    single_plat_msgs = [c for c in llm_tg_only.calls if c[0] == "chat"][-1][1]
+    check(not any("[в Telegram]" in (x.get("content") or "") for x in single_plat_msgs),
+          "Mind.think(): одноплатформенный Telegram-чат не добавляет лишний тег [в Telegram]")
+
+    # MinecraftPlatform: mc.chat=0 + защита сна
+    mc_p = MinecraftPlatform(port=0, autostart=False)
+    mc_p.mind = mind
+    mc_p.ws = type("FakeWS", (), {"closed": False})()
+    mc_p.in_world = True
+    mc_p.world_name = "TestWorld"
+    mc_p.state = {"hp": 20, "pos": [1, 64, 1]}
+    mc_msgs_before = store.val("SELECT COUNT(*) FROM messages WHERE platform='minecraft'")
+    mc_evs_before = store.val("SELECT COUNT(*) FROM events WHERE source='minecraft'")
+
+    store.set_setting("mc.chat", "0")
+    check(
+        mc_p.is_chat_enabled() is False
+        and mc_p.is_active_play() is False
+        and mc_p.can_deliver() is False
+        and mc_p.prompt_block() == "",
+        "MinecraftPlatform: при mc.chat='0' отключает is_active_play, can_deliver и prompt_block",
+    )
+    await mc_p._on_packet({"type": "chat", "player": "TestUser", "text": "привет в майне", "dm": True, "players_count": 1})
+    await mc_p._on_event({"kind": "death", "bot": "Pur", "pos": [1, 64, 1]})
+    check(
+        store.val("SELECT COUNT(*) FROM messages WHERE platform='minecraft'") == mc_msgs_before
+        and store.val("SELECT COUNT(*) FROM events WHERE source='minecraft'") == mc_evs_before,
+        "MinecraftPlatform: при mc.chat='0' чат и события из Minecraft не попадают в разум",
+    )
+
+    # При mc.chat='1', но во сне (03:00), чат из Minecraft тоже отбрасывается
+    store.set_setting("mc.chat", "1")
+    prev_asleep = mind.asleep
+    mind.asleep = lambda inst_id=None: True
+    try:
+        check(mc_p.is_active_play() is False, "MinecraftPlatform: во сне is_active_play() == False")
+        await mc_p._on_packet({"type": "chat", "player": "TestUser", "text": "ночной тест в 3 ночи", "dm": True, "players_count": 1})
+        check(
+            store.val("SELECT COUNT(*) FROM messages WHERE platform='minecraft'") == mc_msgs_before,
+            "MinecraftPlatform: во сне сообщения из Minecraft не попадают в очередь ответов",
+        )
+    finally:
+        mind.asleep = prev_asleep
+
+    # Команда /mc_chat off | status | on
+    await mind.on_incoming(msg("telegram", "111", "111", "/mc_chat off"))
+    await settle(mind, clock, 1)
+    mc_off_txt = tg.sent[-1][1]
+    st_after_off = store.setting("mc.chat")
+    await mind.on_incoming(msg("telegram", "111", "111", "/mc_chat status"))
+    await settle(mind, clock, 1)
+    mc_st_txt = tg.sent[-1][1]
+    await mind.on_incoming(msg("telegram", "111", "111", "/mc_chat on"))
+    await settle(mind, clock, 1)
+    mc_on_txt = tg.sent[-1][1]
+    check(
+        "выкл" in mc_off_txt and st_after_off == "0"
+        and "выкл" in mc_st_txt
+        and "вкл" in mc_on_txt and store.setting("mc.chat") == "1",
+        f"команда /mc_chat [off|status|on] корректно переключает mc.chat ({mc_off_txt!r} | {mc_on_txt!r})",
+    )
+    store.set_setting("mc.chat", None)
+
     # 15. Audit: когнитивные проверки и инварианты обучения + расширенной когниции
     from pur.audit import Audit
     now_a = clock.time()

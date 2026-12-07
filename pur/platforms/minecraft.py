@@ -108,8 +108,31 @@ class MinecraftPlatform(Platform):
         self._stop = asyncio.Event()
         self._runner = None
 
+    def is_chat_enabled(self) -> bool:
+        if self.mind is not None and getattr(self.mind, "store", None) is not None:
+            raw = self.mind.store.setting("mc.chat")
+            if raw is not None and str(raw).strip() != "":
+                return str(raw).strip().lower() not in ("0", "false", "off", "no")
+        return bool(config.MC_CHAT)
+
+    def is_active_play(self) -> bool:
+        if not (self.ws is not None and not self.ws.closed and self.in_world):
+            return False
+        if not self.is_chat_enabled():
+            return False
+        if self.mind is not None:
+            iid = self.mind.owner_instance()
+            if iid:
+                if self.mind.asleep(iid):
+                    return False
+                if not self.mind.fast and self.mind.sim:
+                    _, _, mode = self.mind.sim.availability(iid, self.mind.now())
+                    if mode in ("asleep", "none"):
+                        return False
+        return True
+
     def can_deliver(self, chat_ext: str = "") -> bool:
-        return bool(self.ws is not None and not self.ws.closed and self.in_world)
+        return self.is_active_play()
 
     async def start(self):
         app = web.Application()
@@ -264,6 +287,8 @@ class MinecraftPlatform(Platform):
             "world": self.world_name,
             "bot": self.bot_name,
             "connected": self.ws is not None and not self.ws.closed,
+            "chat_enabled": self.is_chat_enabled(),
+            "active_play": self.is_active_play(),
             "state": st,
             "active_skill": self.active_skill or st.get("active_skill"),
             "active_plan": active_plan,
@@ -423,6 +448,8 @@ class MinecraftPlatform(Platform):
 
         if kind not in IMPORTANT_EVENTS or not self.mind:
             return
+        if not self.is_active_play():
+            return
         iid = self.mind.owner_instance()
         if iid and kind in ("death", "task_done", "task_failed"):
             sig = 2 if kind == "death" else 1
@@ -482,6 +509,9 @@ class MinecraftPlatform(Platform):
         player = str(d.get("player") or "").strip()
         text = str(d.get("text") or "").strip()
         if not player or not text or player.lower() == self.bot_name.lower():
+            return
+        if not self.is_active_play():
+            log.info("Minecraft: чат от %s пропущен (не играет активно или mc.chat выключен)", player)
             return
         uid_ext = player.lower()
         dm = bool(d.get("dm"))
@@ -779,7 +809,7 @@ class MinecraftPlatform(Platform):
         return "; ".join(bits)
 
     def prompt_block(self) -> str:
-        if not self.in_world:
+        if not self.is_active_play():
             return ""
         world = f" («{self.world_name}»)" if self.world_name else ""
         return prompts.MC_RULES.format(world=world, state=self.describe_status() or "в игре")

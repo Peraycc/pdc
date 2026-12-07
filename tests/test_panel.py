@@ -1766,6 +1766,32 @@ async def main():
         csrf_w2_st = [(await c.post(ep, json=payload)).status_code for ep, payload in csrf_w2_eps]
         check(all(st == 403 for st in csrf_w2_st),
               f"CSRF отклоняет все {len(csrf_w2_eps)} новых POST-эндпоинтов benchmark/desktop без заголовка (403)")
+
+        # 65. POST /api/mc_action chat_toggle + UI-строка в index.html
+        from pur.platforms.minecraft import MinecraftPlatform
+        mc_panel = MinecraftPlatform(port=0, autostart=False)
+        mc_panel.mind = mind
+        mind.platforms["minecraft"] = mc_panel
+        try:
+            r_mc_off = (await c.post("/api/mc_action", json={"action": "chat_toggle", "on": False}, headers=H)).json()
+            s_off = store.setting("mc.chat")
+            l_mc_off = (await c.get("/api/life", headers=H)).json()
+            r_mc_on = (await c.post("/api/mc_action", json={"action": "chat_toggle", "on": True}, headers=H)).json()
+            s_on = store.setting("mc.chat")
+            l_mc_on = (await c.get("/api/life", headers=H)).json()
+            check(
+                r_mc_off.get("ok") is True and r_mc_off.get("chat_enabled") is False
+                and s_off == "0"
+                and (l_mc_off.get("minecraft") or {}).get("chat_enabled") is False
+                and r_mc_on.get("ok") is True and r_mc_on.get("chat_enabled") is True
+                and s_on == "1"
+                and (l_mc_on.get("minecraft") or {}).get("chat_enabled") is True
+                and "Чат Minecraft → в разум" in html_page,
+                "POST /api/mc_action (chat_toggle) переключает mc.chat, отражается в /api/life и UI",
+            )
+        finally:
+            mind.platforms.pop("minecraft", None)
+            store.set_setting("mc.chat", None)
     await panel.stop()
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)

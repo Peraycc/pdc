@@ -2747,7 +2747,17 @@ class Panel:
             return {"ok": bool(isinstance(res, dict) and res.get("ok")), "action": "skill", "result": res,
                     "minecraft": status_fn() if callable(status_fn) else None}
 
-        return self._json({"ok": False, "error": "неизвестное действие Minecraft (stop|abort|goal|skill)"}, status=400)
+        if action == "chat_toggle":
+            on = bool(b.get("on"))
+            self.store.set_setting("mc.chat", "1" if on else "0")
+            return {
+                "ok": True,
+                "action": "chat_toggle",
+                "chat_enabled": on,
+                "minecraft": status_fn() if callable(status_fn) else None,
+            }
+
+        return self._json({"ok": False, "error": "неизвестное действие Minecraft (stop|abort|goal|skill|chat_toggle)"}, status=400)
 
     async def get_audit(self, q):
         """Проверка её жизни на противоречия (правила, без модели)."""

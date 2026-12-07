@@ -776,6 +776,11 @@ class Mind:
             labels[m["id"]] = k
         prev_ts = None
         st_answered = self.conv_state(cid).get("answered_id", 0)
+        _plat_ru = {"telegram": "Telegram", "discord": "Discord", "minecraft": "Minecraft"}
+        target = self.target_chat(cid)
+        cur_plat = target["platform"] if target else ""
+        used_plats = {m.get("platform") or "" for m in history if m.get("role") == "user" and m.get("platform")}
+        show_plat = len(used_plats) > 1
         for m in history:
             content = m["content"]
             gap = m["ts"] - prev_ts if prev_ts else 0
@@ -791,6 +796,9 @@ class Mind:
                 away = self.away_note(conv["instance_id"], m["ts"])
                 if away:
                     content = f"({away}) {content}"
+                mp = m.get("platform") or ""
+                if mp in _plat_ru and (show_plat or (cur_plat and mp != cur_plat)):
+                    content = f"[в {_plat_ru[mp]}] {content}"
             if m["id"] in labels:
                 content = f"[м{labels[m['id']]}] {content}"
             prev_ts = m["ts"]
@@ -1091,7 +1099,7 @@ class Mind:
         active_game = ""
         if self.chess and self.chess.ready and self.chess.status_text(cid):
             active_game = "chess"
-        elif mc_plat and getattr(mc_plat, "in_world", False):
+        elif mc_plat and (mc_plat.is_active_play() if callable(getattr(mc_plat, "is_active_play", None)) else getattr(mc_plat, "in_world", False)):
             active_game = "minecraft"
         elif self.tricky and self.tricky.online:
             active_game = "tricky"

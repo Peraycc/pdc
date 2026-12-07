@@ -118,6 +118,7 @@ FFMPEG_PATH = env("FFMPEG_PATH")
 MINECRAFT = env("MINECRAFT", "0") == "1"
 MC_PORT = int(env("MC_PORT", "8788") or 8788)
 MC_AUTOSTART = env("MC_AUTOSTART", "1") == "1"
+MC_CHAT = env("MC_CHAT", "1") == "1"  # 0 — не отправлять чат/события Minecraft в разум Пур
 MC_BOT_NAME = env("MC_BOT_NAME", "Pur")
 MC_TOKEN = env("MC_BRIDGE_TOKEN")
 MC_ALLOWED = {x.lower() for x in env_list("MC_ALLOWED_NAMES")}

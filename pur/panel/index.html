@@ -2208,6 +2208,10 @@ async function renderLife() {
         ${pos ? `<span class="pill">${esc(pos)}</span>` : ""}
         ${st.mode && st.mode !== "free" ? `<span class="tag">${esc(st.mode)}</span>` : ""}
       </div>
+      <div class="row between">
+        <div class="grow"><div style="font-weight:600">Чат Minecraft → в разум</div><div class="muted small">выкл. пока бот в разработке · также не принимает чат во сне</div></div>
+        <button class="switch ${mc.chat_enabled ? "on" : ""}" id="mcChat" aria-label="Чат Minecraft → в разум"></button>
+      </div>
       ${plan ? `<div class="thought">План: <b>${esc(plan.goal)}</b> · шаг ${plan.step}/${plan.max_steps}${plan.skill ? " · " + esc(plan.skill) : ""}</div>` : ""}
       ${skill && (!plan || plan.skill !== skill.name) ? `<p class="muted small" style="margin:0">активный навык: <b style="color:var(--text)">${esc(skill.name || skill)}</b></p>` : ""}
       ${st.threats && st.threats.length ? `<p class="small err" style="margin:0">угрозы рядом: ${st.threats.map(esc).join(", ")}</p>` : ""}
@@ -2296,6 +2300,7 @@ async function renderLife() {
   };
   view.querySelectorAll("[data-cancel]").forEach(b => b.onclick = async () => { await act("task_cancel", { id: +b.dataset.cancel }, "Отменено"); renderLife(); });
   const mcStop = $("#mcStop"); if (mcStop) mcStop.onclick = async () => { await act("mc_action", { action: "stop" }, "Остановлено"); renderLife(); };
+  const mcChat = $("#mcChat"); if (mcChat) mcChat.onclick = async () => { await act("mc_action", { action: "chat_toggle", on: !mc.chat_enabled }, !mc.chat_enabled ? "Чат Minecraft → в разум включён" : "Чат Minecraft → в разум выключен"); renderLife(); };
   const mcGo = $("#mcGo"); if (mcGo) mcGo.onclick = async () => { const goal = $("#mcGoal").value.trim(); if (!goal) return toast("Укажи цель"); await act("mc_action", { action: "goal", goal }, "План запущен"); renderLife(); };
   const dvEnabled = $("#dvEnabled");
   if (dvEnabled) dvEnabled.onclick = async () => {

@@ -51,6 +51,7 @@ HELP = """/status — что с ней, отношение, модели
 /audit [дней] — проверить её жизнь и переписку на противоречия
 /panel — пульт (мини-приложение)
 /fast — режим отладки без пауз и сна (вкл/выкл)
+/mc_chat [on|off|status] — чат и события Minecraft → в разум (вкл/выкл)
 /link — связать аккаунты (Telegram ↔ Discord ↔ Minecraft)"""
 
 _TOGGLE_SHORT = (
@@ -1308,3 +1309,27 @@ class Commands:
 
     async def cmd_benchmark(self, m, uid, args):
         await self.cmd_bench(m, uid, args)
+
+    async def cmd_mc_chat(self, m, uid, args):
+        raw = (args or "").strip().lower()
+        mc = self.mind.platforms.get("minecraft")
+        if raw in ("on", "1", "true", "вкл"):
+            self.store.set_setting("mc.chat", "1")
+        elif raw in ("off", "0", "false", "выкл"):
+            self.store.set_setting("mc.chat", "0")
+        elif raw not in ("", "status", "статус"):
+            await self.say(m, "используй: /mc_chat [on|off|status]")
+            return
+        if mc is not None and callable(getattr(mc, "is_chat_enabled", None)):
+            chat_on = mc.is_chat_enabled()
+            active = mc.is_active_play()
+        else:
+            val = self.store.setting("mc.chat")
+            chat_on = (val not in ("0", "false", "off", "no")) if val else bool(config.MC_CHAT)
+            active = False
+        await self.say(
+            m,
+            f"Minecraft → в разум: {'вкл' if chat_on else 'выкл'} · "
+            f"активная игра: {'да' if active else 'нет'}"
+            + ("" if mc is not None else " (платформа не подключена)"),
+        )
