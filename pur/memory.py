@@ -222,6 +222,16 @@ class Keeper:
     def _has_table(self, name):
         return bool(self.store.val("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", name))
 
+    def _is_in_memory_db(self):
+        try:
+            rows = self.store.db.execute("PRAGMA database_list").fetchall()
+            for r in rows:
+                if str(r[1]) == "main":
+                    return not str(r[2] or "").strip()
+        except Exception:
+            return True
+        return True
+
     def _parse_int_id(self, raw):
         if raw is None or isinstance(raw, bool):
             return None
@@ -244,6 +254,7 @@ class Keeper:
         affect_api = getattr(cog, "affect", None)
         narrative_api = getattr(cog, "narrative", None)
         epistemic_api = getattr(cog, "epistemic", None)
+        bus_api = getattr(cog, "event_bus", None)
         n_lessons = n_errors = n_concepts = n_hyps = 0
         n_affect = n_interests = n_claims = 0
         tom_upd = False
@@ -338,15 +349,50 @@ class Keeper:
                             learning_api.learn_concept(
                                 iid, cname, summary="", domain=domain, gaps=gaps, source="reflect", now=now,
                             )
-                        if learning_api.record_correction(
+                        cid_c = learning_api.record_correction(
                             iid, cname, misconception=misconception, correction=correction, now=now,
-                        ):
+                        )
+                        if cid_c:
                             n_concepts += 1
+                            if bus_api is not None:
+                                try:
+                                    bus_api.emit(
+                                        iid,
+                                        "concept_corrected",
+                                        {
+                                            "concept_id": cid_c,
+                                            "topic": cname,
+                                            "domain": domain,
+                                            "misconception": misconception,
+                                            "correction": correction,
+                                        },
+                                        source="reflect",
+                                        now=now,
+                                    )
+                                except Exception:
+                                    log.debug("рефлексия: не удалось отправить concept_corrected", exc_info=True)
                     elif summary or gaps:
-                        if learning_api.learn_concept(
+                        cid_c = learning_api.learn_concept(
                             iid, cname, summary=summary, domain=domain, gaps=gaps, source="reflect", now=now,
-                        ):
+                        )
+                        if cid_c:
                             n_concepts += 1
+                            if bus_api is not None:
+                                try:
+                                    bus_api.emit(
+                                        iid,
+                                        "concept_learned",
+                                        {
+                                            "concept_id": cid_c,
+                                            "topic": cname,
+                                            "domain": domain,
+                                            "summary": summary[:200],
+                                        },
+                                        source="reflect",
+                                        now=now,
+                                    )
+                                except Exception:
+                                    log.debug("рефлексия: не удалось отправить concept_learned", exc_info=True)
                 except Exception as e:
                     log.warning("рефлексия: не удалось сохранить понятие «%s» (%s)", cname[:40], str(e)[:160])
 
@@ -467,8 +513,29 @@ class Keeper:
                 if len(topic) < 2 or is_refusal(topic):
                     continue
                 try:
-                    if narrative_api.touch_interest(iid, topic[:120], delta=delta, origin="reflect", now=now):
+                    int_id = narrative_api.touch_interest(iid, topic[:120], delta=delta, origin="reflect", now=now)
+                    if int_id:
                         n_interests += 1
+                        if bus_api is not None and self._has_table("interests"):
+                            try:
+                                irow = self.store.one(
+                                    "SELECT topic, weight FROM interests WHERE id=? AND instance_id=?",
+                                    int_id, iid,
+                                )
+                                if irow and float(irow.get("weight") or 0.0) >= 0.75:
+                                    bus_api.emit(
+                                        iid,
+                                        "interest_peak",
+                                        {
+                                            "interest_id": int(int_id),
+                                            "topic": str(irow["topic"]),
+                                            "weight": float(irow["weight"]),
+                                        },
+                                        source="reflect",
+                                        now=now,
+                                    )
+                            except Exception:
+                                log.debug("рефлексия: не удалось отправить interest_peak", exc_info=True)
                 except Exception as e:
                     log.warning("рефлексия: не удалось обновить интерес «%s» (%s)", topic[:40], str(e)[:160])
 
@@ -976,6 +1043,40 @@ class Keeper:
                         await narr_api.consolidate_chapter(iid, self.mind, now=now)
                 except Exception:
                     log.exception("консолидация главы жизни #%s не удалась", iid)
+
+            # Проспективный майнинг ритмов и годовщин (zero-LLM, в отдельном try/except).
+            prosp_api = getattr(cog, "prospective", None) if cog is not None else None
+            if prosp_api is not None and is_agi_enabled(self.store, "agi.prospective"):
+                try:
+                    prosp_api.detect_rhythms(iid, now=now)
+                except Exception:
+                    log.exception("майнинг ритмов #%s не удался", iid)
+
+            # Еженедельная самокалибровка стиля (охранник >= 7 дней внутри calibrate).
+            cal_api = getattr(cog, "calibration", None) if cog is not None else None
+            if cal_api is not None and is_agi_enabled(self.store, "agi.calibration"):
+                try:
+                    await cal_api.calibrate(iid, mind=self.mind, now=now)
+                except Exception:
+                    log.exception("самокалибровка стиля #%s не удалась", iid)
+
+            # Ночной экспорт в Obsidian Vault (строго пропускается для :memory:, FakeClock и офлайна).
+            vault_api = getattr(cog, "vault", None) if cog is not None else None
+            is_fake_clock = type(self.clock).__name__ == "FakeClock"
+            is_offline = bool(getattr(self.mind, "offline", False)) or bool(
+                getattr(getattr(getattr(self.mind, "sim", None), "weather", None), "offline", False)
+            )
+            if (
+                vault_api is not None
+                and is_agi_enabled(self.store, "agi.vault")
+                and not self._is_in_memory_db()
+                and not is_fake_clock
+                and not is_offline
+            ):
+                try:
+                    vault_api.export_vault(iid, now=now)
+                except Exception:
+                    log.exception("экспорт Obsidian Vault #%s не удался", iid)
 
             return True
         finally:

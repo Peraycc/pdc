@@ -452,6 +452,68 @@ class WeekLLM:
                 fc_item = FACT_CHECK_POOL[self.fc_idx % len(FACT_CHECK_POOL)]
                 self.fc_idx += 1
                 return json.dumps(fc_item, ensure_ascii=False)
+            if "[SYSTEM2_DEBATE]" in sys_p or "[SYSTEM2_DEBATE]" in p:
+                return json.dumps({
+                    "logic": "Сначала опереться на факты из разговора и не спешить с выводами.",
+                    "critic": "Не звучать как учебник и не перегружать лишними советами.",
+                    "empathy": "Собеседнику важно почувствовать спокойное живое участие.",
+                    "synthesis": "Ответить тепло, по делу и с бережным вниманием к его состоянию.",
+                    "tone_hint": "спокойно и бережно",
+                }, ensure_ascii=False)
+            if "[RESEARCH_PLAN]" in sys_p or "[RESEARCH_PLAN]" in p:
+                if "Шаг 1 " in p:
+                    return json.dumps({
+                        "queries": ["принцип работы и ключевые особенности"],
+                        "focus": "уточнить базовые факты по теме",
+                        "stop": False,
+                    }, ensure_ascii=False)
+                return json.dumps({
+                    "queries": [],
+                    "focus": "ключевые сведения уже собраны",
+                    "stop": True,
+                }, ensure_ascii=False)
+            if "[RESEARCH_SYNTH]" in sys_p or "[RESEARCH_SYNTH]" in p:
+                return json.dumps({
+                    "summary": "Собрала ключевые сведения по теме и свела основные закономерности в связный конспект.",
+                    "concepts": [{
+                        "name": "Исследованная тема",
+                        "domain": "tech",
+                        "summary": "Базовые принципы и практические наблюдения по теме.",
+                        "gaps": [],
+                    }],
+                    "links": [],
+                    "claims": [{
+                        "claim": "Ключевые параметры зависят от условий среды и нагрузки",
+                        "reliability": 0.84,
+                        "evidence": "сводка результатов исследования",
+                    }],
+                    "gaps_left": [],
+                    "done": True,
+                }, ensure_ascii=False)
+            if "[DOC_INGEST]" in sys_p or "[DOC_INGEST]" in p:
+                return json.dumps({
+                    "title": "Усвоенный документ",
+                    "summary": "Разобрала материал и выделила главные понятия для долговременной памяти.",
+                    "concepts": [{
+                        "name": "Техническая заметка",
+                        "domain": "tech",
+                        "summary": "Основные тезисы из присланного документа.",
+                        "gaps": [],
+                    }],
+                    "claims": [],
+                    "calc_expressions": [],
+                }, ensure_ascii=False)
+            if "[CALIBRATE_STYLE]" in sys_p or "[CALIBRATE_STYLE]" in p:
+                return json.dumps({
+                    "params": {
+                        "verbosity": 0.0,
+                        "humor": 0.45,
+                        "analogy_depth": 0.5,
+                        "curiosity_rate": 1.0,
+                        "directness": 0.5,
+                    },
+                    "changelog": "Метрики общения ровные, параметры стиля сохранены без резких сдвигов.",
+                }, ensure_ascii=False)
             if "ИЗВЕСТНЫЕ ФАКТЫ" in p:
                 loops = []
                 if "экзамен" in p and not self.loop_said:

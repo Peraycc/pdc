@@ -4,6 +4,7 @@
 Админам (TG_ADMIN_IDS, DISCORD_ADMIN_IDS): остальное.
 """
 import logging
+import re
 
 from . import config, prompts
 from .cognition.contracts import is_agi_enabled
@@ -27,6 +28,13 @@ HELP = """/status — что с ней, отношение, модели
 /claims [статус] — проверенные и спорные утверждения (фактчекинг)
 /social — социальный граф и профиль групповых чатов
 /diag — самодиагностика (аудит, сбои LLM, проблемные модели, бюджет)
+/research <тема> — глубокое многошаговое исследование темы (или список сессий)
+/ingest <url или текст> — усвоить ссылку или текст в SM-2 и поиск по памяти
+/calendar [add <дата/ритм> <текст>] — проспективные ритмы, планы и памятные даты
+/style [calibrate|rollback] — самокалибровка стиля, параметры, история и откат
+/vault [export|import|sync] — двусторонняя синхронизация с Obsidian/Markdown-хранилищем
+/tools [on|off <имя>] — реестр инструментов, права доступа и статистика вызовов
+/bus — недавние цепочки реакций шины когнитивных событий
 /think — запустить фоновую мысль прямо сейчас
 /recall <запрос> — гибридный поиск по памяти (FTS5 + векторы)
 /model [роль] [модели] — посмотреть или сменить модели (роли: chat, smart, vision, audio, tts, embed)
@@ -61,6 +69,14 @@ _TOGGLE_SHORT = (
     ("agi.sandbox", "песочница"),
     ("agi.social_graph", "соцграф"),
     ("agi.auto_budget", "автобюджет"),
+    ("agi.event_bus", "шина"),
+    ("agi.system2", "system2"),
+    ("agi.deep_research", "исследования"),
+    ("agi.prospective", "ритмы"),
+    ("agi.calibration", "стиль"),
+    ("agi.ingestion", "документы"),
+    ("agi.vault", "vault"),
+    ("agi.tools", "инструменты"),
 )
 
 
@@ -347,6 +363,14 @@ class Commands:
                 f"проектов {cnt.get('active_creative', 0)}/{cnt.get('creative_projects', 0)} "
                 f"(шагов {cnt.get('creative_today', 0)}/{cnt.get('max_creative_day', 2)}), "
                 f"соц. связей {cnt.get('social_edges', 0)}, бюджет {b_scale:.2f}"
+            )
+        if "event_bus" in snap or "tools" in snap:
+            lines.append(
+                f"глубокая когниция: событий шины {cnt.get('events_total', 0)}, "
+                f"исследований {cnt.get('research_sessions', 0)} (сегодня {cnt.get('research_today', 0)}/{cnt.get('max_research_day', 2)}), "
+                f"ритмов/дат {cnt.get('active_prospective', 0)}, стиль v{cnt.get('calibration_version', 0)}, "
+                f"документов {cnt.get('ingested_docs', 0)}, vault {cnt.get('vault_tracked', 0)}, "
+                f"инструментов {cnt.get('tools_enabled', 0)}/{cnt.get('tools_total', 0)}"
             )
         ws = snap.get("workspace") or []
         if ws:
@@ -828,4 +852,345 @@ class Commands:
         if len(tl) > 1:
             hist_s = ", ".join(f"{r['day'][-5:]}:{float(r.get('budget_scale', 1.0)):.2f}" for r in tl[-5:])
             lines.append(f"история ({len(tl)} дн.): {hist_s}")
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_research(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        dr = getattr(cog, "research", None) if cog is not None else None
+        if dr is None:
+            await self.say(m, "модуль глубоких исследований недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        topic = args.strip()
+        if not topic:
+            sessions = dr.list_sessions(iid, limit=10)
+            if not sessions:
+                await self.say(m, "исследований пока нет\nзапустить: /research <тема>")
+                return
+            lines = [f"Глубокие исследования ({len(sessions)}):"]
+            for s in sessions[:8]:
+                c_n = len(s.get("concepts_created") or [])
+                lines.append(f"#{s['id']} [{s['status']} · {s.get('hops', 0)} шагов · понятий {c_n}] {s['topic'][:90]}")
+                if s.get("summary"):
+                    lines.append(f"  {str(s['summary'])[:180]}")
+            await self.say(m, "\n".join(lines))
+            return
+
+        res = await dr.investigate(iid, self.mind, topic, force=True)
+        if not res:
+            await self.say(m, f"не удалось провести исследование по теме «{topic}»")
+            return
+        concepts = res.get("concepts_created") or []
+        gaps = res.get("gaps_left") or []
+        lines = [
+            f"🔎 Исследование #{res['id']}: {res['topic']}",
+            f"шагов: {res.get('hops', 0)} · понятий: {len(concepts)} · фактов: {res.get('claims_created', 0)}",
+        ]
+        if concepts:
+            lines.append("понятия: " + ", ".join(str(c) for c in concepts[:8]))
+        if res.get("summary"):
+            lines.append("итог: " + str(res["summary"])[:1200])
+        if gaps:
+            lines.append("открытые вопросы: " + "; ".join(str(g) for g in gaps[:4]))
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_ingest(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        ing = getattr(cog, "ingestion", None) if cog is not None else None
+        if ing is None:
+            await self.say(m, "модуль усвоения документов недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        raw = args.strip()
+        if not raw:
+            docs = ing.list_docs(iid, limit=10)
+            if not docs:
+                await self.say(m, "усвоенных документов пока нет\nиспользование: /ingest <url или текст>")
+                return
+            lines = [f"Усвоенные документы ({len(docs)}):"]
+            for d in docs[:10]:
+                cn = len(d.get("concepts_extracted") or [])
+                lines.append(f"#{d['id']} [{d.get('source_type', '?')} · {d.get('chunks_count', 0)} ч. · понятий {cn}] {d.get('title', 'Документ')[:90]}")
+            await self.say(m, "\n".join(lines))
+            return
+
+        now = self.mind.now()
+        if re.match(r"^https?://\S+$", raw, re.I):
+            res = await ing.ingest_url(iid, raw, mind=self.mind, now=now)
+        else:
+            res = await ing.ingest_text(iid, raw, source_type="text", source_ref="cmd", mind=self.mind, now=now)
+        if not res.get("ok"):
+            await self.say(m, f"не удалось усвоить материал: {res.get('error') or 'ошибка'}")
+            return
+        concepts = res.get("concepts_extracted") or []
+        dup_s = " (уже в памяти, дубликат)" if res.get("dedup") else ""
+        lines = [
+            f"📥 Усвоено #{res.get('id', 0)}{dup_s}: {res.get('title', 'Документ')}",
+            f"тип: {res.get('source_type', '?')} · фрагментов: {res.get('chunks_count', 0)} · понятий: {len(concepts)}",
+        ]
+        if concepts:
+            lines.append("понятия: " + ", ".join(str(c) for c in concepts[:8]))
+        if res.get("summary"):
+            lines.append("суть: " + str(res["summary"])[:700])
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_calendar(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        prosp = getattr(cog, "prospective", None) if cog is not None else None
+        if prosp is None:
+            await self.say(m, "модуль проспективной памяти недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        now = self.mind.now()
+        raw = args.strip()
+        if raw.lower().startswith("add ") or raw.lower() == "add":
+            rest = raw[3:].strip()
+            parts = rest.split(maxsplit=1)
+            if len(parts) < 2:
+                await self.say(m, "использование: /calendar add <ДД.ММ|YYYY-MM-DD|Nд|ЧЧ-ЧЧ|ЧЧ:ММ> <текст>")
+                return
+            spec, title = parts[0].strip(), parts[1].strip()
+            kind = "reminder"
+            sched = {}
+            m_dm = re.fullmatch(r"(\d{1,2})\.(\d{1,2})", spec)
+            m_ymd = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", spec)
+            m_days = re.fullmatch(r"(\d+)[dд]", spec, re.I)
+            m_win = re.fullmatch(r"(\d{1,2})[-–](\d{1,2})", spec)
+            m_hm = re.fullmatch(r"(\d{1,2}):(\d{2})", spec)
+            try:
+                if m_dm:
+                    kind = "anniversary"
+                    sched = {"day": int(m_dm.group(1)), "month": int(m_dm.group(2)), "hour": 10, "minute": 0}
+                elif m_ymd:
+                    kind = "anniversary"
+                    sched = {
+                        "origin_year": int(m_ymd.group(1)),
+                        "month": int(m_ymd.group(2)),
+                        "day": int(m_ymd.group(3)),
+                        "hour": 10,
+                        "minute": 0,
+                    }
+                elif m_days:
+                    kind = "recurring_plan"
+                    sched = {"interval_days": max(1, int(m_days.group(1))), "hour": 10, "minute": 0}
+                elif m_win:
+                    kind = "rhythm"
+                    hs, he = int(m_win.group(1)), int(m_win.group(2))
+                    sched = {"weekdays": [0, 1, 2, 3, 4, 5, 6], "hour_start": hs, "hour_end": he, "mode": "active"}
+                elif m_hm:
+                    kind = "recurring_plan"
+                    hh, mm = int(m_hm.group(1)), int(m_hm.group(2))
+                    sched = {"weekdays": [0, 1, 2, 3, 4, 5, 6], "hour_start": hh, "hour_end": min(24, hh + 1), "minute": mm}
+                else:
+                    kind = "reminder"
+                    title = rest
+                    sched = {"due_ts": now + 86400.0}
+                item_id = prosp.upsert(
+                    iid,
+                    title,
+                    kind=kind,
+                    schedule=sched,
+                    user_id=conv["user_id"] if conv["kind"] == "dm" else None,
+                    confidence=0.9,
+                    source="admin",
+                    now=now,
+                )
+            except ValueError as e:
+                await self.say(m, f"неверное расписание: {e}")
+                return
+            await self.say(m, f"📅 Добавлено #{item_id} [{kind}]: {title}")
+            return
+
+        items = prosp.list_all(iid, include_inactive=False, limit=25)
+        if not items:
+            await self.say(m, "ритмов и памятных дат пока нет\nдобавить: /calendar add ДД.ММ <текст>")
+            return
+        lines = [f"Календарь и ритмы ({len(items)}):"]
+        for it in items[:20]:
+            pct = int(round(float(it.get("confidence") or 0.6) * 100))
+            nd = it.get("next_due")
+            due_s = f" · след. {self.mind.clock.local(nd):%d.%m %H:%M}" if nd else ""
+            lines.append(f"#{it['id']} [{it['kind']} · {pct}%] {it['title']}{due_s}")
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_style(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        cal = getattr(cog, "calibration", None) if cog is not None else None
+        if cal is None:
+            await self.say(m, "модуль самокалибровки стиля недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        parts = args.strip().split()
+        op = parts[0].lower() if parts else ""
+
+        def _fmt_params(p):
+            return (
+                f"verbosity={float(p.get('verbosity', 0)):+.2f}, humor={float(p.get('humor', 0.45)):.2f}, "
+                f"analogy={float(p.get('analogy_depth', 0.5)):.2f}, curiosity={float(p.get('curiosity_rate', 1.0)):.2f}, "
+                f"directness={float(p.get('directness', 0.5)):.2f}"
+            )
+
+        if op in ("calibrate", "калибровка", "run"):
+            res = await cal.calibrate(iid, mind=self.mind, now=self.mind.now(), force=True)
+            if not res:
+                await self.say(m, "не удалось выполнить калибровку стиля")
+                return
+            lines = [
+                f"🎛 Калибровка стиля v{res['version']}:",
+                _fmt_params(res["params"]),
+                f"изменения: {res.get('changelog') or '—'}",
+            ]
+            await self.say(m, "\n".join(lines))
+            return
+
+        if op in ("rollback", "откат"):
+            target_v = None
+            if len(parts) >= 2:
+                try:
+                    target_v = int(parts[1].lstrip("v#"))
+                except ValueError:
+                    await self.say(m, "использование: /style rollback [номер_версии]")
+                    return
+            res = cal.rollback(iid, version=target_v)
+            if not res:
+                await self.say(m, "некуда откатывать (предыдущая версия не найдена)")
+                return
+            lines = [
+                f"↩️ Откат стиля к v{res['version']}:",
+                _fmt_params(res["params"]),
+                f"изменения: {res.get('changelog') or '—'}",
+            ]
+            await self.say(m, "\n".join(lines))
+            return
+
+        cur = cal.current(iid)
+        hist = cal.history(iid, limit=6)
+        lines = [
+            f"Стиль общения (активна v{cur['version']}):",
+            _fmt_params(cur["params"]),
+            f"пояснение: {cur.get('changelog') or 'базовые параметры по умолчанию'}",
+        ]
+        if hist:
+            lines.append("история версий:")
+            for h in hist[:5]:
+                mark = "★ " if h.get("active") else "  "
+                lines.append(f"{mark}v{h['version']}: {str(h.get('changelog') or '—')[:120]}")
+        lines.append("команды: /style calibrate · /style rollback [v]")
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_vault(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        vault = getattr(cog, "vault", None) if cog is not None else None
+        if vault is None:
+            await self.say(m, "модуль Obsidian Vault недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        op = (args.strip().split()[0].lower() if args.strip() else "status")
+        now = self.mind.now()
+        if op == "export":
+            res = vault.export_vault(iid, now=now)
+            if not res.get("ok"):
+                await self.say(m, f"Obsidian Vault выключен или недоступен ({res.get('dir', '')})")
+                return
+            await self.say(
+                m,
+                f"📤 Vault export: записано {res['exported']}, пропущено {res['skipped']}, "
+                f"сохранено ручных правок {res.get('preserved', 0)}\nпапка: {res['dir']}",
+            )
+            return
+        if op == "import":
+            res = vault.import_vault(iid, now=now)
+            if not res.get("ok"):
+                await self.say(m, f"Obsidian Vault выключен или недоступен ({res.get('dir', '')})")
+                return
+            await self.say(
+                m,
+                f"📥 Vault import: импортировано {res['imported']}, пропущено {res['skipped']}\nпапка: {res['dir']}",
+            )
+            return
+        if op == "sync":
+            res = vault.sync(iid, now=now)
+            if not res.get("ok"):
+                await self.say(m, f"Obsidian Vault выключен или недоступен ({res.get('dir', '')})")
+                return
+            await self.say(
+                m,
+                f"🔄 Vault sync: импорт {res['imported']}, экспорт {res['exported']}, "
+                f"пропущено {res['skipped']}\nпапка: {res['dir']}",
+            )
+            return
+        st = vault.status(iid)
+        lines = [
+            f"Obsidian Vault: {'вкл' if st.get('enabled') else 'выкл'} · папка: {st.get('dir', '—')}",
+            f"существует: {'да' if st.get('exists') else 'нет'} · отслеживается: {st.get('tracked_files', 0)} · "
+            f"на диске: {st.get('disk_files', 0)} · изменено: {st.get('modified_on_disk', 0)}",
+            "команды: /vault export · /vault import · /vault sync",
+        ]
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_tools(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        tools = getattr(cog, "tools", None) if cog is not None else None
+        if tools is None:
+            await self.say(m, "реестр инструментов недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        parts = args.strip().split()
+        if len(parts) >= 2 and parts[0].lower() in ("on", "off", "вкл", "выкл"):
+            enable = parts[0].lower() in ("on", "вкл")
+            tname = parts[1].strip().lower()
+            upd = tools.set_permission(iid, tname, enabled=enable)
+            if not upd:
+                await self.say(m, f"инструмент «{tname}» не найден")
+                return
+            await self.say(m, f"инструмент {tname}: {'вкл' if upd['enabled'] else 'выкл'}")
+            return
+        items = tools.list_tools(iid)
+        if not items:
+            await self.say(m, "инструменты не зарегистрированы")
+            return
+        enabled_all = is_agi_enabled(self.store, "agi.tools")
+        lines = [f"Инструменты ({'вкл' if enabled_all else 'выкл'}, всего {len(items)}):"]
+        for t in items:
+            st_w = "вкл" if t.get("enabled") else "выкл"
+            cfm = " · подтв." if t.get("require_confirm") else ""
+            err_s = f" · err: {t['last_error'][:50]}" if t.get("last_error") else ""
+            lines.append(
+                f"• {t['name']} [{st_w}{cfm} · вызовов {t.get('calls_count', 0)}] — {t.get('description', '')[:70]}{err_s}"
+            )
+        lines.append("управление: /tools on <имя> · /tools off <имя>")
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_bus(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        bus = getattr(cog, "event_bus", None) if cog is not None else None
+        if bus is None:
+            await self.say(m, "шина когнитивных событий недоступна")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        st = bus.stats(iid)
+        events = bus.recent(iid, limit=12)
+        lines = [
+            f"Шина событий ({'вкл' if is_agi_enabled(self.store, 'agi.event_bus') else 'выкл'}): "
+            f"всего {st.get('total', 0)} · подписчиков {st.get('subscribers_count', 0)}",
+        ]
+        by_type = st.get("by_type") or {}
+        if by_type:
+            lines.append("по типам: " + ", ".join(f"{k}={v}" for k, v in list(by_type.items())[:8]))
+        if not events:
+            lines.append("событий пока не было")
+        else:
+            lines.append("последние цепочки:")
+            for ev in events[:10]:
+                hm = f"{self.mind.clock.local(ev['ts']):%H:%M}" if ev.get("ts") else "--:--"
+                hb = ", ".join(ev.get("handled_by") or []) or "—"
+                src = ev.get("source") or "?"
+                lines.append(f"  [{hm}] {ev['event_type']} ({src}) → {hb}")
         await self.say(m, "\n".join(lines))

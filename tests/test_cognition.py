@@ -38,7 +38,11 @@ from pur.cognition import (  # noqa: E402
     ContextRouterProto,
     CounterfactualProto,
     CreativeStudioProto,
+    DeepResearchProto,
+    DeliberationProto,
+    DocumentIngestorProto,
     EpistemicVigilanceProto,
+    EventBusProto,
     GlobalWorkspace,
     GlobalWorkspaceProto,
     GoalManager,
@@ -47,12 +51,16 @@ from pur.cognition import (  # noqa: E402
     Metacognition,
     MetacognitionProto,
     NarrativeIdentityProto,
+    ProspectiveMemoryProto,
     ReasoningEngineProto,
     SafeSandboxProto,
     SelfDiagnosticsProto,
     SkillLibraryProto,
     SocialGraphProto,
+    StyleCalibrationProto,
     TheoryOfMindProto,
+    ToolRegistryProto,
+    VaultSyncProto,
     clamp_mind_config,
     get_mind_config,
     is_agi_enabled,
@@ -73,6 +81,11 @@ class StubLLM:
         self.creative_calls: list[list[dict]] = []
         self.chapter_calls: list[list[dict]] = []
         self.cons_calls: list[list[dict]] = []
+        self.s2_calls: list[list[dict]] = []
+        self.research_plan_calls: list[list[dict]] = []
+        self.research_synth_calls: list[list[dict]] = []
+        self.ingest_calls: list[list[dict]] = []
+        self.cal_calls: list[list[dict]] = []
         self.bg_queue: list[object] = []
         self.goal_queue: list[object] = []
         self.study_queue: list[object] = []
@@ -80,6 +93,11 @@ class StubLLM:
         self.creative_queue: list[object] = []
         self.chapter_queue: list[object] = []
         self.cons_queue: list[object] = []
+        self.s2_queue: list[object] = []
+        self.research_plan_queue: list[object] = []
+        self.research_synth_queue: list[object] = []
+        self.ingest_queue: list[object] = []
+        self.cal_queue: list[object] = []
 
     def chain(self, role):
         class P:
@@ -108,6 +126,21 @@ class StubLLM:
         elif "[CONSOLIDATE]" in sys_txt or "[CONSOLIDATE]" in usr_txt:
             self.cons_calls.append(messages)
             queue = self.cons_queue
+        elif "[SYSTEM2_DEBATE]" in sys_txt or "[SYSTEM2_DEBATE]" in usr_txt:
+            self.s2_calls.append(messages)
+            queue = self.s2_queue
+        elif "[RESEARCH_PLAN]" in sys_txt or "[RESEARCH_PLAN]" in usr_txt:
+            self.research_plan_calls.append(messages)
+            queue = self.research_plan_queue
+        elif "[RESEARCH_SYNTH]" in sys_txt or "[RESEARCH_SYNTH]" in usr_txt:
+            self.research_synth_calls.append(messages)
+            queue = self.research_synth_queue
+        elif "[DOC_INGEST]" in sys_txt or "[DOC_INGEST]" in usr_txt:
+            self.ingest_calls.append(messages)
+            queue = self.ingest_queue
+        elif "[CALIBRATE_STYLE]" in sys_txt or "[CALIBRATE_STYLE]" in usr_txt:
+            self.cal_calls.append(messages)
+            queue = self.cal_queue
         elif "ИЗВЕСТНЫЕ ФАКТЫ" in usr_txt:
             self.reflect_calls.append(messages)
             queue = self.reflect_queue
@@ -188,8 +221,16 @@ async def main() -> bool:
         and isinstance(engine.sandbox, SafeSandboxProto)
         and isinstance(engine.social, SocialGraphProto)
         and isinstance(engine.router, ContextRouterProto)
-        and isinstance(engine.diagnostics, SelfDiagnosticsProto),
-        "CognitiveEngine подключает все 13 когнитивных модулей по Protocol-контрактам",
+        and isinstance(engine.diagnostics, SelfDiagnosticsProto)
+        and isinstance(engine.event_bus, EventBusProto)
+        and isinstance(engine.deliberation, DeliberationProto)
+        and isinstance(engine.research, DeepResearchProto)
+        and isinstance(engine.prospective, ProspectiveMemoryProto)
+        and isinstance(engine.calibration, StyleCalibrationProto)
+        and isinstance(engine.ingestion, DocumentIngestorProto)
+        and isinstance(engine.vault, VaultSyncProto)
+        and isinstance(engine.tools, ToolRegistryProto),
+        "CognitiveEngine подключает все 21 когнитивный модуль по Protocol-контрактам",
     )
     check(
         clamp_mind_config("agi.max_thoughts_hour", 999) == MIND_CONFIG_BOUNDS["agi.max_thoughts_hour"][1]
@@ -1137,6 +1178,79 @@ async def main() -> bool:
         "McGoalExecutor при высоком риске (Counterfactual) передал детерминированное предостережение в следующий шаг",
     )
 
+    # 8f. Deep Cognition Wave 3: EventBus цепочки реакций, Reflect events, Consolidate (prospective + weekly calibration + no-vault-disk)
+    t_eb = clk_w.time()
+    b_eb_id = eng_w.beliefs.add_or_reinforce(
+        iid_w, "tech", "Диод Шоттки всегда имеет огромное прямое падение напряжения", confidence=0.80, now=t_eb,
+    )
+    c_eb_before = st_w.val("SELECT confidence FROM beliefs WHERE id=?", b_eb_id)
+    ev_corr = eng_w.event_bus.emit(
+        iid_w,
+        "concept_corrected",
+        {
+            "topic": "Диод Шоттки",
+            "domain": "tech",
+            "misconception": "Диод Шоттки всегда имеет огромное прямое падение напряжения",
+            "correction": "Диод Шоттки отличается малым прямым падением напряжения около 0.2-0.4 В",
+        },
+        source="test",
+        now=t_eb,
+    )
+    check(
+        "engine.concept_corrected" in (ev_corr.get("handled_by") or [])
+        and st_w.val("SELECT confidence FROM beliefs WHERE id=?", b_eb_id) < c_eb_before
+        and st_w.val("SELECT COUNT(*) FROM epistemic_claims WHERE instance_id=? AND source_kind='user_claim' AND claim LIKE '%Шоттки%'", iid_w) >= 1
+        and st_w.val("SELECT COUNT(*) FROM hypotheses WHERE instance_id=? AND statement LIKE '%Шоттки%'", iid_w) >= 1
+        and st_w.val("SELECT COUNT(*) FROM affective_tags WHERE instance_id=? AND target_key='диод шоттки'", iid_w) >= 1
+        and any("Шоттки" in it["content"] for it in eng_w.workspace.snapshot(iid_w, t_eb)),
+        "EventBus[concept_corrected] запустил полную кросс-модульную цепочку (Belief + Epistemic + Hypothesis + Affect + Workspace)",
+    )
+
+    # interest_peak (с совпадающим понятием и <2 активных проектов -> вдохновение в GlobalWorkspace)
+    eng_w.learning.learn_concept(iid_w, "Квантовые точки", summary="Полупроводниковые нанокристаллы", domain="science", now=t_eb)
+    eng_w.event_bus.emit(iid_w, "interest_peak", {"topic": "Квантовые точки", "weight": 0.88}, source="test", now=t_eb)
+    # research_done, doc_ingested, hypothesis_refuted, creative_done
+    eng_w.event_bus.emit(
+        iid_w, "research_done",
+        {"session_id": 77, "topic": "Солнечные панели", "summary": "КПД кремниевых элементов около 20%"},
+        source="research", now=t_eb,
+    )
+    eng_w.event_bus.emit(
+        iid_w, "doc_ingested",
+        {"doc_id": 88, "title": "Спектроскопия звёзд", "concepts_extracted": ["Спектр"]},
+        source="ingestion", now=t_eb,
+    )
+    eng_w.event_bus.emit(
+        iid_w, "hypothesis_refuted",
+        {"hyp_id": 99, "domain": "tech", "statement": "Ток утечки не зависит от температуры", "actual_note": "растёт с нагревом"},
+        source="reasoning", now=t_eb,
+    )
+    eng_w.event_bus.emit(
+        iid_w, "creative_done",
+        {"project_id": 55, "title": "Этюд о зимнем небе", "inspiration": "Астрофотография"},
+        source="creative", now=t_eb,
+    )
+    ws_eb_texts = [it["content"] for it in eng_w.workspace.snapshot(iid_w, t_eb)]
+    check(
+        any("Квантовые точки" in t for t in ws_eb_texts)
+        and any("Солнечные панели" in t for t in ws_eb_texts)
+        and any("Спектроскопия" in t for t in ws_eb_texts)
+        and any("Ток утечки" in t for t in ws_eb_texts)
+        and any("Этюд о зимнем небе" in t for t in ws_eb_texts)
+        and st_w.val("SELECT COUNT(*) FROM interests WHERE instance_id=? AND topic='Солнечные панели'", iid_w) == 1
+        and st_w.val("SELECT COUNT(*) FROM interests WHERE instance_id=? AND topic='Спектроскопия звёзд'", iid_w) == 1
+        and st_w.val("SELECT COUNT(*) FROM interests WHERE instance_id=? AND topic='Астрофотография'", iid_w) == 1,
+        "EventBus цепочки (interest_peak, research_done, doc_ingested, hypothesis_refuted, creative_done) обновили Narrative, Affect и Workspace",
+    )
+
+    # Keeper.consolidate() из теста 8d уже вызвал prospective.detect_rhythms + calibration.calibrate (1 раз за 7 дн.) и НЕ писал data/vault!
+    prosp_n_w = st_w.val("SELECT COUNT(*) FROM prospective_items WHERE instance_id=?", iid_w)
+    cal_n_w = st_w.val("SELECT COUNT(*) FROM style_calibration WHERE instance_id=?", iid_w)
+    check(
+        prosp_n_w >= 1 and cal_n_w == 1 and len(llm_w.cal_calls) == 1,
+        f"Keeper.consolidate() выполнил prospective.detect_rhythms ({prosp_n_w}) и недельную calibration ({cal_n_w}, llm={len(llm_w.cal_calls)})",
+    )
+
     # ------------------------------------------------------------------
     # 9. CognitiveEngine.snapshot(iid)
     # ------------------------------------------------------------------
@@ -1148,10 +1262,18 @@ async def main() -> bool:
         "mental_models", "hypotheses",
         "affective_tags", "chapters", "interests", "epistemic_claims",
         "creative_projects", "social_graph", "diagnostics", "budget_scale",
+        "event_bus", "research", "prospective", "calibration",
+        "ingested_docs", "vault", "tools",
         "toggles", "config", "bounds", "counters",
+    }
+    required_deep_counters = {
+        "events_total", "research_sessions", "research_today", "max_research_day",
+        "prospective_items", "active_prospective", "calibration_version",
+        "ingested_docs", "vault_tracked", "tools_enabled", "tools_total",
     }
     check(
         required_keys.issubset(snap.keys())
+        and required_deep_counters.issubset(snap["counters"].keys())
         and all(k in snap["toggles"] for k in AGI_TOGGLES)
         and all(k in snap["config"] for k in MIND_CONFIG_BOUNDS)
         and all(k in snap["bounds"] for k in MIND_CONFIG_BOUNDS)
@@ -1162,9 +1284,16 @@ async def main() -> bool:
         and len(snap["creative_projects"]) >= 1
         and isinstance(snap["social_graph"], dict) and "edges" in snap["social_graph"]
         and isinstance(snap["diagnostics"], dict) and "latest" in snap["diagnostics"] and "timeline" in snap["diagnostics"]
+        and isinstance(snap["event_bus"], dict) and len(snap["event_bus"]["recent"]) >= 5 and snap["event_bus"]["stats"]["total"] >= 5
+        and isinstance(snap["research"], list)
+        and isinstance(snap["prospective"], list) and len(snap["prospective"]) >= 1
+        and isinstance(snap["calibration"], dict) and snap["calibration"]["current"]["version"] >= 1
+        and isinstance(snap["ingested_docs"], list)
+        and isinstance(snap["vault"], dict) and "tracked_files" in snap["vault"]
+        and isinstance(snap["tools"], list) and len(snap["tools"]) >= 7
         and 0.25 <= float(snap["budget_scale"]) <= 1.0
         and len(dumped) > 200,
-        "CognitiveEngine.snapshot(iid) возвращает все расширенные поля (affect, chapters, interests, claims, projects, social_graph, diagnostics, budget_scale) и JSON-сериализуемо",
+        "CognitiveEngine.snapshot(iid) возвращает все расширенные и глубокие поля (вкл. event_bus, research, prospective, calibration, ingested_docs, vault, tools) и JSON-сериализуемо",
     )
 
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")

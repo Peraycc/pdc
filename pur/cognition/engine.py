@@ -3,11 +3,14 @@
 Агрегирует `GlobalWorkspace`, `BeliefStore`, `GoalManager`, `Metacognition`, `LearningEngine`,
 `SkillLibrary`, `TheoryOfMind`, `ReasoningEngine`, `CounterfactualSimulator`, `AffectiveMemory`,
 `NarrativeIdentity`, `EpistemicVigilance`, `CreativeStudio`, `SafeSandbox`, `SocialGraph`,
-`DynamicContextRouter`, `SelfDiagnostics` и опциональный `McGoalExecutor`. Обеспечивает
-фоновый поток мыслей (`smart`), анти-руминацию через выделенный `Repeats` без чат-гиммиков,
-контроль почасового бюджета по SQLite, адаптивное масштабирование фоновых интервалов по
-`SelfDiagnostics.current_budget_scale`, автономное самообучение по SM-2, творческие мини-проекты,
-сон/чат-ворота, O(1) слушатели событий симуляции и полную сводку `snapshot(iid)` для Пульта и `/mind`.
+`DynamicContextRouter`, `SelfDiagnostics`, `CognitiveEventBus`, `System2Deliberator`,
+`DeepResearcher`, `ProspectiveMemory`, `StyleCalibrator`, `DocumentIngestor`,
+`ObsidianVaultSync`, `ToolRegistry` и опциональный `McGoalExecutor`. Обеспечивает
+реактивные цепочки между слоями через шину событий, фоновый поток мыслей (`smart`),
+анти-руминацию через выделенный `Repeats` без чат-гиммиков, контроль почасового бюджета по
+SQLite, адаптивное масштабирование фоновых интервалов по `SelfDiagnostics.current_budget_scale`,
+автономное самообучение по SM-2, творческие мини-проекты, сон/чат-ворота, O(1) слушатели
+событий симуляции и полную сводку `snapshot(iid)` для Пульта и `/mind`.
 """
 from __future__ import annotations
 
@@ -18,10 +21,11 @@ from typing import Any
 
 from .. import config, prompts
 from ..memory import is_refusal
-from ..repeats import Repeats
+from ..repeats import Repeats, content as content_stems, norm as norm_text
 from ..textutil import date_line, parse_json
 from .affect import AffectiveMemory
 from .beliefs import BeliefStore
+from .calibration import StyleCalibrator
 from .context_router import DynamicContextRouter
 from .contracts import (
     _FALSY_STRINGS,
@@ -36,17 +40,24 @@ from .contracts import (
 )
 from .counterfactual import CounterfactualSimulator
 from .creativity import CreativeStudio
+from .deliberation import System2Deliberator
 from .diagnostics import SelfDiagnostics
 from .epistemic import EpistemicVigilance
+from .event_bus import CognitiveEventBus
 from .goals import GoalManager
+from .ingestion import DocumentIngestor
 from .learning import LearningEngine
 from .metacog import Metacognition
 from .narrative import NarrativeIdentity
+from .prospective import ProspectiveMemory
 from .reasoning import ReasoningEngine
+from .research import DeepResearcher
 from .sandbox import SafeSandbox
 from .skills_lib import SkillLibrary
 from .social_graph import SocialGraph
 from .tom import TheoryOfMind
+from .tool_registry import ToolRegistry
+from .vault import ObsidianVaultSync
 from .workspace import GlobalWorkspace
 
 log = logging.getLogger("cognition.engine")
@@ -161,7 +172,31 @@ class CognitiveEngine:
         self.social = SocialGraph(self.store, self.clock, ident=getattr(mind, "ident", None))
         self.router = DynamicContextRouter()
         self.diagnostics = SelfDiagnostics(self.store, self.clock)
+        self.event_bus = CognitiveEventBus(self.store, self.clock)
+        self.deliberation = System2Deliberator(self.store, self.clock)
+        self.research = DeepResearcher(
+            self.store,
+            self.clock,
+            workspace=self.workspace,
+            learning=self.learning,
+            epistemic=self.epistemic,
+            event_bus=self.event_bus,
+        )
+        self.prospective = ProspectiveMemory(self.store, self.clock)
+        self.calibration = StyleCalibrator(self.store, self.clock, event_bus=self.event_bus)
+        self.ingestion = DocumentIngestor(
+            self.store,
+            self.clock,
+            learning=self.learning,
+            epistemic=self.epistemic,
+            sandbox=self.sandbox,
+            event_bus=self.event_bus,
+        )
+        self.vault = ObsidianVaultSync(self.store, self.clock)
+        self.tools = ToolRegistry(self.store, self.clock, mind=mind, event_bus=self.event_bus)
+        self.tools.register_builtin_tools(mind)
         self.mc_planner = _build_mc_planner(mind)
+        self._wire_event_bus()
 
         # Выделенный детектор анти-руминации: без чат-гиммиков из карточки персонажа.
         self._thought_repeats = Repeats({"window": 12, "near": 0.5, "gimmicks": []})
@@ -636,6 +671,22 @@ class CognitiveEngine:
                 self._creative_backoff_n[iid] = 0
                 self._last_creative[iid] = t_done
                 self._last_creative_attempt[iid] = t_done
+                if res.get("finished"):
+                    try:
+                        self.event_bus.emit(
+                            iid,
+                            "creative_done",
+                            {
+                                "project_id": res.get("id"),
+                                "title": res.get("title") or "",
+                                "kind": res.get("kind") or "note",
+                                "inspiration": res.get("inspiration") or "",
+                            },
+                            source="creative",
+                            now=t_done,
+                        )
+                    except Exception:
+                        log.debug("не удалось отправить событие creative_done", exc_info=True)
             else:
                 self._record_creative_fail(iid, t_done)
             return res
@@ -825,6 +876,238 @@ class CognitiveEngine:
             "ts": t_rec,
         }
 
+    def _wire_event_bus(self) -> None:
+        """Подписать реальные кросс-модульные цепочки реакций на `CognitiveEventBus`."""
+
+        def _on_concept_corrected(event: dict[str, Any]) -> bool:
+            iid = int(event["instance_id"])
+            payload = event.get("payload") or {}
+            ts = float(event.get("ts") or self.clock.time())
+            topic = " ".join(str(payload.get("topic") or payload.get("name") or "").split()).strip()[:120]
+            misconception = " ".join(str(payload.get("misconception") or "").split()).strip()[:220]
+            correction = " ".join(str(payload.get("correction") or "").split()).strip()[:260]
+            domain = str(payload.get("domain") or "general").strip().lower()[:32] or "general"
+            raw_cid = payload.get("concept_id")
+            concept_id = int(raw_cid) if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) else None
+            if not topic and not correction:
+                return False
+
+            # 1. Мягко ослабить совпадающее активное убеждение в BeliefStore (если есть).
+            try:
+                active_beliefs = self.beliefs.top_for(iid, limit=20)
+                t_norm = norm_text(topic) if topic else ""
+                m_stems = set(content_stems(f"{topic} {misconception}"))
+                best_b = None
+                best_score = 0
+                for b in active_beliefs:
+                    rule_txt = str(b.get("rule") or "")
+                    r_norm = norm_text(rule_txt)
+                    r_stems = set(content_stems(rule_txt))
+                    score = len(m_stems & r_stems)
+                    if t_norm and len(t_norm) >= 3 and t_norm in r_norm:
+                        score += 2
+                    if score >= 2 and score > best_score:
+                        best_score = score
+                        best_b = b
+                if best_b is not None:
+                    self.beliefs.contradict(iid, int(best_b["id"]), delta=0.12, replacement_rule=None, now=ts)
+            except Exception:
+                log.debug("event_bus[concept_corrected]: ошибка ослабления убеждения", exc_info=True)
+
+            # 2. Записать утверждение в EpistemicVigilance(source_kind="user_claim").
+            if is_agi_enabled(self.store, "agi.epistemic"):
+                try:
+                    claim_txt = (
+                        f"{topic}: {correction}" if (topic and correction) else (correction or topic)
+                    )
+                    if len(claim_txt) >= 6:
+                        self.epistemic.record_claim(iid, claim_txt[:340], source_kind="user_claim", now=ts)
+                except Exception:
+                    log.debug("event_bus[concept_corrected]: ошибка записи claim", exc_info=True)
+
+            # 3. Предложить проверяемую гипотезу в ReasoningEngine.
+            if is_agi_enabled(self.store, "agi.reasoning"):
+                try:
+                    stmt = (
+                        f"Уточнение по «{topic}»: {correction}"
+                        if (topic and correction)
+                        else (correction or f"Перепроверить понимание «{topic}»")
+                    )
+                    pred = f"повторная проверка «{topic}» подтвердит поправку" if topic else ""
+                    self.reasoning.propose(
+                        iid,
+                        domain,
+                        stmt[:280],
+                        prediction=pred[:200],
+                        confidence=0.55,
+                        concept_id=concept_id,
+                        now=ts,
+                    )
+                except Exception:
+                    log.debug("event_bus[concept_corrected]: ошибка создания гипотезы", exc_info=True)
+
+            # 4. Мягкий аффективный тег любопытства/уточнения и заметка в GlobalWorkspace.
+            if is_agi_enabled(self.store, "agi.affect") and topic:
+                try:
+                    note = f"уточнила понимание: {correction[:120]}" if correction else "уточнила понимание"
+                    self.affect.tag(
+                        iid,
+                        "concept",
+                        topic[:120],
+                        label=topic[:120],
+                        valence=0.15,
+                        arousal=0.35,
+                        note=note,
+                        now=ts,
+                    )
+                except Exception:
+                    log.debug("event_bus[concept_corrected]: ошибка AffectiveMemory.tag", exc_info=True)
+
+            try:
+                ws_note = f"поправка по «{topic}»: {correction[:120]}" if correction else f"уточнила понятие «{topic}»"
+                ws_key = f"corrected:{norm_text(topic)[:40] or 'item'}"
+                self.workspace.put(iid, "curiosity", ws_key, ws_note[:180], salience=0.62, ttl_sec=6 * 3600, now=ts)
+            except Exception:
+                log.debug("event_bus[concept_corrected]: ошибка GlobalWorkspace.put", exc_info=True)
+            return True
+
+        def _on_interest_peak(event: dict[str, Any]) -> bool:
+            iid = int(event["instance_id"])
+            payload = event.get("payload") or {}
+            ts = float(event.get("ts") or self.clock.time())
+            topic = " ".join(str(payload.get("topic") or "").split()).strip()[:120]
+            if not topic:
+                return False
+
+            active_creative = len(self.creative.list_all(iid, status="active", limit=3))
+            matched_concepts = []
+            if is_agi_enabled(self.store, "agi.learning"):
+                try:
+                    matched_concepts = self.learning.relevant(iid, topic, limit=1, now=ts)
+                except Exception:
+                    matched_concepts = []
+
+            if active_creative < 2 and matched_concepts:
+                self.workspace.put(
+                    iid,
+                    "creative",
+                    f"insp:{norm_text(topic)[:40] or 'topic'}",
+                    f"вдохновение по теме «{topic}» — хочется оформить в мини-проект"[:180],
+                    salience=0.58,
+                    ttl_sec=8 * 3600,
+                    now=ts,
+                )
+                return True
+
+            if is_agi_enabled(self.store, "agi.goals"):
+                active_goals = self.goals.active(iid, limit=6)
+                t_norm = norm_text(topic)
+                if len(active_goals) < 5 and not any(t_norm and t_norm in norm_text(g.get("title") or "") for g in active_goals):
+                    self.goals.add(
+                        iid,
+                        f"Разобраться глубже с темой «{topic}»"[:150],
+                        domain="curiosity",
+                        why="устойчивый интерес",
+                        priority=2,
+                        now=ts,
+                    )
+                    return True
+            return False
+
+        def _on_knowledge_gained(event: dict[str, Any]) -> bool:
+            iid = int(event["instance_id"])
+            etype = str(event.get("event_type") or "")
+            payload = event.get("payload") or {}
+            ts = float(event.get("ts") or self.clock.time())
+            topic = " ".join(str(payload.get("topic") or payload.get("title") or "").split()).strip()[:120]
+            if not topic:
+                return False
+
+            if is_agi_enabled(self.store, "agi.narrative"):
+                try:
+                    orig = "research" if etype == "research_done" else "ingest"
+                    self.narrative.touch_interest(iid, topic, delta=0.14, origin=orig, now=ts)
+                except Exception:
+                    log.debug("event_bus[%s]: ошибка touch_interest", etype, exc_info=True)
+
+            try:
+                if etype == "research_done":
+                    sid = payload.get("session_id") or norm_text(topic)[:24]
+                    summ = " ".join(str(payload.get("summary") or "").split()).strip()
+                    note = f"исследовала «{topic}»: {summ[:130]}" if summ else f"завершила исследование «{topic}»"
+                    self.workspace.put(
+                        iid, "curiosity", f"research:{sid}", note[:200], salience=0.68, ttl_sec=12 * 3600, now=ts,
+                    )
+                else:
+                    did = payload.get("doc_id") or norm_text(topic)[:24]
+                    c_list = payload.get("concepts_extracted") or []
+                    extra = f" ({len(c_list)} понятий)" if isinstance(c_list, list) and c_list else ""
+                    note = f"усвоила материал «{topic}»{extra}"
+                    self.workspace.put(
+                        iid, "curiosity", f"doc:{did}", note[:200], salience=0.60, ttl_sec=10 * 3600, now=ts,
+                    )
+            except Exception:
+                log.debug("event_bus[%s]: ошибка GlobalWorkspace.put", etype, exc_info=True)
+            return True
+
+        def _on_hypothesis_refuted(event: dict[str, Any]) -> bool:
+            iid = int(event["instance_id"])
+            payload = event.get("payload") or {}
+            ts = float(event.get("ts") or self.clock.time())
+            stmt = " ".join(str(payload.get("statement") or "").split()).strip()[:160]
+            domain = str(payload.get("domain") or "general").strip().lower()[:32] or "general"
+            actual = " ".join(str(payload.get("actual_note") or "").split()).strip()[:140]
+            hid = payload.get("hyp_id") or payload.get("id") or "x"
+
+            if is_agi_enabled(self.store, "agi.affect"):
+                try:
+                    t_key = (stmt[:60] or domain)[:120]
+                    note = f"гипотеза не подтвердилась: {actual[:100]}" if actual else "удивилась — гипотеза опровергнута"
+                    self.affect.tag(
+                        iid, "topic", t_key, label=(stmt[:80] or domain), valence=-0.10, arousal=0.45, note=note, now=ts,
+                    )
+                except Exception:
+                    log.debug("event_bus[hypothesis_refuted]: ошибка AffectiveMemory.tag", exc_info=True)
+
+            try:
+                note = f"гипотеза не подтвердилась: {stmt[:130]}" if stmt else "одна из гипотез опровергнута"
+                self.workspace.put(
+                    iid, "error", f"hyp_refuted:{hid}", note[:190], salience=0.64, ttl_sec=8 * 3600, now=ts,
+                )
+            except Exception:
+                log.debug("event_bus[hypothesis_refuted]: ошибка GlobalWorkspace.put", exc_info=True)
+            return True
+
+        def _on_creative_done(event: dict[str, Any]) -> bool:
+            iid = int(event["instance_id"])
+            payload = event.get("payload") or {}
+            ts = float(event.get("ts") or self.clock.time())
+            title = " ".join(str(payload.get("title") or "").split()).strip()[:140]
+            insp = " ".join(str(payload.get("inspiration") or "").split()).strip()[:120]
+            pid = payload.get("project_id") or payload.get("id") or "x"
+
+            if is_agi_enabled(self.store, "agi.narrative") and (insp or title):
+                try:
+                    self.narrative.touch_interest(iid, (insp or title)[:120], delta=0.15, origin="creative", now=ts)
+                except Exception:
+                    log.debug("event_bus[creative_done]: ошибка touch_interest", exc_info=True)
+
+            try:
+                note = f"закончила творческий проект «{title}»!" if title else "закончила творческий мини-проект!"
+                self.workspace.put(
+                    iid, "creative", f"proj_done:{pid}", note[:190], salience=0.72, ttl_sec=12 * 3600, now=ts,
+                )
+            except Exception:
+                log.debug("event_bus[creative_done]: ошибка GlobalWorkspace.put", exc_info=True)
+            return True
+
+        self.event_bus.subscribe("concept_corrected", _on_concept_corrected, name="engine.concept_corrected")
+        self.event_bus.subscribe("interest_peak", _on_interest_peak, name="engine.interest_peak")
+        self.event_bus.subscribe("research_done", _on_knowledge_gained, name="engine.research_done")
+        self.event_bus.subscribe("doc_ingested", _on_knowledge_gained, name="engine.doc_ingested")
+        self.event_bus.subscribe("hypothesis_refuted", _on_hypothesis_refuted, name="engine.hypothesis_refuted")
+        self.event_bus.subscribe("creative_done", _on_creative_done, name="engine.creative_done")
+
     def on_sim_event(self, iid: int, ev: dict[str, Any]) -> None:
         """O(1) синхронный слушатель событий LifeSim — не спавнит задачи напрямую."""
         if not isinstance(ev, dict):
@@ -934,6 +1217,40 @@ class CognitiveEngine:
             diag_latest = None
             diag_timeline = []
             budget_scale = 1.0
+        try:
+            eb_recent = self.event_bus.recent(iid, limit=25)
+            eb_stats = self.event_bus.stats(iid)
+        except Exception:
+            eb_recent = []
+            eb_stats = {"instance_id": int(iid), "total": 0, "by_type": {}, "by_source": {}, "subscribers": {}, "subscribers_count": 0, "last_ts": None}
+        try:
+            research_sessions = self.research.list_sessions(iid, limit=15)
+            research_today = self.research.research_count_today(iid, t)
+        except Exception:
+            research_sessions = []
+            research_today = 0
+        try:
+            prospective_items = self.prospective.list_all(iid, include_inactive=True, limit=30)
+        except Exception:
+            prospective_items = []
+        try:
+            cal_current = self.calibration.current(iid)
+            cal_history = self.calibration.history(iid, limit=10)
+        except Exception:
+            cal_current = None
+            cal_history = []
+        try:
+            ingested_docs = self.ingestion.list_docs(iid, limit=20)
+        except Exception:
+            ingested_docs = []
+        try:
+            vault_status = self.vault.status(iid)
+        except Exception:
+            vault_status = {"ok": False, "enabled": False, "dir": "", "exists": False, "tracked_files": 0, "disk_files": 0, "modified_on_disk": 0, "missing_on_disk": 0, "last_synced": 0.0}
+        try:
+            tools_list = self.tools.list_tools(iid)
+        except Exception:
+            tools_list = []
 
         day_start = self.clock.local(t).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         bg_hour = self._hourly_bg_count(iid, t)
@@ -991,6 +1308,19 @@ class CognitiveEngine:
                 "timeline": diag_timeline,
                 "budget_scale": budget_scale,
             },
+            "event_bus": {
+                "recent": eb_recent,
+                "stats": eb_stats,
+            },
+            "research": research_sessions,
+            "prospective": prospective_items,
+            "calibration": {
+                "current": cal_current,
+                "history": cal_history,
+            },
+            "ingested_docs": ingested_docs,
+            "vault": vault_status,
+            "tools": tools_list,
             "budget_scale": budget_scale,
             "toggles": toggles,
             "config": cfg,
@@ -1026,5 +1356,16 @@ class CognitiveEngine:
                 "max_creative_day": cfg["agi.max_creative_day"],
                 "social_edges": len(social_graph.get("edges") or []),
                 "budget_scale": budget_scale,
+                "events_total": int(eb_stats.get("total") or 0),
+                "research_sessions": len(research_sessions),
+                "research_today": research_today,
+                "max_research_day": cfg["agi.max_research_day"],
+                "prospective_items": len(prospective_items),
+                "active_prospective": sum(1 for p in prospective_items if p.get("status") == "active"),
+                "calibration_version": int((cal_current or {}).get("version") or 0),
+                "ingested_docs": len(ingested_docs),
+                "vault_tracked": int((vault_status or {}).get("tracked_files") or 0),
+                "tools_enabled": sum(1 for tl in tools_list if tl.get("enabled")),
+                "tools_total": len(tools_list),
             },
         }

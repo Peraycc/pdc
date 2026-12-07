@@ -501,6 +501,77 @@ class Audit:
                         f"диагностика #{dg['id']} ({dg.get('day') or '?'}): budget_scale вне [0.2, 1.0] ({dg.get('budget_scale')})",
                     ))
 
+        # 11. глубокая когниция: исследование во сне, границы параметров калибровки и уверенности ритмов
+        research_count = 0
+        prospective_count = 0
+        cal_count = 0
+        if self._has_table("research_sessions"):
+            rs_rows = self.store.all(
+                "SELECT id, topic, status, created FROM research_sessions WHERE instance_id=?",
+                iid,
+            )
+            research_count = len(rs_rows)
+            for rs in rs_rows:
+                rts = float(rs.get("created") or 0.0)
+                if since <= rts <= until:
+                    x, _ = self.at(tl, rts)
+                    if x and x[2] == "sleep" and rts < x[1] - 1:
+                        out.append(finding(
+                            "странно", "исследование во сне", rts,
+                            f"исследование #{rs['id']} «{str(rs.get('topic') or '')[:60]}» начато во сне",
+                        ))
+
+        if self._has_table("style_calibration"):
+            cal_bounds = {
+                "verbosity": (-1.0, 1.0),
+                "humor": (0.0, 1.0),
+                "analogy_depth": (0.0, 1.0),
+                "curiosity_rate": (0.5, 1.5),
+                "directness": (0.0, 1.0),
+            }
+            cal_rows = self.store.all(
+                "SELECT id, version, params, created FROM style_calibration WHERE instance_id=?",
+                iid,
+            )
+            cal_count = len(cal_rows)
+            for cal in cal_rows:
+                cts = float(cal.get("created") or until)
+                raw_p = cal.get("params")
+                parsed_p = None
+                if isinstance(raw_p, dict):
+                    parsed_p = raw_p
+                elif isinstance(raw_p, str) and raw_p.strip():
+                    try:
+                        parsed_p = json.loads(raw_p)
+                    except ValueError:
+                        parsed_p = None
+                if not isinstance(parsed_p, dict):
+                    out.append(finding(
+                        "ошибка", "калибровка и ритмы", cts,
+                        f"калибровка #{cal['id']} (v{cal.get('version', '?')}): некорректный JSON params",
+                    ))
+                    continue
+                for pk, (lo, hi) in cal_bounds.items():
+                    if pk in parsed_p and not _in_range(parsed_p.get(pk), lo, hi):
+                        out.append(finding(
+                            "ошибка", "калибровка и ритмы", cts,
+                            f"калибровка #{cal['id']} (v{cal.get('version', '?')}): {pk} вне [{lo}, {hi}] ({parsed_p.get(pk)})",
+                        ))
+
+        if self._has_table("prospective_items"):
+            pr_rows = self.store.all(
+                "SELECT id, kind, title, confidence, updated, created FROM prospective_items WHERE instance_id=?",
+                iid,
+            )
+            prospective_count = len(pr_rows)
+            for pi in pr_rows:
+                pts = float(pi.get("updated") or pi.get("created") or until)
+                if not _in_range(pi.get("confidence"), 0.0, 1.0):
+                    out.append(finding(
+                        "ошибка", "калибровка и ритмы", pts,
+                        f"ритм/дата #{pi['id']} «{str(pi.get('title') or '')[:50]}»: confidence вне [0, 1] ({pi.get('confidence')})",
+                    ))
+
         acts = {}
         for x in tl:
             acts[x[2]] = acts.get(x[2], 0) + (min(x[1], until) - max(x[0], since)) / 3600
@@ -515,6 +586,7 @@ class Audit:
             "bg_thoughts": bg_count, "active_goals": active_goals_count, "active_beliefs": active_beliefs_count,
             "study_thoughts": study_count, "concepts": concepts_count, "active_skills": skills_count,
             "creative_projects": creative_count, "affective_tags": affect_count, "epistemic_claims": claims_count,
+            "research_sessions": research_count, "prospective_items": prospective_count, "calibrations": cal_count,
         })
         out.sort(key=lambda f: (LEVELS.index(f["level"]), f["ts"]))
         return {"findings": out, "stats": stats, "from": since, "to": until}

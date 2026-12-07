@@ -21,7 +21,19 @@ from . import config
 
 log = logging.getLogger("senses")
 MAX_DOWNLOAD = 20 * 1024 * 1024  # больше Bot API Telegram скачать не даёт
+MAX_DOC_DOWNLOAD = 2 * 1024 * 1024  # текстовые файлы, код и PDF до 2 МиБ
+DOC_SNIPPET_CHARS = 700
 MAX_AUDIO = 5 * 60               # песни длиннее — только название
+DOC_EXTENSIONS = frozenset({
+    ".txt", ".md", ".py", ".js", ".ts", ".json", ".yaml", ".yml", ".pdf",
+})
+DOC_MIMES = frozenset({
+    "application/pdf",
+    "application/json",
+    "application/x-yaml",
+    "application/javascript",
+    "application/typescript",
+})
 # Whisper на тишине и музыке любит выдумывать такие фразы
 HALLUCINATIONS = ("субтитры", "продолжение следует", "спасибо за просмотр", "dimatorzok",
                   "редактор субтитров", "подписывайтесь на канал", "thank you for watching")
@@ -30,7 +42,61 @@ LOOK = """Ты — глаза персонажа в переписке. Опиш
 LOOK_VIDEO = """Ты — глаза персонажа в переписке. Это {n} кадров из одного видео по порядку{dur}. Опиши, что происходит: 2–4 предложения, конкретно, без вступлений. Если это игра — какая и что в ней происходит."""
 LOOK_STICKER = """Это стикер из мессенджера. Одной короткой фразой: что на нём и какую эмоцию он передаёт."""
 FAILED = {"image": "не получилось рассмотреть", "sticker": "", "video": "не получилось посмотреть",
-          "voice": "не получилось послушать", "audio": ""}
+          "voice": "не получилось послушать", "audio": "",
+          "document": "не получилось прочитать", "file": "не получилось прочитать"}
+
+
+def _doc_filename(att):
+    name = str(att.get("name") or "").strip()
+    if name:
+        return name
+    label = str(att.get("label") or "").strip()
+    if label.lower().startswith("файл "):
+        cand = label[5:].strip()
+        if cand:
+            return cand
+    return ""
+
+
+def is_document_att(att):
+    """Определить, является ли вложение текстовым документом, кодом или PDF."""
+    if not isinstance(att, dict):
+        return False
+    kind = str(att.get("kind") or "").strip().lower()
+    if kind in ("image", "sticker", "voice", "audio", "video"):
+        return False
+    mime = str(att.get("mime") or "").split(";", 1)[0].strip().lower()
+    name = _doc_filename(att)
+    ext = Path(name).suffix.lower() if name else ""
+    return ext in DOC_EXTENSIONS or mime.startswith("text/") or mime in DOC_MIMES
+
+
+def extract_document_text(data, name="", mime=""):
+    """Извлечь читаемый текст из PDF (extract_pdf_text) или текстового/кодового файла (UTF-8)."""
+    if not data or not isinstance(data, (bytes, bytearray)):
+        return ""
+    raw = bytes(data)
+    ext = Path(str(name or "")).suffix.lower()
+    m = str(mime or "").split(";", 1)[0].strip().lower()
+    if ext == ".pdf" or m == "application/pdf" or raw[:5] == b"%PDF-":
+        from .cognition.ingestion import extract_pdf_text
+        return extract_pdf_text(raw)
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw[3:].decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+    if raw.startswith((b"\xfe\xff", b"\xff\xfe")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    for enc in ("utf-8", "cp1251"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
 
 
 def ffmpeg_path():
@@ -51,8 +117,13 @@ class Senses:
     def __init__(self, mind):
         self.mind = mind
         self.ffmpeg = ffmpeg_path()
+        self._doc_cache = {}
         if not self.ffmpeg:
             log.info("ffmpeg не найден — у видео будет видно только превью (setup.bat кладёт его в tools/)")
+
+    def pop_extracted_doc(self, att):
+        """Забрать кэшированные байты и текст документа после `perceive()` для авто-усвоения."""
+        return self._doc_cache.pop(id(att), None)
 
     @property
     def llm(self):
@@ -83,6 +154,8 @@ class Senses:
                 return f"{label}; слова: «{text}»" if text else label
             if kind == "video":
                 return await self.video(platform, att)
+            if is_document_att(att):
+                return await self.document(platform, att)
         except Exception as e:
             log.warning("не получилось воспринять %s: %s", label, str(e)[:200])
         fail = FAILED.get(att["kind"])
@@ -159,6 +232,29 @@ class Senses:
                 if os.path.exists(dst):
                     out.append(Path(dst).read_bytes())
         return out
+
+    async def document(self, platform, att):
+        """Скачать и извлечь краткий читаемый фрагмент из документа/кода/PDF."""
+        label = att["label"]
+        name = _doc_filename(att) or "document.txt"
+        if att.get("size", 0) > MAX_DOC_DOWNLOAD:
+            return f"файл {name} — слишком большой файл, не открывается"
+        data = await platform.download(att["ref"])
+        if not data or len(data) > MAX_DOC_DOWNLOAD:
+            return f"файл {name} — слишком большой файл, не открывается" if data else f"файл {name} — пустой файл"
+        mime = str(att.get("mime") or "").split(";", 1)[0].strip().lower()
+        text = extract_document_text(data, name=name, mime=mime)
+        compact = " ".join(str(text or "").split()).strip()
+        if not compact:
+            return f"файл {name} — {FAILED['document']}"
+        if len(self._doc_cache) >= 64:
+            self._doc_cache.clear()
+        self._doc_cache[id(att)] = {"data": bytes(data), "name": name, "text": text}
+        snippet = compact[:DOC_SNIPPET_CHARS]
+        if len(compact) > DOC_SNIPPET_CHARS:
+            snippet = snippet.rstrip() + "…"
+        log.info("прочитала файл %s (%d симв.)", name, len(compact))
+        return f"файл {name}: {snippet}"
 
     # ---------- слух ----------
     async def to_wav(self, data, name):

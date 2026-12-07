@@ -57,6 +57,10 @@ class FakeLLM:
         self._creative_n = 0
         self._cf_n = 0
         self._fc_n = 0
+        self.s2_calls = 0
+        self._res_n = 0
+        self._ing_n = 0
+        self._cal_n = 0
 
     def chain(self, role):
         if role == "embed":
@@ -151,6 +155,69 @@ class FakeLLM:
                     "verdict": "verified",
                     "reliability": 0.88,
                     "evidence": "Подтверждено справочными данными и поиском.",
+                }, ensure_ascii=False)
+            if "[SYSTEM2_DEBATE]" in sys_p or "[SYSTEM2_DEBATE]" in prompt:
+                self.s2_calls += 1
+                return json.dumps({
+                    "logic": "Разложить задачу по шагам и опереться на реальные факты из контекста.",
+                    "critic": "Не звучать назидательно и не перегружать деталями.",
+                    "empathy": "Учитывать настрой собеседника и отвечать по-человечески.",
+                    "synthesis": "Дать ясный и взвешенный ответ с живыми примерами и бережным тоном.",
+                    "tone_hint": "ясно и доброжелательно",
+                }, ensure_ascii=False)
+            if "[RESEARCH_PLAN]" in sys_p or "[RESEARCH_PLAN]" in prompt:
+                self._res_n += 1
+                return json.dumps({
+                    "queries": ["схема принцип работы особенности"],
+                    "focus": "уточнить базовый принцип",
+                    "stop": False,
+                }, ensure_ascii=False)
+            if "[RESEARCH_SYNTH]" in sys_p or "[RESEARCH_SYNTH]" in prompt:
+                return json.dumps({
+                    "summary": "Свела результаты исследования: разобрала принцип работы и практические ограничения.",
+                    "concepts": [{
+                        "name": "Исследованный узел",
+                        "domain": "tech",
+                        "summary": "Ключевой элемент, разобранный в ходе многошагового исследования.",
+                        "gaps": [],
+                    }],
+                    "links": [],
+                    "claims": [{
+                        "claim": "Устойчивость схемы зависит от точной настройки обратной связи",
+                        "reliability": 0.86,
+                        "evidence": "результат поиска и синтеза",
+                    }],
+                    "gaps_left": [],
+                    "done": True,
+                }, ensure_ascii=False)
+            if "[DOC_INGEST]" in sys_p or "[DOC_INGEST]" in prompt:
+                self._ing_n += 1
+                return json.dumps({
+                    "title": f"Разобранный документ #{self._ing_n}",
+                    "summary": "Краткая выжимка присланного материала с ключевыми понятиями.",
+                    "concepts": [{
+                        "name": f"Термин из документа #{self._ing_n}",
+                        "domain": "tech",
+                        "summary": "Ключевое понятие, извлечённое из документа.",
+                        "gaps": [],
+                    }],
+                    "claims": [{
+                        "claim": "Керамические конденсаторы хорошо фильтруют высокочастотные помехи",
+                        "reliability": 0.8,
+                    }],
+                    "calc_expressions": [],
+                }, ensure_ascii=False)
+            if "[CALIBRATE_STYLE]" in sys_p or "[CALIBRATE_STYLE]" in prompt:
+                self._cal_n += 1
+                return json.dumps({
+                    "params": {
+                        "verbosity": -0.3 if self._cal_n % 2 == 1 else 0.15,
+                        "humor": 0.50,
+                        "analogy_depth": 0.55,
+                        "curiosity_rate": 1.05,
+                        "directness": 0.55,
+                    },
+                    "changelog": f"Калибровка #{self._cal_n}: подстроила лаконичность и тон.",
                 }, ensure_ascii=False)
             if "дневник" in prompt:
                 return "Сегодня он написал мне сразу в двух местах, и я почти не перегрелась."
@@ -430,8 +497,16 @@ async def main():
         and getattr(mind.cognition, "sandbox", None) is not None
         and getattr(mind.cognition, "social", None) is not None
         and getattr(mind.cognition, "router", None) is not None
-        and getattr(mind.cognition, "diagnostics", None) is not None,
-        "app.build() подключил CognitiveEngine со всеми 9 новыми Wave-2 модулями и mc_planner",
+        and getattr(mind.cognition, "diagnostics", None) is not None
+        and getattr(mind.cognition, "event_bus", None) is not None
+        and getattr(mind.cognition, "deliberation", None) is not None
+        and getattr(mind.cognition, "research", None) is not None
+        and getattr(mind.cognition, "prospective", None) is not None
+        and getattr(mind.cognition, "calibration", None) is not None
+        and getattr(mind.cognition, "ingestion", None) is not None
+        and getattr(mind.cognition, "vault", None) is not None
+        and getattr(mind.cognition, "tools", None) is not None,
+        "app.build() подключил CognitiveEngine со всеми Wave-2 и глубокими модулями и mc_planner",
     )
     check(store.val("SELECT COUNT(*) FROM diary WHERE instance_id=? AND kind='episode'", iid) >= 1,
           "Life.diary() выполнил ночную консолидацию (diary kind='episode')")
@@ -697,9 +772,203 @@ async def main():
         and ("Утверждения" in adv_outs[4] and "disputed" in adv_outs[4] and "конфликт:" in adv_outs[4])
         and ("Социальный граф" in adv_outs[5] and "Алекс" in adv_outs[5])
         and ("Диагностика" in adv_outs[6] and "budget_scale" in adv_outs[6])
-        and "расширенная когниция:" in adv_outs[7],
+        and "расширенная когниция:" in adv_outs[7]
+        and "глубокая когниция:" in adv_outs[7],
         f"новые админ-команды /calc, /chapters, /projects, /claims, /social, /diag и обновлённый /mind работают",
     )
+
+    # 14в. Deep Cognition (Wave 3): System 2, prompt cues, EventBus, actions, senses docs, deep commands
+    import shutil
+    import tempfile
+    import zlib
+
+    # 1) System 2: пропускает бытовой casual-чат и включается на сложном вопросе (после LIFE и до Ситуация)
+    store.run("UPDATE mental_models SET inferred_mood='neutral', mood_confidence=0.1 WHERE instance_id=?", iid)
+    clock.advance(120)
+    s2_before_casual = llm.s2_calls
+    llm.queue.append({"decision": "reply", "messages": [{"text": "ага, всё спокойно"}]})
+    await mind.on_incoming(msg("telegram", "111", "111", "привет, как ты?"))
+    await settle(mind, clock)
+    sp_cas2 = chat_calls()[-1][1][0]["content"]
+    check(
+        llm.s2_calls == s2_before_casual and "ВНУТРЕННИЙ РАЗБОР (System 2)" not in sp_cas2,
+        "System 2 не делает лишних smart-вызовов на обычном бытовом чате",
+    )
+
+    # Добавляем проспективную дату (на сегодня) и калибровку стиля, чтобы проверить инъекцию подсказок в system_prompt
+    loc_now = clock.local(clock.time())
+    mind.cognition.prospective.upsert(
+        iid,
+        "День первой сборки платы",
+        kind="anniversary",
+        schedule={"month": loc_now.month, "day": loc_now.day, "hour": loc_now.hour, "minute": 0},
+        confidence=0.95,
+        source="admin",
+        now=clock.time(),
+    )
+    await mind.cognition.calibration.calibrate(iid, mind=mind, now=clock.time(), force=True)
+    clock.advance(120)
+    s2_before_deep = llm.s2_calls
+    llm.queue.append({"decision": "reply", "messages": [{"text": "сейчас разложу по полочкам плюсы и минусы"}]})
+    await mind.on_incoming(msg(
+        "telegram", "111", "111",
+        "объясни, почему транзистор в ключевом режиме греется меньше и в чём плюсы и минусы ШИМ?",
+    ))
+    await settle(mind, clock)
+    sp_deep = chat_calls()[-1][1][0]["content"]
+    i_life_d = sp_deep.find("Твоя жизнь сейчас:")
+    i_s2_d = sp_deep.find("ВНУТРЕННИЙ РАЗБОР (System 2)")
+    i_prosp_d = sp_deep.find("РИТМЫ И ДАТЫ:")
+    i_cal_d = sp_deep.find("КАЛИБРОВКА СТИЛЯ")
+    i_tools_d = sp_deep.find("ДОСТУПНЫЕ ИНСТРУМЕНТЫ:")
+    i_sit_d = sp_deep.find("Ситуация:")
+    check(
+        llm.s2_calls == s2_before_deep + 1
+        and all(0 <= i_life_d < pos < i_sit_d for pos in (i_s2_d, i_prosp_d, i_cal_d, i_tools_d)),
+        f"System 2, Prospective, StyleCalibration и ToolRegistry вставляются строго после LIFE и до Ситуация",
+    )
+
+    # 2) Dialogue Actions: research, ingest (URL), tool (remind), learn(correction) -> EventBus цепочка!
+    async def fake_url_fetch(url):
+        html = (
+            "<html><head><title>Радиосправочник</title></head>"
+            "<body><h1>Сверхрегенератор</h1><p>Сверхрегенеративный приёмник работает с периодическим срывом генерации.</p></body></html>"
+        )
+        return html.encode("utf-8"), "text/html", url
+
+    mind.cognition.ingestion.fetcher = fake_url_fetch
+    b_corr_id = mind.cognition.beliefs.add_or_reinforce(
+        iid, "tech", "Сверхрегенератор работает полностью без обратной связи", confidence=0.82, now=clock.time(),
+    )
+    b_conf_before = store.val("SELECT confidence FROM beliefs WHERE id=?", b_corr_id)
+    llm.queue.append({
+        "decision": "reply",
+        "messages": [{"text": "исследую тему, изучу ссылку, поставлю напоминание и поправлю себя"}],
+        "actions": [
+            {"type": "research", "topic": "Сверхрегенеративный приёмник"},
+            {"type": "ingest", "url": "https://example.org/radio-guide"},
+            {"type": "tool", "name": "remind", "args": {"title": "Проверить антенну на крыше", "in_hours": 3}},
+            {
+                "type": "learn",
+                "topic": "Сверхрегенератор",
+                "domain": "tech",
+                "misconception": "Сверхрегенератор работает полностью без обратной связи",
+                "correction": "Сверхрегенератор использует положительную обратную связь со срывом колебаний",
+            },
+        ],
+    })
+    await mind.on_incoming(msg("telegram", "111", "111", "помоги разобраться со сверхрегенератором и ссылкой"))
+    await settle(mind, clock)
+    res_row = store.one(
+        "SELECT * FROM research_sessions WHERE instance_id=? AND topic='Сверхрегенеративный приёмник' ORDER BY id DESC LIMIT 1",
+        iid,
+    )
+    doc_url_row = store.one(
+        "SELECT * FROM ingested_docs WHERE instance_id=? AND source_ref='https://example.org/radio-guide'",
+        iid,
+    )
+    rem_row = store.one(
+        "SELECT * FROM prospective_items WHERE instance_id=? AND kind='reminder' AND title='Проверить антенну на крыше'",
+        iid,
+    )
+    b_conf_after = store.val("SELECT confidence FROM beliefs WHERE id=?", b_corr_id)
+    b_err_after = store.val("SELECT errors FROM beliefs WHERE id=?", b_corr_id)
+    eb_types = {e["event_type"] for e in mind.cognition.event_bus.recent(iid, limit=30)}
+    check(
+        res_row is not None and res_row["status"] == "done"
+        and doc_url_row is not None
+        and rem_row is not None
+        and b_conf_after < b_conf_before and b_err_after >= 1
+        and {"research_done", "doc_ingested", "tool_called", "concept_corrected"}.issubset(eb_types)
+        and store.val("SELECT COUNT(*) FROM epistemic_claims WHERE instance_id=? AND source_kind='user_claim' AND claim LIKE '%Сверхрегенератор%'", iid) >= 1
+        and store.val("SELECT COUNT(*) FROM hypotheses WHERE instance_id=? AND statement LIKE '%Сверхрегенератор%'", iid) >= 1
+        and store.val("SELECT COUNT(*) FROM affective_tags WHERE instance_id=? AND target_key='сверхрегенератор'", iid) >= 1,
+        f"Mind.act() выполнил research/ingest/tool/learn и запустил кросс-модульные цепочки EventBus ({sorted(eb_types)})",
+    )
+
+    # 3) Senses.py: извлечение текста из .md и .pdf + авто-усвоение в Mind.sense()
+    def _make_mini_pdf(text_line: str) -> bytes:
+        stream = zlib.compress(f"BT /F1 12 Tf 72 720 Td ({text_line}) Tj ET".encode("utf-8"))
+        return (
+            b"%PDF-1.4\n1 0 obj << /Length " + str(len(stream)).encode("ascii")
+            + b" /Filter /FlateDecode >>\nstream\n" + stream + b"\nendstream\nendobj\n%%EOF\n"
+        )
+
+    doc_files = {
+        "DOC_MD": "# Фильтр Баттерворта\nПлоская АЧХ в полосе пропускания без пульсаций.".encode("utf-8"),
+        "DOC_PDF": _make_mini_pdf("Oscilloscope calibration manual for low-noise probes"),
+    }
+
+    async def _fake_dl(ref):
+        return doc_files[ref]
+
+    tg.download = _fake_dl
+    m_md = msg("telegram", "111", "111", "глянь файл")
+    m_md.media = ["файл filter.md"]
+    m_md.attachments = [{"kind": "document", "label": "файл filter.md", "name": "filter.md", "ref": "DOC_MD", "mime": "text/markdown"}]
+    llm.queue.append({"decision": "reply", "messages": [{"text": "почитала заметку про фильтр"}]})
+    await mind.on_incoming(m_md)
+    await settle(mind, clock)
+    md_msg = store.val("SELECT content FROM messages WHERE conv_id=? AND role='user' ORDER BY id DESC LIMIT 1", cid)
+
+    m_pdf = msg("telegram", "111", "111", "")
+    m_pdf.media = ["файл probe.pdf"]
+    m_pdf.attachments = [{"kind": "document", "label": "файл probe.pdf", "name": "probe.pdf", "ref": "DOC_PDF", "mime": "application/pdf"}]
+    llm.queue.append({"decision": "reply", "messages": [{"text": "ух ты, инструкция к осциллографу"}]})
+    await mind.on_incoming(m_pdf)
+    await settle(mind, clock)
+    pdf_msg = store.val("SELECT content FROM messages WHERE conv_id=? AND role='user' ORDER BY id DESC LIMIT 1", cid)
+    check(
+        "[файл filter.md:" in md_msg and "Баттерворта" in md_msg
+        and "[файл probe.pdf:" in pdf_msg and "Oscilloscope" in pdf_msg
+        and store.val("SELECT COUNT(*) FROM ingested_docs WHERE instance_id=? AND source_ref='filter.md'", iid) == 1
+        and store.val("SELECT COUNT(*) FROM ingested_docs WHERE instance_id=? AND source_ref='probe.pdf'", iid) == 1,
+        "Senses.py извлёк текст из .md и .pdf в [файл <name>: ...], а Mind.sense() авто-усвоил их в ingested_docs",
+    )
+
+    # 4) Новые глубокие админ-команды: /research, /ingest, /calendar, /style, /vault, /tools, /bus
+    tmp_vault = Path(tempfile.mkdtemp(prefix="pur_test_vault_"))
+    old_vdir = mind.cognition.vault.vault_dir
+    mind.cognition.vault.vault_dir = tmp_vault
+    try:
+        deep_cmds = (
+            "/research Ламповый усилитель",
+            "/ingest Конспект по конденсаторам: керамика фильтрует ВЧ, электролиты держат питание.",
+            "/calendar add 15.11 День первого запуска",
+            "/calendar",
+            "/style calibrate",
+            "/style",
+            "/style rollback",
+            "/vault export",
+            "/vault sync",
+            "/tools",
+            "/tools off rss_fetch",
+            "/tools on rss_fetch",
+            "/bus",
+        )
+        for cmd_txt in deep_cmds:
+            await mind.on_incoming(msg("telegram", "111", "111", cmd_txt))
+            await settle(mind, clock, 1)
+        deep_outs = [t for _, t, _ in tg.sent[-len(deep_cmds):]]
+        check(
+            "Исследование" in deep_outs[0] and "Ламповый усилитель" in deep_outs[0]
+            and "Усвоено" in deep_outs[1]
+            and "Добавлено" in deep_outs[2]
+            and "День первого запуска" in deep_outs[3]
+            and "Калибровка стиля" in deep_outs[4]
+            and "Стиль общения" in deep_outs[5]
+            and "Откат стиля" in deep_outs[6]
+            and "Vault export" in deep_outs[7]
+            and "Vault sync" in deep_outs[8]
+            and "Инструменты" in deep_outs[9] and "calc" in deep_outs[9]
+            and "rss_fetch: выкл" in deep_outs[10]
+            and "rss_fetch: вкл" in deep_outs[11]
+            and "Шина событий" in deep_outs[12],
+            "все глубокие админ-команды (/research, /ingest, /calendar, /style, /vault, /tools, /bus) работают",
+        )
+    finally:
+        mind.cognition.vault.vault_dir = old_vdir
+        shutil.rmtree(tmp_vault, ignore_errors=True)
 
     # 15. Audit: когнитивные проверки и инварианты обучения + расширенной когниции
     from pur.audit import Audit
@@ -713,6 +982,10 @@ async def main():
                   iid, "study", "review", "Повторяла конспекты во сне", 0.58, 2, (slp[0] + slp[1]) / 2)
         store.run("INSERT INTO thoughts(instance_id, kind, trigger, text, salience, shared, ts) VALUES(?,?,?,?,?,?,?)",
                   iid, "creative", "tick", "Писала этюд посреди сна", 0.55, 2, (slp[0] + slp[1]) / 2)
+        store.run(
+            "INSERT INTO research_sessions(instance_id, topic, status, hops, created, updated) VALUES(?,?,?,?,?,?)",
+            iid, "Исследование посреди ночного сна", "done", 1, (slp[0] + slp[1]) / 2, (slp[0] + slp[1]) / 2,
+        )
     for k in range(5):
         store.run("INSERT INTO thoughts(instance_id, kind, trigger, text, salience, shared, ts) VALUES(?,?,?,?,?,?,?)",
                   iid, "bg", "tick", "Одинаковая навязчивая мысль про старый паяльник на столе", 0.5, 2, now_a - 300 + k * 20)
@@ -746,16 +1019,27 @@ async def main():
         "INSERT INTO diagnostics_log(instance_id, day, budget_scale, ts) VALUES(?,?,?,?)",
         iid, "2026-11-01", 0.05, now_a,
     )
+    store.run(
+        "INSERT INTO style_calibration(instance_id, version, params, metrics, changelog, active, created) VALUES(?,?,?,?,?,?,?)",
+        iid, 99, json.dumps({"verbosity": 2.5, "curiosity_rate": 3.0}), "{}", "битая калибровка", 0, now_a,
+    )
+    store.run(
+        "INSERT INTO prospective_items(instance_id, kind, title, norm_title, schedule, confidence, status, created, updated) "
+        "VALUES(?,?,?,?,?,?,?,?,?)",
+        iid, "rhythm", "Битый ритм", "битый ритм", "{}", 1.8, "active", now_a, now_a,
+    )
     rep_a = Audit(mind).run(iid, since=now_a - 3 * 86400, until=now_a)
     a_rules = {f["rule"] for f in rep_a["findings"]}
     edu_errs = [f for f in rep_a["findings"] if f["rule"] == "обучение" and f["level"] == "ошибка"]
     adv_errs = [f for f in rep_a["findings"] if f["rule"] == "аффект и верификация" and f["level"] == "ошибка"]
-    check((not slp or ("мысли во сне" in a_rules and "учёба во сне" in a_rules and "творчество во сне" in a_rules))
+    deep_errs = [f for f in rep_a["findings"] if f["rule"] == "калибровка и ритмы" and f["level"] == "ошибка"]
+    check((not slp or ("мысли во сне" in a_rules and "учёба во сне" in a_rules and "творчество во сне" in a_rules and "исследование во сне" in a_rules))
           and "перегрев мыслей" in a_rules
           and "зависшая цель" in a_rules and "убеждения" in a_rules
           and len(edu_errs) >= 3
-          and len(adv_errs) >= 4,
-          f"Audit поймал все когнитивные, учебные и расширенные инварианты: {sorted(a_rules)} (обучение={len(edu_errs)}, аффект/вериф={len(adv_errs)})")
+          and len(adv_errs) >= 4
+          and len(deep_errs) >= 3,
+          f"Audit поймал все когнитивные, учебные, расширенные и глубокие инварианты: {sorted(a_rules)} (обучение={len(edu_errs)}, аффект/вериф={len(adv_errs)}, калибр/ритмы={len(deep_errs)})")
 
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)

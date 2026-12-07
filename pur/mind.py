@@ -335,17 +335,35 @@ class Mind:
         """Рассмотреть/послушать вложения и заменить пометки в переписке на то, что она поняла."""
         plat = self.platforms.get(m.platform)
         for att in m.attachments:
+            doc_info = None
             if self.senses and plat:
                 desc = await self.senses.perceive(plat, att)
                 secs = self.senses.listen_time(att)
                 if secs:
                     self.listen_for[cid] = max(self.listen_for.get(cid, 0), secs)
+                if callable(getattr(self.senses, "pop_extracted_doc", None)):
+                    doc_info = self.senses.pop_extracted_doc(att)
             else:
                 desc = f"{att['label']} — ты не можешь это рассмотреть или послушать"
             row = self.store.one("SELECT content FROM messages WHERE id=?", mid)
             if row and f"[{att['label']}]" in row["content"]:
                 self.store.run("UPDATE messages SET content=? WHERE id=?",
                                row["content"].replace(f"[{att['label']}]", f"[{desc}]", 1), mid)
+            if (
+                doc_info
+                and self.cognition
+                and getattr(self.cognition, "ingestion", None)
+                and is_agi_enabled(self.store, "agi.ingestion")
+            ):
+                conv = self.ident.conv(cid)
+                self.spawn(
+                    self._run_ingest_bytes(
+                        conv["instance_id"],
+                        doc_info["data"],
+                        doc_info["name"],
+                        now=self.now(),
+                    )
+                )
 
     async def wait_senses(self, cid, timeout=150):
         tasks = [t for t in self.sensing.get(cid, set()) if not t.done()]
@@ -675,7 +693,7 @@ class Mind:
         tag, _, max_parts, hint = random.choices(prompts.STYLES, weights=weights)[0]
         return tag, max_parts, hint
 
-    async def think(self, cid, history, situation=None, style=None):
+    async def think(self, cid, history, situation=None, style=None, is_followup=False):
         self.world.refresh()
         conv = self.ident.conv(cid)
         bond = self.bond(conv)
@@ -692,7 +710,63 @@ class Mind:
             except Exception:
                 log.exception("embed_query не удался")
                 q_vec = None
-        msgs = [{"role": "system", "content": self.system_prompt(conv, history, situation, hint, q_vec=q_vec)}]
+        s2_block = ""
+        if (
+            self.cognition
+            and getattr(self.cognition, "deliberation", None)
+            and not is_followup
+            and tag != "urgent"
+            and is_agi_enabled(self.store, "agi.system2")
+        ):
+            try:
+                now_s2 = self.now()
+                rctx = self._cognition_route_inputs(conv, history, situation, now_s2)
+                delib = self.cognition.deliberation
+                ep_conflicts = []
+                ep_eng = getattr(self.cognition, "epistemic", None)
+                if ep_eng is not None and rctx["route_text"] and len(rctx["route_text"]) >= 10 and is_agi_enabled(self.store, "agi.epistemic"):
+                    try:
+                        ep_conflicts = ep_eng.detect_conflicts(conv["instance_id"], rctx["route_text"], limit=2)
+                    except Exception:
+                        ep_conflicts = []
+                has_conf = bool(rctx["has_conflict"] or ep_conflicts)
+                s2_query = rctx["route_text"] or self.recent_query(history)
+                if delib.should_deliberate(
+                    s2_query,
+                    mode=rctx["mode"],
+                    tom=rctx["tom_model"],
+                    tom_mood=rctx["route_tom_mood"],
+                    conflicts=ep_conflicts,
+                    has_conflict=has_conf,
+                    is_group=rctx["is_group"],
+                    mood_v=rctx["mood_v"],
+                ):
+                    bel_store = getattr(self.cognition, "beliefs", None)
+                    bel_top = bel_store.top_for(conv["instance_id"], limit=5) if bel_store is not None else []
+                    aff_hint = ""
+                    if rctx["triggered_affect"]:
+                        aff_hint = "; ".join(
+                            f"{m.get('label', '')} (v={float(m.get('valence') or 0.0):+.2f})"
+                            for m in rctx["triggered_affect"][:3]
+                            if isinstance(m, dict)
+                        )
+                    s2_res = await delib.deliberate(
+                        conv["instance_id"],
+                        self,
+                        situation=situation or "",
+                        user_text=s2_query,
+                        tom=rctx["tom_model"],
+                        beliefs=bel_top,
+                        conflicts=ep_conflicts,
+                        affect=aff_hint,
+                        now=now_s2,
+                    )
+                    if s2_res:
+                        s2_block = delib.render_prompt(s2_res, max_chars=320)
+            except Exception:
+                log.exception("System 2 deliberation: ошибка обдумывания")
+                s2_block = ""
+        msgs = [{"role": "system", "content": self.system_prompt(conv, history, situation, hint, q_vec=q_vec, s2_block=s2_block)}]
         # метки [м1]… у последних сообщений собеседника — чтобы можно было ответить на конкретное
         marked = [m for m in history if m["role"] == "user" and m["ext_id"]][-8:]
         refs, labels = {}, {}
@@ -975,7 +1049,95 @@ class Mind:
                     f"- [{self.clock.local(e['ts']):%d.%m}] {e['text']}" for e in sorted(evs, key=lambda e: e["ts"])))
         return out
 
-    def system_prompt(self, conv, history, situation, hint, q_vec=None):
+    def _cognition_route_inputs(self, conv, history, situation, now):
+        """Собрать входные сигналы маршрутизации (режим, ToM, конфликт, игра, настроение)."""
+        cid, iid = conv["id"], conv["instance_id"]
+        is_group = conv["kind"] == "group"
+        if is_group:
+            last_u = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+            route_text = (last_u or situation or "")[-500:]
+        else:
+            tail_u = []
+            for m in reversed(history):
+                if m["role"] != "user":
+                    break
+                tail_u.append(m["content"])
+                if len(tail_u) >= 3:
+                    break
+            if tail_u:
+                route_text = "\n".join(reversed(tail_u))[-500:]
+            else:
+                last_u = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+                route_text = (last_u or situation or "")[-500:]
+
+        tom_eng = getattr(self.cognition, "tom", None) if self.cognition else None
+        tom_model = None
+        route_tom_mood = "neutral"
+        if (
+            not is_group
+            and conv.get("user_id")
+            and tom_eng is not None
+            and is_agi_enabled(self.store, "agi.tom")
+        ):
+            try:
+                tom_model = tom_eng.get(iid, conv["user_id"], now=now)
+                if isinstance(tom_model, dict) and float(tom_model.get("mood_confidence") or 0.0) >= 0.35:
+                    route_tom_mood = str(tom_model.get("inferred_mood") or "neutral")
+            except Exception:
+                tom_model = None
+
+        mc_plat = self.platforms.get("minecraft")
+        active_game = ""
+        if self.chess and self.chess.ready and self.chess.status_text(cid):
+            active_game = "chess"
+        elif mc_plat and getattr(mc_plat, "in_world", False):
+            active_game = "minecraft"
+        elif self.tricky and self.tricky.online:
+            active_game = "tricky"
+
+        triggered_affect = self._last_affect.get(cid)
+        has_conflict = bool(
+            triggered_affect
+            and any(float(m.get("valence") or 0.0) <= -0.45 for m in triggered_affect if isinstance(m, dict))
+        )
+
+        mood_v = 0.0
+        if self.sim:
+            try:
+                mood_v = float((self.sim.get(iid).get("mood") or {}).get("v", 0.0))
+            except Exception:
+                mood_v = 0.0
+
+        router = getattr(self.cognition, "router", None) if self.cognition else None
+        if router is not None and callable(getattr(router, "classify", None)) and callable(getattr(router, "assemble", None)):
+            mode = router.classify(
+                route_text,
+                is_group=is_group,
+                tom_mood=route_tom_mood,
+                active_game=active_game,
+                has_conflict=has_conflict,
+            )
+            alloc = router.allocate(mode) if callable(getattr(router, "allocate", None)) else {}
+        else:
+            mode = "group" if is_group else "technical"
+            alloc = {}
+
+        return {
+            "is_group": is_group,
+            "route_text": route_text,
+            "tom_eng": tom_eng,
+            "tom_model": tom_model,
+            "route_tom_mood": route_tom_mood,
+            "active_game": active_game,
+            "triggered_affect": triggered_affect,
+            "has_conflict": has_conflict,
+            "mood_v": mood_v,
+            "router": router,
+            "mode": mode,
+            "alloc": alloc,
+        }
+
+    def system_prompt(self, conv, history, situation, hint, q_vec=None, s2_block=""):
         cid, iid = conv["id"], conv["instance_id"]
         st = self.conv_state(cid)
         bond = self.bond(conv)
@@ -1056,69 +1218,17 @@ class Mind:
         self.shown_thoughts[cid] = []
         if self.cognition:
             now = self.now()
-            is_group = conv["kind"] == "group"
-
-            # Текст для классификации режима DynamicContextRouter — последний ход собеседника (или situation).
-            if is_group:
-                last_u = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
-                route_text = (last_u or situation or "")[-500:]
-            else:
-                tail_u = []
-                for m in reversed(history):
-                    if m["role"] != "user":
-                        break
-                    tail_u.append(m["content"])
-                    if len(tail_u) >= 3:
-                        break
-                if tail_u:
-                    route_text = "\n".join(reversed(tail_u))[-500:]
-                else:
-                    last_u = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
-                    route_text = (last_u or situation or "")[-500:]
-
-            tom_eng = getattr(self.cognition, "tom", None)
-            tom_model = None
-            route_tom_mood = "neutral"
-            if (
-                not is_group
-                and conv.get("user_id")
-                and tom_eng is not None
-                and is_agi_enabled(self.store, "agi.tom")
-            ):
-                try:
-                    tom_model = tom_eng.get(iid, conv["user_id"], now=now)
-                    if isinstance(tom_model, dict) and float(tom_model.get("mood_confidence") or 0.0) >= 0.35:
-                        route_tom_mood = str(tom_model.get("inferred_mood") or "neutral")
-                except Exception:
-                    tom_model = None
-
-            active_game = ""
-            if self.chess and self.chess.ready and self.chess.status_text(cid):
-                active_game = "chess"
-            elif mc_plat and getattr(mc_plat, "in_world", False):
-                active_game = "minecraft"
-            elif self.tricky and self.tricky.online:
-                active_game = "tricky"
-
-            triggered_affect = self._last_affect.get(cid)
-            has_conflict = bool(
-                triggered_affect
-                and any(float(m.get("valence") or 0.0) <= -0.45 for m in triggered_affect if isinstance(m, dict))
-            )
-
-            router = getattr(self.cognition, "router", None)
-            if router is not None and callable(getattr(router, "classify", None)) and callable(getattr(router, "assemble", None)):
-                mode = router.classify(
-                    route_text,
-                    is_group=is_group,
-                    tom_mood=route_tom_mood,
-                    active_game=active_game,
-                    has_conflict=has_conflict,
-                )
-                alloc = router.allocate(mode) if callable(getattr(router, "allocate", None)) else {}
-            else:
-                mode = "group" if is_group else "technical"
-                alloc = {}
+            rctx = self._cognition_route_inputs(conv, history, situation, now)
+            is_group = rctx["is_group"]
+            route_text = rctx["route_text"]
+            tom_eng = rctx["tom_eng"]
+            tom_model = rctx["tom_model"]
+            active_game = rctx["active_game"]
+            triggered_affect = rctx["triggered_affect"]
+            mood_v = rctx["mood_v"]
+            router = rctx["router"]
+            mode = rctx["mode"]
+            alloc = rctx["alloc"]
 
             def _budget(key, default_cap):
                 if router is None or key not in alloc:
@@ -1293,12 +1403,6 @@ class Mind:
             cf_cap = _budget("counterfactual", 240)
             if cf_eng is not None and cf_cap > 0 and is_agi_enabled(self.store, "agi.counterfactual"):
                 try:
-                    mood_v = 0.0
-                    if self.sim:
-                        try:
-                            mood_v = float((self.sim.get(iid).get("mood") or {}).get("v", 0.0))
-                        except Exception:
-                            mood_v = 0.0
                     cf_dom = "mc" if active_game == "minecraft" else "dialogue"
                     if cf_eng.should_simulate(iid, route_text, tom=tom_model, mood_v=mood_v, domain=cf_dom):
                         cf_res = cf_eng.simulate_options(iid, route_text, domain=cf_dom, tom=tom_model)
@@ -1319,6 +1423,36 @@ class Mind:
                 except Exception:
                     log.exception("ошибка рендера SkillLibrary для промпта")
 
+            # 13. ProspectiveMemory (приближающиеся годовщины и активные ритмы)
+            prosp_eng = getattr(self.cognition, "prospective", None)
+            if prosp_eng is not None and is_agi_enabled(self.store, "agi.prospective"):
+                try:
+                    prosp_block = prosp_eng.render_prompt(iid, now=now, max_chars=200)
+                    if prosp_block:
+                        blocks["prospective"] = prosp_block
+                except Exception:
+                    log.exception("ошибка рендера ProspectiveMemory для промпта")
+
+            # 14. StyleCalibrator (активная калибровка стиля)
+            cal_eng = getattr(self.cognition, "calibration", None)
+            if cal_eng is not None and is_agi_enabled(self.store, "agi.calibration"):
+                try:
+                    cal_block = cal_eng.render_prompt(iid, max_chars=200)
+                    if cal_block:
+                        blocks["calibration"] = cal_block
+                except Exception:
+                    log.exception("ошибка рендера StyleCalibrator для промпта")
+
+            # 15. ToolRegistry (компактный список доступных инструментов)
+            tools_eng = getattr(self.cognition, "tools", None)
+            if tools_eng is not None and is_agi_enabled(self.store, "agi.tools"):
+                try:
+                    tools_block = tools_eng.describe_for_prompt(iid, max_chars=200)
+                    if tools_block:
+                        blocks["tools"] = tools_block
+                except Exception:
+                    log.exception("ошибка рендера ToolRegistry для промпта")
+
             # Сборка блоков через DynamicContextRouter (#11)
             if router is not None and callable(getattr(router, "assemble", None)):
                 try:
@@ -1331,9 +1465,13 @@ class Mind:
                 combined_cog = "\n\n".join(v for v in blocks.values() if v)
                 route_meta = {"mode": "fallback", "chars": len(combined_cog), "total_cap": 0, "included": list(blocks.keys())}
 
+            if s2_block:
+                route_meta["system2"] = True
             self.last_route[cid] = route_meta
             if combined_cog:
                 parts.append(combined_cog)
+            if s2_block:
+                parts.append(s2_block)
 
             included_set = set(route_meta.get("included") or ())
             if "workspace" in included_set and ws_cand_tids:
@@ -1538,20 +1676,49 @@ class Mind:
                 gaps = a.get("gaps") if a.get("gaps") is not None else a.get("gap")
                 if topic:
                     try:
+                        now_l = self.now()
+                        bus = getattr(self.cognition, "event_bus", None)
                         if correction:
                             if gaps or domain.lower() != "general":
                                 self.cognition.learning.learn_concept(
-                                    iid, topic, summary="", domain=domain, gaps=gaps, source="chat", now=self.now(),
+                                    iid, topic, summary="", domain=domain, gaps=gaps, source="chat", now=now_l,
                                 )
                             cid_c = self.cognition.learning.record_correction(
-                                iid, topic, misconception=misconception, correction=correction, now=self.now(),
+                                iid, topic, misconception=misconception, correction=correction, now=now_l,
                             )
                             log.info("поправка знания #%s: %s", cid_c, topic)
+                            if bus is not None and cid_c:
+                                bus.emit(
+                                    iid,
+                                    "concept_corrected",
+                                    {
+                                        "concept_id": cid_c,
+                                        "topic": topic,
+                                        "domain": domain,
+                                        "misconception": misconception,
+                                        "correction": correction,
+                                    },
+                                    source="mind.act",
+                                    now=now_l,
+                                )
                         else:
                             cid_c = self.cognition.learning.learn_concept(
-                                iid, topic, summary=summary, domain=domain, gaps=gaps, source="chat", now=self.now(),
+                                iid, topic, summary=summary, domain=domain, gaps=gaps, source="chat", now=now_l,
                             )
                             log.info("усвоено понятие #%s: %s", cid_c, topic)
+                            if bus is not None and cid_c:
+                                bus.emit(
+                                    iid,
+                                    "concept_learned",
+                                    {
+                                        "concept_id": cid_c,
+                                        "topic": topic,
+                                        "domain": domain,
+                                        "summary": summary[:200],
+                                    },
+                                    source="mind.act",
+                                    now=now_l,
+                                )
                     except Exception:
                         log.exception("действие learn не выполнилось")
             elif (
@@ -1633,6 +1800,38 @@ class Mind:
                         log.info("запущен шаг творческого проекта (id=%s)", pid)
                 except Exception:
                     log.exception("действие creative не выполнилось")
+            elif (
+                kind == "research"
+                and self.cognition
+                and getattr(self.cognition, "research", None)
+                and is_agi_enabled(self.store, "agi.deep_research")
+                and not self.asleep(iid)
+            ):
+                topic = str(a.get("topic") or a.get("query") or text).strip()[:200]
+                if topic:
+                    self.spawn(self._run_research_action(iid, topic, now=self.now()))
+                    log.info("запущено глубокое исследование: %s", topic[:80])
+            elif (
+                kind == "ingest"
+                and self.cognition
+                and getattr(self.cognition, "ingestion", None)
+                and is_agi_enabled(self.store, "agi.ingestion")
+            ):
+                url = str(a.get("url") or text).strip()[:1000]
+                if url:
+                    self.spawn(self._run_ingest_url_action(iid, url, now=self.now()))
+                    log.info("запущено усвоение URL: %s", url[:100])
+            elif (
+                kind == "tool"
+                and self.cognition
+                and getattr(self.cognition, "tools", None)
+                and is_agi_enabled(self.store, "agi.tools")
+            ):
+                t_name = str(a.get("name") or a.get("tool") or "").strip().lower()
+                t_args = a.get("args") if isinstance(a.get("args"), dict) else {}
+                if t_name:
+                    self.spawn(self._run_tool_action(iid, t_name, t_args, now=self.now()))
+                    log.info("запущен инструмент: %s", t_name)
             elif kind == "tricky" and self.tricky and self.tricky.online:
                 self.spawn(self.tricky.exec_action(a))
         if rep.reaction and rep.decision in ("reply", "react") and react_to:
@@ -1685,7 +1884,7 @@ class Mind:
             await self.pause(wait, wait)
         situation = (prompts.SEARCH_DONE.format(query=query, results=results) if results
                      else prompts.SEARCH_EMPTY.format(query=query))
-        rep = await self.think(cid, self.recent(cid), situation)
+        rep = await self.think(cid, self.recent(cid), situation, is_followup=True)
         if rep:
             rep.actions = [a for a in rep.actions if a.get("type") != "search"]
             await self.act(cid, rep)
@@ -1715,7 +1914,7 @@ class Mind:
         else:
             result_str = f"ошибка расчёта: {res.get('error') or 'не удалось выполнить'}"
         situation = prompts.SANDBOX_DONE.format(code=code[:240], result=result_str[:400])
-        rep = await self.think(cid, self.recent(cid), situation)
+        rep = await self.think(cid, self.recent(cid), situation, is_followup=True)
         if rep:
             rep.actions = [a for a in rep.actions if str(a.get("type", "")).lower() != "calc"]
             return await self.act(cid, rep)
@@ -1739,9 +1938,99 @@ class Mind:
             cr = getattr(self.cognition, "creative", None) if self.cognition else None
             if cr is None:
                 return None
-            return await cr.advance_project(iid, self, now=now, project_id=pid, force=True)
+            res = await cr.advance_project(iid, self, now=now, project_id=pid, force=True)
+            if res and res.get("finished"):
+                bus = getattr(self.cognition, "event_bus", None)
+                if bus is not None:
+                    try:
+                        bus.emit(
+                            iid,
+                            "creative_done",
+                            {
+                                "project_id": res.get("id"),
+                                "title": res.get("title") or "",
+                                "kind": res.get("kind") or "note",
+                                "inspiration": res.get("inspiration") or "",
+                            },
+                            source="creative",
+                            now=now if now is not None else self.now(),
+                        )
+                    except Exception:
+                        log.debug("не удалось отправить событие creative_done", exc_info=True)
+            return res
         except Exception:
             log.exception("творческий шаг из диалога не удался")
+            return None
+
+    async def _run_research_action(self, iid, topic, now=None):
+        try:
+            dr = getattr(self.cognition, "research", None) if self.cognition else None
+            if dr is None or self.asleep(iid):
+                return None
+            res = await dr.investigate(iid, self, topic, now=now)
+            if res:
+                log.info("исследование #%s завершено: «%s» (шагов %d, понятий %d)",
+                         res.get("id"), topic[:60], int(res.get("hops") or 0), len(res.get("concepts_created") or []))
+            return res
+        except Exception:
+            log.exception("исследование из диалога не удалось")
+            return None
+
+    async def _run_ingest_url_action(self, iid, url, now=None):
+        try:
+            ing = getattr(self.cognition, "ingestion", None) if self.cognition else None
+            if ing is None:
+                return None
+            res = await ing.ingest_url(iid, url, mind=self, now=now)
+            log.info("усвоение URL #%s: ok=%s (%s)", iid, res.get("ok"), (res.get("title") or res.get("error") or "")[:80])
+            return res
+        except Exception:
+            log.exception("усвоение URL из диалога не удалось")
+            return None
+
+    async def _run_ingest_bytes(self, iid, data, filename, now=None):
+        try:
+            ing = getattr(self.cognition, "ingestion", None) if self.cognition else None
+            if ing is None:
+                return None
+            res = await ing.ingest_bytes(iid, data, filename, mind=self, now=now)
+            log.info("авто-усвоение файла «%s»: ok=%s (понятий %d)",
+                     filename[:60], res.get("ok"), len(res.get("concepts_extracted") or []))
+            return res
+        except Exception:
+            log.exception("авто-усвоение файла «%s» не удалось", filename[:60])
+            return None
+
+    async def _run_tool_action(self, iid, tool_name, args, now=None):
+        try:
+            tools = getattr(self.cognition, "tools", None) if self.cognition else None
+            if tools is None:
+                return None
+            t = now if now is not None else self.now()
+            res = await tools.execute(iid, tool_name, args, mind=self, now=t)
+            ws = getattr(self.cognition, "workspace", None)
+            if res.get("ok") and ws is not None:
+                payload = res.get("result")
+                if isinstance(payload, dict):
+                    val_s = str(
+                        payload.get("result")
+                        or payload.get("summary")
+                        or payload.get("title")
+                        or payload.get("feed_title")
+                        or payload
+                    )
+                else:
+                    val_s = str(payload or "")
+                note = f"инструмент {tool_name}: {' '.join(val_s.split())[:140]}"
+                try:
+                    ws.put(iid, "curiosity", f"tool:{tool_name}", note[:190], salience=0.60, ttl_sec=6 * 3600, now=t)
+                except Exception:
+                    log.debug("не удалось записать итог инструмента в GlobalWorkspace", exc_info=True)
+            log.info("инструмент %s: ok=%s%s", tool_name, res.get("ok"),
+                     f" ({res.get('error')})" if res.get("error") else "")
+            return res
+        except Exception:
+            log.exception("инструмент %s из диалога упал", tool_name)
             return None
 
     # ---------- доставка ----------
