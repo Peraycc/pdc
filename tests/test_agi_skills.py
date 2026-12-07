@@ -635,6 +635,14 @@ async def main() -> bool:
         "LearningEngine.delete каскадно удаляет concept_links и обнуляет hypotheses.concept_id",
     )
 
+    # Дедупликация опечаток удвоенных согласных (эффект допплера + Эффект Доплера -> 1 запись)
+    cd1 = learning.learn_concept(iid, "эффект допплера", summary="Изменение частоты волн при движении", domain="general", now=t_rev + 210)
+    cd2 = learning.learn_concept(iid, "Эффект Доплера", summary="То же и со светом", domain="science", now=t_rev + 211)
+    check(
+        cd1 == cd2 and store.val("SELECT COUNT(*) FROM concepts WHERE instance_id=? AND norm_name LIKE '%доп%лер%'", iid) == 1,
+        f"LearningEngine.learn_concept сливает опечатки удвоенных букв (cd1={cd1}, cd2={cd2})",
+    )
+
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)
 

@@ -15,6 +15,7 @@ import re
 from dataclasses import dataclass, field
 
 from . import config, prompts
+from .clock import FakeClock
 from .cognition.contracts import is_agi_enabled
 from .humanize import add_glitch, add_typo, humanize
 from .repeats import Repeats
@@ -373,12 +374,16 @@ class Mind:
 
     async def _wait_then_reply(self, cid):
         try:
-            conv = self.ident.conv(cid)
-            k = self.char.tempo(self.bond(conv))["reply_speed"]
-            if self.active(cid):
-                await self.pause(1.0 * k, 2.2 * k)
+            if self.fast:
+                if not isinstance(self.clock, FakeClock):
+                    await asyncio.sleep(1.5)
             else:
-                await self.pause(2.5 * k, 5 * k)
+                conv = self.ident.conv(cid)
+                k = self.char.tempo(self.bond(conv))["reply_speed"]
+                if self.active(cid):
+                    await self.pause(1.0 * k, 2.2 * k)
+                else:
+                    await self.pause(2.5 * k, 5 * k)
         except asyncio.CancelledError:
             return
         if self.waiters.get(cid) is asyncio.current_task():
@@ -764,6 +769,7 @@ class Mind:
                     )
                     if s2_res:
                         s2_block = delib.render_prompt(s2_res, max_chars=320)
+                        log.info("System 2 разбор #%s: %s", conv["instance_id"], str(s2_res.get("synthesis") or "")[:140])
             except Exception:
                 log.exception("System 2 deliberation: ошибка обдумывания")
                 s2_block = ""
@@ -791,7 +797,7 @@ class Mind:
             elif m["role"] == "user" and m["id"] > st_answered and waited > 20 * 60:  # ждало её — видно, когда пришло
                 content = f"(пришло в {hm}{f', через {human_gap(gap)} после прошлого' if gap > 10 * 60 else ''}) {content}"
             elif m["role"] == "user" and gap > 10 * 60:
-                content = f"(через {human_gap(gap)}) {content}"
+                content = f"(через {human_gap(gap)}, {hm}) {content}"
             if m["role"] == "user":
                 away = self.away_note(conv["instance_id"], m["ts"])
                 if away:
@@ -808,18 +814,30 @@ class Mind:
             else:
                 msgs.append({"role": role, "content": content})
         if msgs[-1]["role"] != "user":
-            msgs.append({"role": "user", "content": "(служебно: собеседник пока молчит — действуй по блоку «СЕЙЧАС»)"
-                         if situation else "(собеседник открыл чат)"})
+            has_unanswered = any(m["role"] == "user" and m["id"] > st_answered for m in history)
+            if situation:
+                tail_note = "(служебно: собеседник пока молчит — действуй по блоку «СЕЙЧАС»)"
+            elif has_unanswered:
+                tail_note = "(служебно: выше в истории есть неотвеченное сообщение собеседника — ответь на него, паузы не было)"
+            else:
+                tail_note = "(собеседник открыл чат)"
+            msgs.append({"role": "user", "content": tail_note})
+        call_msgs = msgs
+        if any(m["role"] == "assistant" for m in msgs):
+            call_msgs = msgs[:-1] + [dict(msgs[-1], content=msgs[-1]["content"] + "\n" + prompts.JSON_TAIL)]
         try:
-            raw = await self.llm.chat("chat", msgs, max_tokens=1100, json_mode=True)
+            raw = await self.llm.chat("chat", call_msgs, max_tokens=1100, json_mode=True)
         except Exception as e:
             log.warning("модель не ответила: %s", str(e)[:300])
             return None
         if parse_json(raw) is None:  # не JSON или сломанный — просим ещё раз, один раз
             log.warning("модель ответила не JSON — прошу ещё раз: %r", (raw or "")[:150])
             try:
-                raw2 = await self.llm.chat("chat", msgs + [{"role": "assistant", "content": (raw or "")[:2000]},
-                                                          {"role": "user", "content": prompts.JSON_AGAIN}], max_tokens=1100, json_mode=True)
+                retry_msgs = msgs[:-1] + [dict(
+                    msgs[-1],
+                    content=msgs[-1]["content"] + "\n\n" + prompts.JSON_REFORMAT.format(draft=(raw or "")[:1500]),
+                )]
+                raw2 = await self.llm.chat("chat", retry_msgs, max_tokens=1100, json_mode=True)
                 if parse_json(raw2) is not None:
                     raw = raw2
             except Exception as e:
@@ -1436,7 +1454,7 @@ class Mind:
             prosp_eng = getattr(self.cognition, "prospective", None)
             if prosp_eng is not None and is_agi_enabled(self.store, "agi.prospective"):
                 try:
-                    prosp_block = prosp_eng.render_prompt(iid, now=now, max_chars=200)
+                    prosp_block = prosp_eng.render_prompt(iid, now=now, max_chars=260)
                     if prosp_block:
                         blocks["prospective"] = prosp_block
                 except Exception:
@@ -1987,6 +2005,24 @@ class Mind:
             res = await ep.fact_check(iid, claim, search=self.search, llm=self.llm, now=now)
             log.info("фактчекинг #%s: «%s» → %s (%.2f)", iid, claim[:60],
                      (res or {}).get("status"), float((res or {}).get("reliability") or 0.0))
+            bus = getattr(self.cognition, "event_bus", None) if self.cognition else None
+            if res and bus is not None:
+                try:
+                    bus.emit(
+                        iid,
+                        "fact_checked",
+                        {
+                            "claim_id": res.get("id"),
+                            "claim": str(res.get("claim") or "")[:200],
+                            "status": res.get("status"),
+                            "reliability": res.get("reliability"),
+                            "evidence": str(res.get("evidence") or "")[:200],
+                        },
+                        source="epistemic",
+                        now=now,
+                    )
+                except Exception:
+                    log.debug("fact_checked emit failed", exc_info=True)
             return res
         except Exception:
             log.exception("фактчекинг не удался")

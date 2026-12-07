@@ -80,6 +80,10 @@ def _norm_name(name: str | None) -> str:
     return " ".join(str(name or "").strip().lower().split())[:120]
 
 
+def _fuzzy_key(s: str | None) -> str:
+    return re.sub(r"([а-яa-z])\1+", r"\1", _norm_name(s))
+
+
 def _clean_text(text: str | None, limit: int = 800) -> str:
     return " ".join(str(text or "").split()).strip()[:limit]
 
@@ -304,7 +308,18 @@ class LearningEngine:
             "SELECT id FROM concepts WHERE instance_id=? AND norm_name=?",
             iid, nn,
         )
-        return int(rid) if rid else None
+        if rid:
+            return int(rid)
+        fk = _fuzzy_key(s)
+        if len(fk) >= 5:
+            rows = self.store.all(
+                "SELECT id, norm_name FROM concepts WHERE instance_id=? ORDER BY id ASC LIMIT 500",
+                iid,
+            )
+            for row in rows:
+                if _fuzzy_key(row.get("norm_name")) == fk:
+                    return int(row["id"])
+        return None
 
     def learn_concept(
         self,
@@ -332,6 +347,16 @@ class LearningEngine:
             "SELECT * FROM concepts WHERE instance_id=? AND norm_name=?",
             iid, nn,
         )
+        if existing is None:
+            fk = _fuzzy_key(clean_name)
+            if len(fk) >= 5:
+                for cand in self.store.all(
+                    "SELECT * FROM concepts WHERE instance_id=? ORDER BY id ASC LIMIT 500",
+                    iid,
+                ):
+                    if _fuzzy_key(cand.get("norm_name")) == fk:
+                        existing = cand
+                        break
         if existing is None:
             mastery = 0.25 if clean_sum else 0.20
             ease = 2.5
@@ -416,6 +441,16 @@ class LearningEngine:
             "SELECT * FROM concepts WHERE instance_id=? AND norm_name=?",
             iid, nn,
         )
+        if existing is None:
+            fk = _fuzzy_key(clean_name)
+            if len(fk) >= 5:
+                for cand in self.store.all(
+                    "SELECT * FROM concepts WHERE instance_id=? ORDER BY id ASC LIMIT 500",
+                    iid,
+                ):
+                    if _fuzzy_key(cand.get("norm_name")) == fk:
+                        existing = cand
+                        break
         if existing is None:
             cid = self.learn_concept(iid, clean_name, summary=clean_corr, source="correction", now=t)
             existing = self.store.one("SELECT * FROM concepts WHERE id=? AND instance_id=?", cid, iid)

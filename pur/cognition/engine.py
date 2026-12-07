@@ -1101,12 +1101,76 @@ class CognitiveEngine:
                 log.debug("event_bus[creative_done]: ошибка GlobalWorkspace.put", exc_info=True)
             return True
 
+        def _on_fact_checked(event: dict[str, Any]) -> bool:
+            iid = int(event["instance_id"])
+            payload = event.get("payload") or {}
+            ts = float(event.get("ts") or self.clock.time())
+            claim = " ".join(str(payload.get("claim") or "").split()).strip()[:140]
+            st = str(payload.get("status") or "unverified").strip().lower()
+            cid_fc = payload.get("claim_id") or "x"
+            if not claim:
+                return False
+            st_ru = {"refuted": "опровергнуто", "verified": "подтверждено", "disputed": "спорно"}.get(st, st)
+            try:
+                self.workspace.put(
+                    iid, "epistemic", f"fc:{cid_fc}", f"фактчек ({st_ru}): «{claim}»"[:190],
+                    salience=0.66 if st == "refuted" else 0.52, ttl_sec=8 * 3600, now=ts,
+                )
+            except Exception:
+                log.debug("event_bus[fact_checked]: ошибка GlobalWorkspace.put", exc_info=True)
+            if st == "refuted" and is_agi_enabled(self.store, "agi.affect"):
+                try:
+                    self.affect.tag(
+                        iid, "topic", claim[:80], label=claim[:80], valence=-0.12, arousal=0.38,
+                        note="фактчекинг опроверг утверждение", now=ts,
+                    )
+                except Exception:
+                    log.debug("event_bus[fact_checked]: ошибка AffectiveMemory.tag", exc_info=True)
+            return True
+
+        def _on_concept_learned(event: dict[str, Any]) -> bool:
+            iid = int(event["instance_id"])
+            payload = event.get("payload") or {}
+            ts = float(event.get("ts") or self.clock.time())
+            topic = " ".join(str(payload.get("topic") or "").split()).strip()[:120]
+            cid_c = payload.get("concept_id") or norm_text(topic)[:24] or "x"
+            summ = " ".join(str(payload.get("summary") or "").split()).strip()[:120]
+            if not topic:
+                return False
+            if is_agi_enabled(self.store, "agi.narrative"):
+                try:
+                    self.narrative.touch_interest(iid, topic, delta=0.08, origin="learn", now=ts)
+                except Exception:
+                    log.debug("event_bus[concept_learned]: ошибка touch_interest", exc_info=True)
+            try:
+                note = f"изучила «{topic}»: {summ}" if summ else f"добавила понятие «{topic}»"
+                self.workspace.put(iid, "study", f"concept:{cid_c}", note[:190], salience=0.58, ttl_sec=10 * 3600, now=ts)
+            except Exception:
+                log.debug("event_bus[concept_learned]: ошибка GlobalWorkspace.put", exc_info=True)
+            return True
+
+        def _on_style_calibrated(event: dict[str, Any]) -> bool:
+            iid = int(event["instance_id"])
+            payload = event.get("payload") or {}
+            ts = float(event.get("ts") or self.clock.time())
+            ver = payload.get("version") or "?"
+            changelog = " ".join(str(payload.get("changelog") or "").split()).strip()[:130]
+            try:
+                note = f"откалибровала стиль (v{ver}): {changelog}" if changelog else f"откалибровала стиль (v{ver})"
+                self.workspace.put(iid, "calibration", "style:active", note[:190], salience=0.45, ttl_sec=12 * 3600, now=ts)
+            except Exception:
+                log.debug("event_bus[style_calibrated]: ошибка GlobalWorkspace.put", exc_info=True)
+            return True
+
         self.event_bus.subscribe("concept_corrected", _on_concept_corrected, name="engine.concept_corrected")
         self.event_bus.subscribe("interest_peak", _on_interest_peak, name="engine.interest_peak")
         self.event_bus.subscribe("research_done", _on_knowledge_gained, name="engine.research_done")
         self.event_bus.subscribe("doc_ingested", _on_knowledge_gained, name="engine.doc_ingested")
         self.event_bus.subscribe("hypothesis_refuted", _on_hypothesis_refuted, name="engine.hypothesis_refuted")
         self.event_bus.subscribe("creative_done", _on_creative_done, name="engine.creative_done")
+        self.event_bus.subscribe("fact_checked", _on_fact_checked, name="engine.fact_checked")
+        self.event_bus.subscribe("concept_learned", _on_concept_learned, name="engine.concept_learned")
+        self.event_bus.subscribe("style_calibrated", _on_style_calibrated, name="engine.style_calibrated")
 
     def on_sim_event(self, iid: int, ev: dict[str, Any]) -> None:
         """O(1) синхронный слушатель событий LifeSim — не спавнит задачи напрямую."""

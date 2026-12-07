@@ -676,6 +676,18 @@ async def main() -> bool:
         "FK ON DELETE CASCADE чисто удаляет affective_tags/interests/life_chapters/epistemic_claims",
     )
 
+    # Регрессии: record_claim(user_claim) не затирает refuted/verified, а _compare_texts не ловит ложный конфликт по ночам/часам
+    fc_ref_row = epistemic.record_claim(iid, c_disp_num["claim"], source_kind="user_claim", now=t0 + 60)
+    check(
+        fc_ref_row["status"] == "refuted" and fc_ref_row["reliability"] <= 0.30,
+        "record_claim(user_claim) не перезаписывает уже вынесенный вердикт refuted",
+    )
+    epistemic.record_claim(iid, "В War Dogs проводит ночи, пилотит Хавока, уже накопил 176 часов", source_kind="verified_search", now=t0 + 61)
+    check(
+        epistemic.detect_conflict(iid, "«как дела?» он написал в три ночи, а не в час") == "",
+        "detect_conflict не даёт ложноположительного конфликта по общим временным/чатовым словам (ночи/час)",
+    )
+
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)
 

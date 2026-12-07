@@ -1276,6 +1276,88 @@ async def main():
     )
     store.set_setting("mc.chat", None)
 
+    # 14е. Регрессии живого прогона: JSON_TAIL + JSON_REFORMAT (без role=assistant), нет фальшивого "открыл чат",
+    # /calendar add <день недели> -> prompt, и fact_checked -> EventBus
+    # 1) JSON-retry: 1-й вызов возвращает plain text, 2-й получает JSON_REFORMAT без черновика в role='assistant'
+    st_j = Store(":memory:")
+    cl_j = FakeClock(datetime(2026, 12, 7, 11, 0, tzinfo=ZoneInfo("Europe/Moscow")))
+    tg_j = FakePlatform("telegram")
+    raw_calls_j = []
+
+    class _JsonRetryLLM(FakeLLM):
+        def __init__(self):
+            super().__init__()
+            self._step = 0
+        async def chat(self, role, messages, max_tokens=800, temperature=0.9, json_mode=False):
+            if role == "chat":
+                raw_calls_j.append(list(messages))
+                self._step += 1
+                if self._step == 1:
+                    return '{"decision":"reply","messages":[{"text":"привет"}]}'
+                if self._step == 2:
+                    return "простой текст без json"
+                return '{"decision":"reply","messages":[{"text":"починено в json"}]}'
+            return await super().chat(role, messages, max_tokens=max_tokens, temperature=temperature, json_mode=json_mode)
+
+    m_j, _ = build({"telegram": tg_j}, clock=cl_j, store=st_j, llm=_JsonRetryLLM(), search=NoSearch(), rng=random.Random(1))
+    await m_j.on_incoming(msg("telegram", "111", "111", "первое сообщение"))
+    await settle(m_j, cl_j)
+    await m_j.on_incoming(msg("telegram", "111", "111", "второе сообщение"))
+    await settle(m_j, cl_j)
+    first_call_last_msg = raw_calls_j[1][-1]["content"]
+    retry_call_msgs = raw_calls_j[2]
+    check(
+        len(raw_calls_j) == 3
+        and "строго одним JSON-объектом" in first_call_last_msg
+        and retry_call_msgs[-1]["role"] == "user"
+        and "простой текст без json" not in [x["content"] for x in retry_call_msgs if x["role"] == "assistant"]
+        and "НЕ был отправлен" in retry_call_msgs[-1]["content"]
+        and tg_j.sent[-1][1] == "починено в json",
+        "Mind.think(): многоходовой вызов добавляет JSON_TAIL, а JSON-retry использует JSON_REFORMAT без role='assistant'",
+    )
+
+    # 2) При неотвеченном сообщении пользователя перед репликой бота не вставляется "(собеседник открыл чат)"
+    uid_j = m_j.ident.user_for("telegram", "111", "Алекс")
+    cid_j = m_j.ident.dm_conv(uid_j)
+    m_j.add_message(cid_j, "user", "неотвеченный вопрос", "telegram", "111", "u_unans", uid_j, "Алекс")
+    m_j.add_message(cid_j, "assistant", "ответ на старое сообщение", "telegram", "111", "b_old")
+    await m_j.think(cid_j, m_j.recent(cid_j))
+    tail_msg_unans = raw_calls_j[-1][-1]["content"]
+    check(
+        "(собеседник открыл чат)" not in tail_msg_unans
+        and "неотвеченное сообщение" in tail_msg_unans,
+        "Mind.think(): при неотвеченном сообщении до реплики бота не подставляет '(собеседник открыл чат)'",
+    )
+
+    # 3) /calendar add суббота настроить антенну -> recurring_plan, попадает в render_prompt и system_prompt
+    await mind.on_incoming(msg("telegram", "111", "111", "/calendar add суббота настроить антенну"))
+    await settle(mind, clock, 1)
+    cal_row = store.one("SELECT * FROM prospective_items WHERE instance_id=? AND norm_title='настроить антенну'", iid)
+    prosp_txt = mind.cognition.prospective.render_prompt(iid, now=clock.time(), max_chars=260)
+    llm.queue.append({"decision": "reply", "messages": [{"text": "поняла про субботу"}]})
+    await mind.on_incoming(msg("telegram", "111", "111", "какие планы в субботу?"))
+    await settle(mind, clock)
+    sp_cal = chat_calls()[-1][1][0]["content"]
+    check(
+        cal_row is not None and cal_row["kind"] == "recurring_plan"
+        and '"weekdays": [5]' in cal_row["schedule"]
+        and "настроить антенну" in prosp_txt
+        and "настроить антенну" in sp_cal,
+        "/calendar add суббота ... создаёт recurring_plan и попадает в prospective.render_prompt и system_prompt",
+    )
+
+    # 4) _run_fact_check эмитит fact_checked в EventBus с непустым handled_by
+    async def _fc_search(q):
+        return "На Эвересте вода кипит при 69 градусах."
+    mind.search.find = _fc_search
+    llm.queue.append({"verdict": "refuted", "reliability": 0.05, "evidence": "На Эвересте 69 C"})
+    await mind._run_fact_check(iid, "Вода на Эвересте кипит при 120 градусах", now=clock.time())
+    fc_ev = [e for e in mind.cognition.event_bus.recent(iid, limit=10) if e["event_type"] == "fact_checked"]
+    check(
+        bool(fc_ev) and "engine.fact_checked" in (fc_ev[0].get("handled_by") or []),
+        "Mind._run_fact_check() эмитит fact_checked в EventBus и обновляет workspace",
+    )
+
     # 15. Audit: когнитивные проверки и инварианты обучения + расширенной когниции
     from pur.audit import Audit
     now_a = clock.time()

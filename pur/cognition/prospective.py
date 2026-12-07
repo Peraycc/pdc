@@ -743,9 +743,19 @@ class ProspectiveMemory:
 
             if kind in ("recurring_plan", "reminder") and nd is not None:
                 delta_sec = nd - t
-                if -3600.0 <= delta_sec <= 6.0 * 3600.0:
+                short_win = "hour_start" in sched and "hour_end" in sched and (int(sched["hour_end"]) - int(sched["hour_start"])) <= 4
+                win_lim = 6.0 * 3600.0 if (kind == "recurring_plan" and short_win) else 7.0 * 86400.0
+                if -3600.0 <= delta_sec <= win_lim:
                     due_dt = self.clock.local(nd)
-                    entries.append(f"- [{lbl}] {item['title']} ({due_dt:%H:%M})")
+                    days_d = (due_dt.date() - now_dt.date()).days
+                    if days_d <= 0:
+                        when_s = f"{due_dt:%H:%M}"
+                    elif days_d == 1:
+                        when_s = f"завтра {due_dt:%H:%M}"
+                    else:
+                        wd_ru = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")[due_dt.weekday()]
+                        when_s = f"{wd_ru} {due_dt:%d.%m}"
+                    entries.append(f"- [{lbl}] {item['title']} ({when_s})")
 
         if not entries:
             return ""

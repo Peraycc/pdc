@@ -799,11 +799,27 @@ class DeepResearcher:
                     raw_synth = await llm.chat(
                         "smart",
                         [{"role": "system", "content": synth_sys}, {"role": "user", "content": synth_prompt}],
-                        max_tokens=700,
+                        max_tokens=1600,
                         temperature=0.35,
                         json_mode=True,
                     )
                     synth_data = parse_json(raw_synth) if raw_synth else None
+                    if not isinstance(synth_data, dict) or not synth_data:
+                        raw_synth2 = await llm.chat(
+                            "smart",
+                            [
+                                {"role": "system", "content": synth_sys},
+                                {
+                                    "role": "user",
+                                    "content": synth_prompt
+                                    + "\n\n(служебно: верни компактный валидный JSON строго по схеме, сократив длинные тексты)",
+                                },
+                            ],
+                            max_tokens=1600,
+                            temperature=0.25,
+                            json_mode=True,
+                        )
+                        synth_data = parse_json(raw_synth2) if raw_synth2 else None
                 except Exception as e:
                     log.warning("исследование #%s (шаг %d): сбой синтеза: %s", sid, hop, str(e)[:140])
                     synth_data = None

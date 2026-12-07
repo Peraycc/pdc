@@ -62,6 +62,11 @@ _EXTRA_STOP: frozenset[str] = frozenset({
     "это", "был", "была", "были", "было", "есть", "так", "все", "его", "ее",
 })
 
+_TEMPORAL_CHAT_STEMS: frozenset[str] = frozenset({
+    "ноч", "час", "ден", "мин", "сек", "утро", "вечер", "вчер", "сегодн", "завтр",
+    "писал", "написал", "сказал", "говор", "спрос", "ответ", "врем", "раз",
+})
+
 _NUM_RE = re.compile(r"(?<![a-zа-яё0-9_])-\d+(?:[.,]\d+)?|(?<![a-zа-яё0-9_])\d+(?:[.,]\d+)?", re.I)
 
 _STATUS_LABELS_RU: dict[str, str] = {
@@ -165,6 +170,9 @@ def _compare_texts(claim_text: str, ref_text: str) -> tuple[str, float] | None:
     shared = terms_a & terms_b
     if not shared:
         return None
+    subject_shared = shared - _TEMPORAL_CHAT_STEMS
+    if not subject_shared:
+        return None
 
     min_len = min(len(terms_a), len(terms_b))
     max_len = max(len(terms_a), len(terms_b))
@@ -172,6 +180,8 @@ def _compare_texts(claim_text: str, ref_text: str) -> tuple[str, float] | None:
     jaccard_sim = len(shared) / max(1, len(terms_a | terms_b))
     enough_subject = len(shared) >= 2 or (len(shared) == 1 and max_len <= 2 and jaccard_sim >= 0.5)
     if not enough_subject:
+        return None
+    if max_len >= 6 and not (len(subject_shared) >= 2 and (overlap_ratio >= 0.35 or len(subject_shared) >= 3)):
         return None
 
     # 1. Противоречие по полярности отрицаний (не / нет / никогда).
@@ -342,11 +352,17 @@ class EpistemicVigilance:
         )
         if existing is not None:
             final_ev = ev or str(existing.get("evidence") or "")
-            self.store.run(
-                "UPDATE epistemic_claims SET claim=?, source_kind=?, reliability=?, status=?, "
-                "conflict_with=?, evidence=?, updated=? WHERE id=? AND instance_id=?",
-                clean, sk, rel, status, conflict_with, final_ev, t, existing["id"], iid,
-            )
+            if existing.get("status") in ("verified", "refuted") and sk not in VERIFIED_SOURCES:
+                self.store.run(
+                    "UPDATE epistemic_claims SET evidence=?, updated=? WHERE id=? AND instance_id=?",
+                    final_ev, t, existing["id"], iid,
+                )
+            else:
+                self.store.run(
+                    "UPDATE epistemic_claims SET claim=?, source_kind=?, reliability=?, status=?, "
+                    "conflict_with=?, evidence=?, updated=? WHERE id=? AND instance_id=?",
+                    clean, sk, rel, status, conflict_with, final_ev, t, existing["id"], iid,
+                )
             row = self.store.one(
                 "SELECT * FROM epistemic_claims WHERE id=? AND instance_id=?",
                 existing["id"], iid,

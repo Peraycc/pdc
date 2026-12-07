@@ -5,6 +5,7 @@
 """
 import logging
 import re
+from datetime import timedelta
 
 from . import config, prompts
 from .cognition.contracts import is_agi_enabled
@@ -954,18 +955,43 @@ class Commands:
             rest = raw[3:].strip()
             parts = rest.split(maxsplit=1)
             if len(parts) < 2:
-                await self.say(m, "использование: /calendar add <ДД.ММ|YYYY-MM-DD|Nд|ЧЧ-ЧЧ|ЧЧ:ММ> <текст>")
+                await self.say(m, "использование: /calendar add <суббота|завтра|ДД.ММ|YYYY-MM-DD|Nд|ЧЧ-ЧЧ|ЧЧ:ММ> <текст>")
                 return
             spec, title = parts[0].strip(), parts[1].strip()
+            if spec.lower() in ("в", "во") and " " in title:
+                spec, title = title.split(maxsplit=1)
+                spec, title = spec.strip(), title.strip()
+            _WEEKDAYS_RU = {
+                "понедельник": 0, "пн": 0,
+                "вторник": 1, "вт": 1,
+                "среда": 2, "среду": 2, "ср": 2,
+                "четверг": 3, "чт": 3,
+                "пятница": 4, "пятницу": 4, "пт": 4,
+                "суббота": 5, "субботу": 5, "сб": 5,
+                "воскресенье": 6, "вс": 6,
+            }
             kind = "reminder"
             sched = {}
+            spec_low = spec.lower().rstrip(",.:;")
             m_dm = re.fullmatch(r"(\d{1,2})\.(\d{1,2})", spec)
             m_ymd = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", spec)
             m_days = re.fullmatch(r"(\d+)[dд]", spec, re.I)
             m_win = re.fullmatch(r"(\d{1,2})[-–](\d{1,2})", spec)
             m_hm = re.fullmatch(r"(\d{1,2}):(\d{2})", spec)
             try:
-                if m_dm:
+                if spec_low in _WEEKDAYS_RU:
+                    kind = "recurring_plan"
+                    sched = {"weekdays": [_WEEKDAYS_RU[spec_low]], "hour_start": 10, "hour_end": 20, "minute": 0}
+                    title = title or rest
+                elif spec_low in ("завтра", "послезавтра"):
+                    kind = "reminder"
+                    offset_d = 1 if spec_low == "завтра" else 2
+                    target_dt = (self.mind.clock.local(now) + timedelta(days=offset_d)).replace(
+                        hour=10, minute=0, second=0, microsecond=0
+                    )
+                    sched = {"due_ts": target_dt.timestamp()}
+                    title = title or rest
+                elif m_dm:
                     kind = "anniversary"
                     sched = {"day": int(m_dm.group(1)), "month": int(m_dm.group(2)), "hour": 10, "minute": 0}
                 elif m_ymd:
