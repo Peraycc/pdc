@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 os.environ.update(OWNER_TG="111", OWNER_DISCORD="222", TG_ALLOWED_IDS="111", DISCORD_ALLOWED_IDS="222,333",
                   TG_ADMIN_IDS="111", DISCORD_ADMIN_IDS="222", FAST_MODE="0", LLM_API_KEY="x")
+for _dk in ("DESKTOP_VISION", "DESKTOP_AUTO_SEC", "DESKTOP_WINDOW_ONLY", "DESKTOP_BLOCKLIST"):
+    os.environ.pop(_dk, None)
 
 from pur.app import build  # noqa: E402
 from pur.clock import FakeClock  # noqa: E402
@@ -61,6 +63,7 @@ class FakeLLM:
         self._res_n = 0
         self._ing_n = 0
         self._cal_n = 0
+        self.vision_reply = "В VS Code открыт файл main.py с кодом тестов."
 
     def chain(self, role):
         if role == "embed":
@@ -71,6 +74,8 @@ class FakeLLM:
 
     async def chat(self, role, messages, **kw):
         self.calls.append((role, messages))
+        if role == "vision":
+            return self.vision_reply
         if role == "smart":
             sys_p = messages[0]["content"] if messages and isinstance(messages[0].get("content"), str) else ""
             prompt = messages[-1]["content"] if isinstance(messages[-1]["content"], str) else ""
@@ -969,6 +974,223 @@ async def main():
     finally:
         mind.cognition.vault.vault_dir = old_vdir
         shutil.rmtree(tmp_vault, ignore_errors=True)
+
+    # 14г. Desktop Vision + Benchmark wiring (privacy-first default OFF, screen action, /screen, /bench)
+    import pur.benchmark as _bench_mod
+    from pur.cognition.contracts import (
+        AGI_TOGGLES,
+        MIND_CONFIG_BOUNDS,
+        clamp_mind_config,
+        get_mind_config,
+        is_agi_enabled,
+    )
+    from pur.desktop import DesktopVision, encode_rgb_png
+
+    check(
+        isinstance(mind.desktop, DesktopVision)
+        and mind.desktop.is_enabled() is False
+        and mind.desktop.workspace is mind.cognition.workspace,
+        "app.build() подключил mind.desktop (DesktopVision) с privacy-first default is_enabled()==False",
+    )
+    check(
+        "agi.desktop_vision" in AGI_TOGGLES
+        and is_agi_enabled(store, "agi.desktop_vision") is False
+        and is_agi_enabled(store, "agi.bg_thoughts") is True
+        and is_agi_enabled(store, "agi.system2") is True
+        and MIND_CONFIG_BOUNDS.get("agi.desktop_auto_sec") == (0, 600)
+        and clamp_mind_config("agi.desktop_auto_sec", 999) == 600
+        and get_mind_config(store).get("agi.desktop_auto_sec") == 0,
+        "contracts: agi.desktop_vision по умолчанию False (остальные тумблеры не сломаны), agi.desktop_auto_sec в (0, 600)",
+    )
+    store.set_setting("agi.desktop_vision", "1")
+    flipped_on = is_agi_enabled(store, "agi.desktop_vision") and mind.desktop.is_enabled()
+    store.set_setting("agi.desktop_vision", None)
+    flipped_off = (not is_agi_enabled(store, "agi.desktop_vision")) and (not mind.desktop.is_enabled())
+    check(flipped_on and flipped_off, "is_agi_enabled(store, 'agi.desktop_vision') переключается на True при '1' и обратно на False")
+
+    # Подменяем capture_fn / window_fn без реального Win32 GDI
+    desk_captures = []
+    desk_win = {"title": "main.py — PUR — Visual Studio Code", "process": "Code.exe", "pid": 4242, "supported": True}
+    desk_png = encode_rgb_png(4, 4, bytes(4 * 4 * 3))
+
+    def _fake_desk_capture(max_width=1280, window_only=False):
+        desk_captures.append((max_width, window_only))
+        return desk_png
+
+    def _fake_desk_window():
+        return dict(desk_win)
+
+    mind.desktop._capture_fn = _fake_desk_capture
+    mind.desktop._window_fn = _fake_desk_window
+    mind.desktop._custom_capture = True
+
+    def vision_calls():
+        return [c for c in llm.calls if c[0] == "vision"]
+
+    # 1) screen-действие при ВЫКЛ зрении: пропускается без захвата, vision LLM и follow-up
+    c_before, v_before, cap_before = len(chat_calls()), len(vision_calls()), len(desk_captures)
+    llm.queue.append({
+        "decision": "reply",
+        "messages": [{"text": "увы, доступ к обзору пока выключен"}],
+        "actions": [{"type": "screen", "question": "что в коде?"}],
+    })
+    await mind.on_incoming(msg("telegram", "111", "111", "посмотри на мой экран"))
+    await settle(mind, clock)
+    check(
+        len(desk_captures) == cap_before
+        and len(vision_calls()) == v_before
+        and len(chat_calls()) == c_before + 1,
+        "Mind.act(): действие screen при выключенном зрении пропускается (0 захватов, 0 vision, без follow-up)",
+    )
+
+    # 2) Life.tick() под FakeClock никогда не запускает desktop.auto_tick даже при включённом авто-интервале
+    store.set_setting("agi.desktop_vision", "1")
+    store.set_setting("desktop.auto_sec", "30")
+    cap_before, v_before = len(desk_captures), len(vision_calls())
+    clock.advance(120)
+    await life.tick()
+    await settle(mind, clock, 1)
+    store.set_setting("desktop.auto_sec", None)
+    store.set_setting("agi.desktop_vision", "0")
+    check(
+        len(desk_captures) == cap_before and len(vision_calls()) == v_before,
+        "Life.tick(): под FakeClock никогда не захватывает экран (0 захватов, 0 vision)",
+    )
+
+    # 3) /screen on -> screen-действие выполняет inspect + follow-up (без рекурсии) + prompt_block после LIFE и до Ситуация
+    await mind.on_incoming(msg("telegram", "111", "111", "/screen on"))
+    await settle(mind, clock, 1)
+    scr_on_out = tg.sent[-1][1]
+    check(
+        "ВКЛ" in scr_on_out and store.setting("agi.desktop_vision") == "1" and mind.desktop.is_enabled(),
+        f"/screen on включает agi.desktop_vision ({scr_on_out[:60]})",
+    )
+
+    c_before, v_before, cap_before = len(chat_calls()), len(vision_calls()), len(desk_captures)
+    llm.queue.append({
+        "decision": "reply",
+        "messages": [{"text": "минутку, погляжу в редактор"}],
+        "actions": [{"type": "screen", "question": "что открыто в редакторе?"}],
+    })
+    llm.queue.append({
+        "decision": "reply",
+        "messages": [{"text": "вижу VS Code с main.py и тестами!"}],
+        "actions": [{"type": "screen", "question": "ещё раз"}],  # рекурсивный screen должен быть вырезан
+    })
+    await mind.on_incoming(msg("telegram", "111", "111", "глянь, что у меня в VS Code открыто"))
+    await settle(mind, clock)
+    scr_chats = chat_calls()[c_before:]
+    check(
+        len(desk_captures) == cap_before + 1
+        and len(vision_calls()) == v_before + 1
+        and len(scr_chats) == 2
+        and "Ты только что взглянула на экран пользователя" in scr_chats[1][1][0]["content"]
+        and "Code.exe" in scr_chats[1][1][0]["content"]
+        and "main.py" in said()[0],
+        "Mind.act(): действие screen при ВКЛ делает снимок, вызывает vision и follow-up без рекурсии",
+    )
+
+    # Свежий prompt_block в system_prompt строго после LIFE и до Ситуация
+    llm.queue.append({"decision": "reply", "messages": [{"text": "да, всё понятно"}]})
+    await mind.on_incoming(msg("telegram", "111", "111", "ага, спасибо"))
+    await settle(mind, clock)
+    sp_desk = chat_calls()[-1][1][0]["content"]
+    i_life_scr = sp_desk.find("Твоя жизнь сейчас:")
+    i_desk_scr = sp_desk.find("НА ЭКРАНЕ ПОЛЬЗОВАТЕЛЯ")
+    i_sit_scr = sp_desk.find("Ситуация:")
+    check(
+        0 <= i_life_scr < i_desk_scr < i_sit_scr and "VS Code" in sp_desk,
+        "Mind.system_prompt(): вставляет свежий блок DesktopVision строго после LIFE и до Ситуация",
+    )
+
+    # 4) Приватное окно при ВКЛ зрении: действие screen блокируется чисто без утечки и follow-up
+    desk_win.update({"title": "1Password — Personal Vault", "process": "1Password.exe"})
+    c_before, v_before, cap_before = len(chat_calls()), len(vision_calls()), len(desk_captures)
+    llm.queue.append({
+        "decision": "reply",
+        "messages": [{"text": "попробую глянуть"}],
+        "actions": [{"type": "screen", "question": "что там?"}],
+    })
+    await mind.on_incoming(msg("telegram", "111", "111", "посмотри это окно"))
+    await settle(mind, clock)
+    check(
+        len(desk_captures) == cap_before
+        and len(vision_calls()) == v_before
+        and len(chat_calls()) == c_before + 1
+        and "Personal Vault" not in tg.sent[-1][1],
+        "Mind.act(): приватное окно блокируется чисто без захвата, follow-up и утечки заголовка",
+    )
+
+    # 5) Админ-команды /screen status | <вопрос> (приватный и обычный) | off и /bench | /benchmark
+    await mind.on_incoming(msg("telegram", "111", "111", "/screen status"))
+    await settle(mind, clock, 1)
+    scr_st_out = tg.sent[-1][1]
+
+    cap_before = len(desk_captures)
+    await mind.on_incoming(msg("telegram", "111", "111", "/screen что в окне паролей?"))
+    await settle(mind, clock, 1)
+    scr_priv_out = tg.sent[-1][1]
+    priv_no_cap = len(desk_captures) == cap_before
+
+    desk_win.update({"title": "main.py — PUR — Visual Studio Code", "process": "Code.exe"})
+    clock.advance(20)
+    cap_before = len(desk_captures)
+    await mind.on_incoming(msg("telegram", "111", "111", "/screen какая ошибка в main.py?"))
+    await settle(mind, clock, 1)
+    scr_q_out = tg.sent[-1][1]
+    q_did_cap = len(desk_captures) == cap_before + 1
+
+    await mind.on_incoming(msg("telegram", "111", "111", "/screen off"))
+    await settle(mind, clock, 1)
+    scr_off_out = tg.sent[-1][1]
+
+    cap_before = len(desk_captures)
+    await mind.on_incoming(msg("telegram", "111", "111", "/screen глянь сейчас"))
+    await settle(mind, clock, 1)
+    scr_q_off_out = tg.sent[-1][1]
+    off_no_cap = len(desk_captures) == cap_before
+
+    check(
+        "Зрение рабочего стола: ВКЛ" in scr_st_out and "приватный блок-лист:" in scr_st_out
+        and "приватное окно скрыто" in scr_priv_out and priv_no_cap
+        and "Экран (" in scr_q_out and "VS Code" in scr_q_out and q_did_cap
+        and "ВЫКЛ" in scr_off_out and store.setting("agi.desktop_vision") == "0" and not mind.desktop.is_enabled()
+        and "выключено" in scr_q_off_out and off_no_cap,
+        "команды /screen status, /screen <вопрос> (приватность и снимок) и /screen off работают корректно",
+    )
+
+    orig_list_reports = _bench_mod.list_saved_reports
+    _bench_mod.list_saved_reports = lambda reports_dir=None, limit=10: [{
+        "name": "benchmark-20261207-120000",
+        "filename": "benchmark-20261207-120000.json",
+        "created_at": "2026-12-07T12:00:00",
+        "suite": "quick",
+        "models": ["deepseek-v4-flash", "deepseek-v4-pro"],
+        "judge_model": "gpt-6-sol",
+        "top_model": "deepseek-v4-pro",
+        "top_score": 91.5,
+        "cancelled": False,
+        "has_md": True,
+        "path": "reports/benchmark-20261207-120000.json",
+    }][:limit]
+    try:
+        await mind.on_incoming(msg("telegram", "111", "111", "/bench quick deepseek-v4-flash,gpt-6-sol"))
+        await settle(mind, clock, 1)
+        bench_out = tg.sent[-1][1]
+        await mind.on_incoming(msg("telegram", "111", "111", "/benchmark"))
+        await settle(mind, clock, 1)
+        bench_alias_out = tg.sent[-1][1]
+    finally:
+        _bench_mod.list_saved_reports = orig_list_reports
+
+    check(
+        "Модели → Бенчмарк" in bench_out
+        and "benchmark.py --suite quick --models deepseek-v4-flash,gpt-6-sol" in bench_out
+        and "deepseek-v4-pro" in bench_out and "91.5/100" in bench_out
+        and "Модели → Бенчмарк" in bench_alias_out
+        and "deepseek-v4-pro" in bench_alias_out,
+        "команды /bench и /benchmark показывают CLI-подсказку, путь в Пульт и сводку последних отчётов",
+    )
 
     # 15. Audit: когнитивные проверки и инварианты обучения + расширенной когниции
     from pur.audit import Audit

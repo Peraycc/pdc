@@ -35,6 +35,8 @@ HELP = """/status — что с ней, отношение, модели
 /vault [export|import|sync] — двусторонняя синхронизация с Obsidian/Markdown-хранилищем
 /tools [on|off <имя>] — реестр инструментов, права доступа и статистика вызовов
 /bus — недавние цепочки реакций шины когнитивных событий
+/screen [on|off|status|<вопрос>] — зрение рабочего стола (по умолчанию выкл) или взглянуть на экран
+/bench [quick|agi] [модель1,модель2] — сводка AGI-бенчмарков моделей и команда запуска (/benchmark)
 /think — запустить фоновую мысль прямо сейчас
 /recall <запрос> — гибридный поиск по памяти (FTS5 + векторы)
 /model [роль] [модели] — посмотреть или сменить модели (роли: chat, smart, vision, audio, tts, embed)
@@ -77,6 +79,7 @@ _TOGGLE_SHORT = (
     ("agi.ingestion", "документы"),
     ("agi.vault", "vault"),
     ("agi.tools", "инструменты"),
+    ("agi.desktop_vision", "экран"),
 )
 
 
@@ -1194,3 +1197,114 @@ class Commands:
                 src = ev.get("source") or "?"
                 lines.append(f"  [{hm}] {ev['event_type']} ({src}) → {hb}")
         await self.say(m, "\n".join(lines))
+
+    async def cmd_screen(self, m, uid, args):
+        desktop = getattr(self.mind, "desktop", None)
+        if desktop is None:
+            await self.say(m, "модуль зрения рабочего стола недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        raw = args.strip()
+        low = raw.lower()
+        if low in ("on", "вкл", "1", "enable"):
+            self.store.set_setting("agi.desktop_vision", "1")
+            st = desktop.status(iid, now=self.mind.now())
+            auto_s = f"авто {st['auto_interval_sec']} с" if st.get("auto_interval_sec") else "только по запросу"
+            await self.say(
+                m,
+                f"🖥 Зрение рабочего стола: ВКЛ ({auto_s}, блок-лист приватных окон: {st.get('blocklist_count', 0)})\n"
+                "запрос: /screen <вопрос> · выключить: /screen off",
+            )
+            return
+        if low in ("off", "выкл", "0", "disable"):
+            self.store.set_setting("agi.desktop_vision", "0")
+            await self.say(m, "🖥 Зрение рабочего стола: ВЫКЛ (снимки отключены)")
+            return
+        if not raw or low in ("status", "статус", "info"):
+            st = desktop.status(iid, now=self.mind.now())
+            state_w = "ВКЛ" if st.get("enabled") else "ВЫКЛ (по умолчанию ради приватности)"
+            sup_w = "да" if st.get("supported") else "нет (требуется Windows)"
+            auto_w = f"{st['auto_interval_sec']} с" if st.get("auto_interval_sec") else "выкл"
+            mode_w = "только активное окно" if st.get("window_only") else "весь экран"
+            lines = [
+                f"🖥 Зрение рабочего стола: {state_w}",
+                f"поддержка ОС: {sup_w} · режим: {mode_w} · авто-интервал: {auto_w}",
+                f"приватный блок-лист: {st.get('blocklist_count', 0)} паттернов · "
+                f"снимков: {st.get('captures_count', 0)} · заблокировано: {st.get('blocked_count', 0)}",
+            ]
+            if st.get("last_text"):
+                lw = st.get("last_window") or {}
+                w_title = str(lw.get("title") or "").strip()
+                w_proc = str(lw.get("process") or "").strip()
+                w_lbl = f"{w_title} ({w_proc})" if (w_title and w_proc) else (w_title or w_proc or "экран")
+                age_s = human_gap(st["age_sec"]) if st.get("age_sec") is not None else "—"
+                fresh_s = "свежий" if st.get("fresh") else "устарел"
+                lines.append(f"последний снимок ({age_s} назад, {fresh_s}, {w_lbl[:60]}): {st['last_text'][:220]}")
+            else:
+                lines.append("последний снимок: ещё не делался")
+            lines.append("команды: /screen on · /screen off · /screen status · /screen <вопрос>")
+            await self.say(m, "\n".join(lines))
+            return
+
+        res = await desktop.inspect(iid, question=raw, now=self.mind.now())
+        if not res.get("ok"):
+            reason = res.get("reason") or "не удалось посмотреть экран"
+            prefix = "🔒 " if res.get("blocked") else "🖥 "
+            await self.say(m, f"{prefix}{reason}")
+            return
+        win = res.get("window") if isinstance(res.get("window"), dict) else {}
+        w_title = " ".join(str(win.get("title") or "").split()).strip()
+        w_proc = str(win.get("process") or "").strip()
+        w_lbl = f"{w_title} ({w_proc})" if (w_title and w_proc) else (w_title or w_proc or "рабочий стол")
+        cache_s = " (кэш)" if res.get("cached") else ""
+        await self.say(m, f"🖥 Экран ({w_lbl[:72]}){cache_s}:\n{res.get('text') or '—'}")
+
+    async def cmd_bench(self, m, uid, args):
+        from .benchmark import SUITES, list_saved_reports
+
+        parts = args.strip().split()
+        suite = "agi"
+        models_arg = ""
+        if parts:
+            first_low = parts[0].lower()
+            if first_low in SUITES:
+                suite = first_low
+                models_arg = " ".join(parts[1:]).strip()
+            else:
+                models_arg = " ".join(parts).strip()
+        models_clean = ",".join(x.strip() for x in re.split(r"[\s,]+", models_arg) if x.strip())
+
+        cli_parts = [r".venv\Scripts\python.exe tools\benchmark.py", f"--suite {suite}"]
+        if models_clean:
+            cli_parts.append(f"--models {models_clean}")
+        cli_cmd = " ".join(cli_parts)
+
+        reports = []
+        try:
+            reports = list_saved_reports(limit=3)
+        except Exception:
+            log.exception("не удалось прочитать отчёты бенчмарка")
+
+        lines = [
+            "📊 AGI-бенчмарк моделей (живой прогон занимает минуты и не блокирует чат):",
+            "• В Пульте: вкладка «Модели → Бенчмарк»",
+            f"• В терминале: {cli_cmd}",
+        ]
+        if reports:
+            lines.append(f"Последние сохранённые отчёты ({len(reports)}):")
+            for rep in reports:
+                ts_s = str(rep.get("created_at") or "").replace("T", " ")[:16] or rep.get("name", "—")
+                r_suite = rep.get("suite") or "?"
+                r_models = ", ".join(rep.get("models") or []) or "—"
+                top_m = rep.get("top_model") or "—"
+                top_sc = rep.get("top_score")
+                sc_s = f"{float(top_sc):.1f}/100" if top_sc is not None else "—"
+                canc_s = " [прерван]" if rep.get("cancelled") else ""
+                lines.append(f"  • {ts_s} [{r_suite}]{canc_s}: лидер {top_m} ({sc_s}) · модели: {r_models[:80]}")
+        else:
+            lines.append("Сохранённых отчётов в reports/ пока нет.")
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_benchmark(self, m, uid, args):
+        await self.cmd_bench(m, uid, args)

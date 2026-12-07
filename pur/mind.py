@@ -124,6 +124,7 @@ class Mind:
         self.chess = None                   # шахматы на Lichess (chess.Chess), ставит app.py
         self.tricky = None                  # Tricky Towers (tricky.TrickyTowers), ставит app.py
         self.cognition = None               # когнитивная архитектура (cognition.CognitiveEngine), ставит app.py
+        self.desktop = None                 # зрение рабочего стола (desktop.DesktopVision), ставит app.py
         self.shown_thoughts = {}            # разговор → id фоновых мыслей, показанных в рабочей памяти
         self._last_affect = {}              # разговор → сработавшие аффективные маркеры последнего хода
         self.last_route = {}                # разговор → метаданные DynamicContextRouter последнего промпта
@@ -1489,6 +1490,13 @@ class Mind:
                     bel_store.touch_used(iid, bel_used_ids, now=now)
                 except Exception:
                     log.exception("не удалось обновить touch_used для убеждений")
+        if self.desktop and self.desktop.is_enabled():
+            try:
+                desk_block = self.desktop.prompt_block(iid, now=self.now())
+                if desk_block:
+                    parts.append(desk_block)
+            except Exception:
+                log.exception("ошибка рендера DesktopVision для промпта")
         chat = self.target_chat(cid)
         if chat:
             parts.append(prompts.PLATFORM.get(chat["platform"], ""))
@@ -1568,6 +1576,7 @@ class Mind:
         day = f"{self.clock.now():%d.%m}"
         search_q = None
         calc_code = None
+        screen_q = None
         if self.scrub_links(cid, rep) and self.chess and self.chess.ready \
                 and not any(str(a.get("type", "")).lower() == "chess" for a in rep.actions):
             # дала «ссылку на партию» словами — значит, собралась бросить вызов: бросаем по-настоящему
@@ -1610,6 +1619,8 @@ class Mind:
                     self.spawn(self.chess.link(cid, nick))
             elif kind == "search":
                 search_q = str(a.get("query") or text).strip()[:120] or None
+            elif kind == "screen":
+                screen_q = str(a.get("question") or a.get("query") or text).strip()[:240]
             elif kind == "mc" and "minecraft" in self.platforms:
                 self.spawn(self.platforms["minecraft"].exec_action(a))
             elif kind == "mc_goal" and self.cognition and getattr(self.cognition, "mc_planner", None):
@@ -1853,6 +1864,13 @@ class Mind:
             calc_res = await self.do_calc(cid, calc_code)
             if result != "sent" and calc_res == "sent":
                 result = "sent"
+        if screen_q is not None:
+            if self.desktop and self.desktop.is_enabled():
+                scr_res = await self.do_screen(cid, screen_q)
+                if result != "sent" and scr_res == "sent":
+                    result = "sent"
+            else:
+                log.info("экран: действие screen пропущено (зрение рабочего стола выключено)")
         if search_q and self.search and self.now() - self.last_search_ts > SEARCH_COOLDOWN:
             await self.do_search(cid, search_q)
         return result
@@ -1917,6 +1935,39 @@ class Mind:
         rep = await self.think(cid, self.recent(cid), situation, is_followup=True)
         if rep:
             rep.actions = [a for a in rep.actions if str(a.get("type", "")).lower() != "calc"]
+            return await self.act(cid, rep)
+        return "none"
+
+    async def do_screen(self, cid, question=""):
+        if not self.desktop or not self.desktop.is_enabled():
+            log.info("экран: пропущено (зрение рабочего стола выключено)")
+            return "none"
+        conv = self.ident.conv(cid)
+        iid = conv["instance_id"]
+        try:
+            res = await self.desktop.inspect(iid, question=question, now=self.now())
+        except Exception:
+            log.exception("экран: ошибка inspect")
+            return "none"
+        if not res or not res.get("ok"):
+            reason = (res or {}).get("reason") or "недоступно"
+            if (res or {}).get("blocked"):
+                log.info("экран: пропущено по приватности (%s)", reason)
+            else:
+                log.info("экран: не удалось посмотреть (%s)", reason)
+            return "none"
+        win = res.get("window") if isinstance(res.get("window"), dict) else {}
+        w_title = " ".join(str(win.get("title") or "").split()).strip()
+        w_proc = str(win.get("process") or "").strip()
+        if w_title and w_proc:
+            window_lbl = f"{w_title} ({w_proc})"[:80]
+        else:
+            window_lbl = (w_title or w_proc or "рабочий стол")[:80]
+        text = str(res.get("text") or "").strip()[:500]
+        situation = prompts.SCREEN_DONE.format(window=window_lbl, text=text)
+        rep = await self.think(cid, self.recent(cid), situation, is_followup=True)
+        if rep:
+            rep.actions = [a for a in rep.actions if str(a.get("type", "")).lower() != "screen"]
             return await self.act(cid, rep)
         return "none"
 

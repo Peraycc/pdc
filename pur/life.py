@@ -10,6 +10,7 @@ import asyncio
 import logging
 
 from . import prompts
+from .clock import FakeClock
 
 log = logging.getLogger("life")
 TICK = 30
@@ -22,6 +23,7 @@ class Life:
         self.store, self.clock = mind.store, mind.clock
         self.prev_act = {}       # инстанс → занятие на прошлом тике
         self.presence = None
+        self._desktop_busy = set()
 
     async def run(self):
         while True:
@@ -49,6 +51,26 @@ class Life:
                     mind.spawn(self.diary(iid))
                 self.prev_act[iid] = act
             await self.update_presence()
+        desktop = getattr(mind, "desktop", None)
+        if (
+            desktop is not None
+            and not isinstance(self.clock, FakeClock)
+            and desktop.is_enabled()
+            and desktop.auto_interval_sec() >= 30
+        ):
+            for inst in self.store.all("SELECT id FROM instances"):
+                iid = inst["id"]
+                if iid in self._desktop_busy or mind.asleep(iid):
+                    continue
+                active_chat = self._has_active_chat(iid)
+                if active_chat:
+                    continue
+                self._desktop_busy.add(iid)
+                try:
+                    mind.spawn(self._run_desktop_tick(iid, active_chat, now))
+                except Exception:
+                    self._desktop_busy.discard(iid)
+                    raise
         if getattr(mind, "cognition", None):
             try:
                 mind.cognition.tick(now)
@@ -110,6 +132,29 @@ class Life:
     async def _reply(self, cid, **kw):
         async with self.mind.lock(cid):
             await self.mind.reply(cid, **kw)
+
+    def _has_active_chat(self, iid):
+        mind = self.mind
+        for c in self.store.all("SELECT id FROM convs WHERE instance_id=?", iid):
+            cid = c["id"]
+            w = mind.waiters.get(cid)
+            if w is not None and not (callable(getattr(w, "done", None)) and w.done()):
+                return True
+            if mind.lock(cid).locked():
+                return True
+            if mind.active(cid):
+                return True
+        return False
+
+    async def _run_desktop_tick(self, iid, active_chat, now):
+        try:
+            desktop = getattr(self.mind, "desktop", None)
+            if desktop is not None:
+                await desktop.auto_tick(iid, asleep=False, active_chat=active_chat, now=now)
+        except Exception:
+            log.exception("desktop auto_tick")
+        finally:
+            self._desktop_busy.discard(iid)
 
     async def update_presence(self):
         mind = self.mind

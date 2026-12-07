@@ -94,6 +94,12 @@ AGI_MAX_RESEARCH_DAY = env_int("AGI_MAX_RESEARCH_DAY", 2)
 AGI_RESEARCH_HOPS = env_int("AGI_RESEARCH_HOPS", 3)
 AGI_SYSTEM2_ENABLED = env_int("AGI_SYSTEM2_ENABLED", 1)
 
+# --- зрение рабочего стола (Desktop Vision — по умолчанию ВЫКЛЮЧЕНО ради приватности) ---
+DESKTOP_VISION = env_int("DESKTOP_VISION", 0)
+DESKTOP_AUTO_SEC = env_int("DESKTOP_AUTO_SEC", 0)
+DESKTOP_WINDOW_ONLY = env_int("DESKTOP_WINDOW_ONLY", 0)
+DESKTOP_BLOCKLIST = env("DESKTOP_BLOCKLIST", "")
+
 # --- пульт (мини-приложение в Telegram) ---
 PANEL = env("PANEL", "1") == "1"
 PANEL_PORT = int(env("PANEL_PORT", "8787") or 8787)

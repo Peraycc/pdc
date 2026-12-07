@@ -11,6 +11,7 @@ from .chess import Chess
 from .clock import Clock, FakeClock
 from .cognition import CognitiveEngine, McGoalExecutor
 from .commands import Commands
+from .desktop import DesktopVision
 from .identity import Identity
 from .initiative import Initiative
 from .life import Life
@@ -121,6 +122,12 @@ def build(platforms=None, clock=None, store=None, llm=None, search=None, rng=Non
             metacog=cognition.metacog,
         )
     mind.cognition = cognition
+    mind.desktop = DesktopVision(
+        store,
+        clock,
+        llm=llm,
+        workspace=cognition.workspace if cognition else None,
+    )
     if mind.sim:
         mind.sim.add_event_listener(cognition.on_sim_event)
         mind.sim.add_activity_listener(cognition.on_activity_done)

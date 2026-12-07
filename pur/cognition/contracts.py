@@ -37,6 +37,7 @@ AGI_TOGGLES: tuple[str, ...] = (
     "agi.ingestion",
     "agi.vault",
     "agi.tools",
+    "agi.desktop_vision",
 )
 
 MIND_CONFIG_BOUNDS: dict[str, tuple[int, int]] = {
@@ -51,6 +52,7 @@ MIND_CONFIG_BOUNDS: dict[str, tuple[int, int]] = {
     "agi.max_creative_day": (0, 6),
     "agi.max_research_day": (0, 6),
     "agi.research_hops": (1, 4),
+    "agi.desktop_auto_sec": (0, 600),
 }
 
 _MIND_CONFIG_ATTRS: dict[str, str] = {
@@ -65,12 +67,14 @@ _MIND_CONFIG_ATTRS: dict[str, str] = {
     "agi.max_creative_day": "AGI_MAX_CREATIVE_DAY",
     "agi.max_research_day": "AGI_MAX_RESEARCH_DAY",
     "agi.research_hops": "AGI_RESEARCH_HOPS",
+    "agi.desktop_auto_sec": "DESKTOP_AUTO_SEC",
 }
 
 _TOGGLE_CONFIG_ATTRS: dict[str, str] = {
     "agi.sandbox": "AGI_SANDBOX_ENABLED",
     "agi.auto_budget": "AGI_AUTO_BUDGET",
     "agi.system2": "AGI_SYSTEM2_ENABLED",
+    "agi.desktop_vision": "DESKTOP_VISION",
 }
 
 COGNITION_BIAS_KEY: str = "cognition_bias"
@@ -138,7 +142,8 @@ def is_agi_enabled(store: Any = None, toggle: str | None = None) -> bool:
                 return str(raw).strip().lower() not in _FALSY_STRINGS
         cfg_attr = _TOGGLE_CONFIG_ATTRS.get(key)
         if cfg_attr is not None:
-            val = getattr(config, cfg_attr, True)
+            default_val = False if key == "agi.desktop_vision" else True
+            val = getattr(config, cfg_attr, default_val)
             if isinstance(val, str):
                 return val.strip().lower() not in _FALSY_STRINGS
             return bool(val)
