@@ -122,6 +122,40 @@ def _row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
     return d
 
 
+def _bias_unchanged(
+    cur: Any,
+    goal_bias: dict[str, dict[str, float]],
+    goal_project: str,
+    t: float,
+) -> bool:
+    if not isinstance(cur, dict):
+        return False
+    if str(cur.get("goal_project") or "") != goal_project:
+        return False
+    cur_bias = cur.get("goal_bias")
+    if not isinstance(cur_bias, dict):
+        cur_bias = {}
+    if not cur_bias and not goal_bias:
+        return True
+    if set(cur_bias.keys()) != set(goal_bias.keys()):
+        return False
+    min_until = t + 1800.0
+    for act, want in goal_bias.items():
+        have = cur_bias.get(act)
+        if not isinstance(have, dict):
+            return False
+        try:
+            have_mult = float(have.get("mult"))
+            have_until = float(have.get("until"))
+        except (TypeError, ValueError):
+            return False
+        if abs(have_mult - float(want["mult"])) > 1e-6:
+            return False
+        if have_until <= min_until:
+            return False
+    return True
+
+
 class GoalManager:
     def __init__(self, mind: Any, workspace: Any = None, beliefs: Any = None):
         self.mind = mind
@@ -393,9 +427,36 @@ class GoalManager:
             "goal_bias": goal_bias,
             "goal_project": goal_project,
         }
-        if self.store.val("SELECT id FROM instances WHERE id=?", iid):
-            # Никогда не трогаем ключ `life` — патчим строго отдельный корневой ключ `cognition_bias`.
-            self.store.patch_state("instances", iid, **{COGNITION_BIAS_KEY: payload})
+        try:
+            row = self.store.one(
+                f"SELECT id, CASE WHEN state IS NOT NULL AND json_valid(state) "
+                f"THEN json_extract(state, '$.{COGNITION_BIAS_KEY}') END AS cb "
+                f"FROM instances WHERE id=?",
+                iid,
+            )
+        except Exception:
+            row = self.store.one("SELECT id FROM instances WHERE id=?", iid)
+            if row is not None:
+                row["cb"] = (self.store.get_state("instances", iid) or {}).get(COGNITION_BIAS_KEY)
+        if row is None:
+            return payload
+
+        raw_cb = row.get("cb")
+        if isinstance(raw_cb, str):
+            try:
+                cur = json.loads(raw_cb)
+            except ValueError:
+                cur = {}
+        elif isinstance(raw_cb, dict):
+            cur = raw_cb
+        else:
+            cur = {}
+
+        if _bias_unchanged(cur, goal_bias, goal_project, t):
+            return payload
+
+        # Никогда не трогаем ключ `life` — патчим строго отдельный корневой ключ `cognition_bias`.
+        self.store.patch_state("instances", iid, **{COGNITION_BIAS_KEY: payload})
         return payload
 
     def search_count_today(self, iid: int, now: float | None = None) -> int:

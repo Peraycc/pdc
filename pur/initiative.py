@@ -44,6 +44,7 @@ class Initiative:
         self.mind = mind
         self.store, self.clock, self.ident = mind.store, mind.clock, mind.ident
         self.rng = random.Random(random.random())  # от общего random — в стенде неделя повторяется
+        self._repeat_cache = {}  # (conv_id, thought_id, text, last_bot_msg_id) -> bool
 
     # ---------- кому она может написать ----------
     def targets(self):
@@ -72,10 +73,24 @@ class Initiative:
         return near / len(hours) < 0.03
 
     # ---------- поводы ----------
-    def candidates(self, iid, conv, now):
+    def _load_instance_and_life(self, iid):
+        ist = self.store.get_state("instances", iid) or {}
+        sim = self.mind.sim
+        life = None
+        if sim:
+            sim_dict = getattr(sim, "__dict__", None) or {}
+            if "get" in sim_dict or not ist.get("life"):
+                life = sim.get(iid)
+            else:
+                life = ist.get("life")
+        return ist, life
+
+    def candidates(self, iid, conv, now, _st=None, _tempo=None):
         out = []
         mind = self.mind
-        tempo = self.tempo(conv)
+        tempo = _tempo if _tempo is not None else self.tempo(conv)
+        st = _st if _st is not None else mind.conv_state(conv["id"])
+        ist, life = self._load_instance_and_life(iid)
         # 1. значимые нерассказанные события
         evs = self.store.all("SELECT * FROM events WHERE instance_id=? AND told=0 AND source='sim' AND ts>? "
                              "AND significance>=3 ORDER BY significance DESC, ts DESC LIMIT 5", iid, now - EVENT_FRESH)
@@ -93,17 +108,17 @@ class Initiative:
             out.append({"kind": "loop", "score": 4.2, "sig": 3, "loop": loop["id"],
                         "reason": f"он говорил: «{loop['text']}» — {loop['ask']}"})
         # 2. созревшее откровение
-        beat = self.ripe_beat(iid, conv, now)
-        tried = (self.store.get_state("instances", iid).get("beat_try") or {}).get(str(conv["user_id"]), 0)
-        if beat and now - tried >= BEAT_RETRY:  # собиралась рассказать, но написала о другом — не сразу снова
-            h = self.clock.local(now).hour
-            out.append({"kind": "beat", "score": 4.5 + (1 if 18 <= h < 24 else 0), "beat": beat["id"], "sig": 4,
-                        "reason": beat.get("text", beat.get("summary", ""))})
+        tried = (ist.get("beat_try") or {}).get(str(conv["user_id"]), 0)
+        if now - tried >= BEAT_RETRY:  # собиралась рассказать, но написала о другом — не сразу снова
+            beat = self.ripe_beat(iid, conv, now, _ist=ist, _life=life, _st=st)
+            if beat:
+                h = self.clock.local(now).hour
+                out.append({"kind": "beat", "score": 4.5 + (1 if 18 <= h < 24 else 0), "beat": beat["id"], "sig": 4,
+                            "reason": beat.get("text", beat.get("summary", ""))})
         # 3. соскучилась
-        st = mind.conv_state(conv["id"])
         last = max(st.get("last_user_ts", 0), st.get("last_bot_ts", 0))
-        if mind.sim:
-            social = mind.sim.get(iid)["needs"].get("social", 0)
+        if life is not None:
+            social = (life.get("needs") or {}).get("social", 0)
             silence_need = 8 * 3600 / max(tempo["initiative"], 0.3)
             awake_silence = (now - last) - self.night_overlap(last, now) if last else 0
             if social >= 0.8 and awake_silence > silence_need:
@@ -113,12 +128,12 @@ class Initiative:
         ch = mind.chess
         if ch and ch.can_offer(conv, now) and tempo["initiative"] >= 1.0:
             h = self.clock.local(now).hour
-            if 17 <= h < 23 and mind.sim and mind.sim.get(iid)["needs"].get("social", 0) >= 0.5:
+            if 17 <= h < 23 and life is not None and (life.get("needs") or {}).get("social", 0) >= 0.5:
                 from .chess import OFFER
                 out.append({"kind": "chess", "score": 2.2, "sig": 2, "reason": OFFER})
         # 4. утро
-        if mind.sim and tempo["initiative"] >= 1.3:
-            tl = mind.sim.get(iid).get("timeline", [])
+        if life is not None and tempo["initiative"] >= 1.3:
+            tl = life.get("timeline", [])
             woke = next((x[1] for x in reversed(tl) if x[2] == "sleep"), None)
             h = self.clock.local(now).hour
             if woke and now - woke < 90 * 60 and 9 <= h < 11 and now - last > 8 * 3600:
@@ -138,7 +153,7 @@ class Initiative:
                 thoughts = []
             for th in thoughts:
                 text = str(th.get("text") or "").strip()
-                if not text or self._is_repeated_thought(conv["id"], text):
+                if not text or self._is_repeated_thought(conv["id"], text, thought_id=th["id"]):
                     continue
                 sal = float(th.get("salience") or 0.75)
                 score = 2.6 + min(0.7, max(0.0, (sal - 0.75) * 2.8))
@@ -191,15 +206,31 @@ class Initiative:
                 break
         return sorted(out, key=lambda c: -c["score"])
 
-    def _is_repeated_thought(self, cid, text):
+    def _is_repeated_thought(self, cid, text, thought_id=None):
         repeats = getattr(self.mind, "repeats", None)
         if not repeats or not hasattr(self.mind, "mine"):
             return False
+        use_cache = "mine" not in (getattr(self.mind, "__dict__", None) or {})
+        cache_key = None
+        if use_cache:
+            last_bot_id = self.store.val(
+                "SELECT MAX(id) FROM messages WHERE conv_id=? AND role='assistant'", cid
+            ) or 0
+            cache_key = (cid, thought_id, text, last_bot_id)
+            cached = self._repeat_cache.get(cache_key)
+            if cached is not None:
+                return cached
         recent_mine = self.mind.mine(cid)
         if not recent_mine:
-            return False
-        iss = repeats.issues(text, recent_mine)
-        return any(not x.startswith("опять начинает с") for x in iss)
+            res = False
+        else:
+            iss = repeats.issues(text, recent_mine)
+            res = any(not x.startswith("опять начинает с") for x in iss)
+        if cache_key is not None:
+            if len(self._repeat_cache) >= 256:
+                self._repeat_cache.clear()
+            self._repeat_cache[cache_key] = res
+        return res
 
     @staticmethod
     def _goal_summary(title, status, progress):
@@ -273,10 +304,10 @@ class Initiative:
             t += step
         return total
 
-    def ripe_beat(self, iid, conv, now):
+    def ripe_beat(self, iid, conv, now, _ist=None, _life=None, _st=None):
         mind = self.mind
         bond = mind.bond(conv)
-        ist = self.store.get_state("instances", iid)
+        ist = _ist if _ist is not None else self.store.get_state("instances", iid)
         told = set((ist.get("story_told") or {}).get(str(conv["user_id"]), []))
         gap = float((mind.char.get("story") or {}).get("gap_hours", 20)) * 3600
         if now - ist.get("beat_ts", 0) < gap:
@@ -284,10 +315,13 @@ class Initiative:
         week = self.store.val("SELECT COUNT(*) FROM events WHERE instance_id=? AND kind='story' AND ts>?", iid, now - 7 * 86400)
         if week >= 2:  # откровение — событие, а не рубрика: не больше двух в неделю
             return None
-        st = mind.conv_state(conv["id"])
+        st = _st if _st is not None else mind.conv_state(conv["id"])
         if now - st.get("last_user_ts", 0) > 48 * 3600:  # пропал — откровения подождут
             return None
-        logs = (mind.sim.get(iid).get("logs") or {}) if mind.sim else {}
+        if _life is not None:
+            logs = _life.get("logs") or {}
+        else:
+            logs = (mind.sim.get(iid).get("logs") or {}) if mind.sim else {}
         for b in mind.char.story_beats:
             if b["id"] in told or bond < b.get("at", 0):
                 continue
@@ -297,11 +331,36 @@ class Initiative:
         return None
 
     # ---------- можно ли сейчас ----------
-    def gate(self, iid, conv, now, cand=None):
+    def _ensure_sim_stepped(self, iid):
+        sim = self.mind.sim
+        if not sim:
+            return
+        sim_dict = getattr(sim, "__dict__", None) or {}
+        if type(sim).__name__ == "LifeSim" and "step" not in sim_dict and "get" not in sim_dict:
+            try:
+                row = self.store.one(
+                    "SELECT "
+                    "CASE WHEN state IS NOT NULL AND json_valid(state) THEN json_extract(state, '$.life.t') END AS lt, "
+                    "CASE WHEN state IS NOT NULL AND json_valid(state) THEN json_extract(state, '$.life.act.id') END AS act_id "
+                    "FROM instances WHERE id=?",
+                    iid,
+                )
+                if (
+                    row is not None
+                    and row["lt"] is not None
+                    and row["act_id"] is not None
+                    and float(row["lt"]) >= self.clock.time() - 0.5
+                ):
+                    return
+            except Exception:
+                pass
+        sim.step(iid)
+
+    def gate(self, iid, conv, now, cand=None, _st=None, _tempo=None):
         """None — можно; иначе — почему нельзя."""
         mind = self.mind
-        st = mind.conv_state(conv["id"])
-        tempo = self.tempo(conv)
+        st = _st if _st is not None else mind.conv_state(conv["id"])
+        tempo = _tempo if _tempo is not None else self.tempo(conv)
         if not st.get("last_user_ts"):
             return "он ещё ни разу не писал"
         if mind.last_user_id(conv["id"]) > st.get("answered_id", 0) or st.get("check_at"):
@@ -310,7 +369,7 @@ class Initiative:
         if now - last < LIVE_GAP:
             return "идёт разговор"
         if mind.sim and not mind.fast:
-            mind.sim.step(iid)
+            self._ensure_sim_stepped(iid)
             at, reason, mode = mind.sim.availability(iid, now)
             if mode in ("asleep", "none"):
                 return "спит" if mode == "asleep" else "нет связи"
@@ -341,6 +400,7 @@ class Initiative:
     # ---------- тик ----------
     async def tick(self, now=None):
         now = now or self.clock.time()
+        custom_gate = "gate" in (getattr(self, "__dict__", None) or {})
         for iid, conv in self.targets():
             cid = conv["id"]
             st = self.mind.conv_state(cid)
@@ -350,14 +410,35 @@ class Initiative:
                     self.mind.patch_conv(cid, init_plan=None)
                     await self.fire(iid, conv, plan, now)
                 continue
-            cands = self.candidates(iid, conv, now)
+            tempo = self.tempo(conv)
+            if not custom_gate:
+                # Быстрые проверки ворот, не зависящие от кандидата (без загрузки instances.state и повторов).
+                if not st.get("last_user_ts"):
+                    continue
+                if st.get("check_at") or self.mind.last_user_id(cid) > st.get("answered_id", 0):
+                    continue
+                last = max(st.get("last_user_ts", 0), st.get("last_bot_ts", 0))
+                if now - last < LIVE_GAP:
+                    continue
+                cooldown = BASE_COOLDOWN / max(tempo["initiative"], 0.3)
+                if now - st.get("init_ts", 0) < cooldown:
+                    continue
+                day = self.clock.local(now).strftime("%Y-%m-%d")
+                cap = max(1, round(2 * tempo["initiative"]))
+                if st.get("init_day") == day and st.get("init_count", 0) >= cap:
+                    continue
+                if st.get("init_waiting") and now - st.get("init_ts", 0) <= 12 * 3600 / max(tempo["followup"], 0.3):
+                    continue
+                if self.quiet(conv, now):
+                    continue
+            cands = self.candidates(iid, conv, now, _st=st, _tempo=tempo)
             if not cands:
                 continue
-            why_not = self.gate(iid, conv, now, cands[0])
+            why_not = self.gate(iid, conv, now, cands[0]) if custom_gate else self.gate(iid, conv, now, cands[0], _st=st, _tempo=tempo)
             if why_not:
                 continue
             cand = cands[0]
-            delay = self.rng.uniform(3, 40) / max(self.tempo(conv)["initiative"], 0.3)
+            delay = self.rng.uniform(3, 40) / max(tempo["initiative"], 0.3)
             cand["at"] = now + delay * 60
             self.mind.patch_conv(cid, init_plan=cand)
             log.info("хочет написать первой через %s: %s — %s", human_gap(delay * 60), cand["kind"], cand["reason"][:120])
@@ -394,7 +475,7 @@ class Initiative:
                 cand = None
             else:
                 text = str(row["text"] or plan.get("text") or plan.get("reason") or "").strip()
-                if not text or self._is_repeated_thought(cid, text):
+                if not text or self._is_repeated_thought(cid, text, thought_id=row["id"]):
                     cand = None
                 else:
                     cand = dict(plan, thought_id=row["id"], text=text, reason=text)

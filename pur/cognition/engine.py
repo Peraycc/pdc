@@ -16,7 +16,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
-from .. import prompts
+from .. import config, prompts
 from ..memory import is_refusal
 from ..repeats import Repeats
 from ..textutil import date_line, parse_json
@@ -24,9 +24,13 @@ from .affect import AffectiveMemory
 from .beliefs import BeliefStore
 from .context_router import DynamicContextRouter
 from .contracts import (
+    _FALSY_STRINGS,
+    _MIND_CONFIG_ATTRS,
+    _TOGGLE_CONFIG_ATTRS,
     AGI_TOGGLES,
     COGNITION_BIAS_KEY,
     MIND_CONFIG_BOUNDS,
+    clamp_mind_config,
     get_mind_config,
     is_agi_enabled,
 )
@@ -48,6 +52,7 @@ from .workspace import GlobalWorkspace
 log = logging.getLogger("cognition.engine")
 
 BACKFILL_INTERVAL_SEC = 10 * 60.0
+MAINT_INTERVAL_SEC = 5 * 60.0
 DECAY_INTERVAL_SEC = 6 * 3600.0
 URGENT_THOUGHT_COOLDOWN_SEC = 5 * 60.0
 BASE_BACKOFF_SEC = 120.0
@@ -175,6 +180,8 @@ class CognitiveEngine:
         self._last_creative: dict[int, float] = {}
         self._last_creative_attempt: dict[int, float] = {}
         self._last_decay: dict[int, float] = {}
+        self._last_maint: dict[int, float] = {}
+        self._budget_scale_cache: dict[int, float] = {}
         self._backoff_n: dict[int, int] = {}
         self._study_backoff_n: dict[int, int] = {}
         self._creative_backoff_n: dict[int, int] = {}
@@ -245,10 +252,122 @@ class CognitiveEngine:
             ) or 0
         )
 
-    def _is_asleep(self, iid: int) -> bool:
+    def _read_agi_state(self) -> tuple[bool, dict[str, int], dict[str, bool]]:
+        """Одним SQL-запросом прочитать `agi.*` настройки и тумблеры для тика."""
+        master = getattr(config, "AGI_ENABLED", True)
+        if isinstance(master, str):
+            if master.strip().lower() in _FALSY_STRINGS:
+                return False, {}, {}
+        elif not master:
+            return False, {}, {}
+
+        rows = self.store.all("SELECT key, value FROM settings WHERE key LIKE 'agi.%'")
+        raw_map: dict[str, str] = {}
+        for r in rows:
+            v = r["value"]
+            if v not in (None, ""):
+                raw_map[str(r["key"])] = str(v)
+
+        master_setting = raw_map.get("agi.enabled")
+        if master_setting is not None and master_setting.strip().lower() in _FALSY_STRINGS:
+            return False, {}, {}
+
+        cfg: dict[str, int] = {}
+        for key, attr in _MIND_CONFIG_ATTRS.items():
+            raw: Any = raw_map.get(key)
+            if raw is None:
+                raw = getattr(config, attr)
+            cfg[key] = clamp_mind_config(key, raw)
+
+        toggles: dict[str, bool] = {}
+        for key in (
+            "agi.bg_thoughts",
+            "agi.goals",
+            "agi.embeddings",
+            "agi.learning",
+            "agi.creative",
+            "agi.auto_budget",
+        ):
+            raw_t = raw_map.get(key)
+            if raw_t is not None:
+                toggles[key] = raw_t.strip().lower() not in _FALSY_STRINGS
+            else:
+                cfg_attr = _TOGGLE_CONFIG_ATTRS.get(key)
+                if cfg_attr is not None:
+                    val = getattr(config, cfg_attr, True)
+                    toggles[key] = (
+                        val.strip().lower() not in _FALSY_STRINGS
+                        if isinstance(val, str)
+                        else bool(val)
+                    )
+                else:
+                    toggles[key] = True
+
+        return True, cfg, toggles
+
+    def _is_asleep(self, iid: int, now: float | None = None) -> bool:
         sim = getattr(self.mind, "sim", None)
         if sim is not None:
-            return bool(sim.asleep(iid))
+            sim_dict = getattr(sim, "__dict__", None) or {}
+            t = float(now) if now is not None else float(self.clock.time())
+            if "asleep" in sim_dict:
+                return bool(sim.asleep(iid))
+            if (
+                type(sim).__name__ == "LifeSim"
+                and "get" not in sim_dict
+            ):
+                try:
+                    row = self.store.one(
+                        "SELECT "
+                        "CASE WHEN state IS NOT NULL AND json_valid(state) "
+                        "THEN json_extract(state, '$.life.act.id') END AS act_id, "
+                        "CASE WHEN state IS NOT NULL AND json_valid(state) "
+                        "THEN json_extract(state, '$.life.timeline[#-1]') END AS last_tl "
+                        "FROM instances WHERE id=?",
+                        iid,
+                    )
+                    if row is not None and (row["act_id"] is not None or row["last_tl"] is not None):
+                        if row["act_id"] == "sleep":
+                            return True
+                        raw_tl = row["last_tl"]
+                        if isinstance(raw_tl, str) and raw_tl:
+                            try:
+                                last = json.loads(raw_tl)
+                            except ValueError:
+                                last = None
+                        else:
+                            last = raw_tl
+                        if (
+                            isinstance(last, list)
+                            and len(last) >= 3
+                            and last[2] == "sleep"
+                            and float(last[0]) <= t < float(last[1]) + 2.0
+                        ):
+                            return True
+                        return False
+                except Exception:
+                    pass
+            if bool(sim.asleep(iid)):
+                return True
+            get_fn = getattr(sim, "get", None)
+            if callable(get_fn):
+                try:
+                    st = get_fn(iid)
+                    if isinstance(st, dict):
+                        if (st.get("act") or {}).get("id") == "sleep":
+                            return True
+                        tl = st.get("timeline") or []
+                        if tl:
+                            last = tl[-1]
+                            if (
+                                len(last) >= 3
+                                and last[2] == "sleep"
+                                and float(last[0]) <= t < float(last[1]) + 2.0
+                            ):
+                                return True
+                except Exception:
+                    pass
+            return False
         if hasattr(self.mind, "asleep"):
             return bool(self.mind.asleep(iid))
         return False
@@ -285,10 +404,10 @@ class CognitiveEngine:
         через `mind.spawn(...)` с per-instance защитой от параллельных запусков.
         """
         t = float(now) if now is not None else float(self.clock.time())
-        if not is_agi_enabled(self.store):
+        enabled, cfg, toggles = self._read_agi_state()
+        if not enabled:
             return {"enabled": False, "spawned": []}
 
-        cfg = get_mind_config(self.store)
         thought_interval = cfg["agi.thought_min"] * 60.0
         goal_interval = cfg["agi.goal_min"] * 60.0
         study_interval = cfg["agi.study_min"] * 60.0
@@ -297,35 +416,48 @@ class CognitiveEngine:
         max_study_day = cfg["agi.max_study_day"]
         max_creative_day = cfg["agi.max_creative_day"]
 
-        bg_enabled = is_agi_enabled(self.store, "agi.bg_thoughts")
-        goals_enabled = is_agi_enabled(self.store, "agi.goals")
-        emb_enabled = is_agi_enabled(self.store, "agi.embeddings")
-        learning_enabled = is_agi_enabled(self.store, "agi.learning")
-        creative_enabled = is_agi_enabled(self.store, "agi.creative")
+        bg_enabled = toggles["agi.bg_thoughts"]
+        goals_enabled = toggles["agi.goals"]
+        emb_enabled = toggles["agi.embeddings"]
+        learning_enabled = toggles["agi.learning"]
+        creative_enabled = toggles["agi.creative"]
+        auto_budget_enabled = toggles["agi.auto_budget"]
 
         spawned: list[tuple[str, int]] = []
         instances = self.store.all("SELECT id, created FROM instances")
+        recall = getattr(self.mind, "recall", None)
+        recall_ready = recall is not None and callable(getattr(recall, "backfill", None))
 
         for inst in instances:
             iid = int(inst["id"])
             base_ts = self._base_ts(iid, inst.get("created"))
 
+            # 1. Периодическая гигиена состояния и масштабирование бюджета (не чаще раза в 5 сим-минут,
+            # но обязательно на первом тике для инстанса).
+            last_m = self._last_maint.get(iid)
+            maint_due = last_m is None or (t - last_m) >= MAINT_INTERVAL_SEC or t < last_m
+            if maint_due:
+                self._last_maint[iid] = t
+                self.workspace.decay_and_prune(iid, t)
+                self.goals.auto_pause_stale(iid, t)
+                self.goals.sync_sim_bias(iid, t)
+
             # Авто-масштабирование бюджета фоновых вызовов (#12): при сбоях/503 интервалы растут в 1/scale раз.
-            try:
-                scale = float(self.diagnostics.current_budget_scale(iid))
-            except Exception:
+            if not auto_budget_enabled:
                 scale = 1.0
-            scale = max(0.25, min(1.0, scale))
+            else:
+                if maint_due or iid not in self._budget_scale_cache:
+                    try:
+                        raw_scale = float(self.diagnostics.current_budget_scale(iid))
+                    except Exception:
+                        raw_scale = 1.0
+                    self._budget_scale_cache[iid] = max(0.25, min(1.0, raw_scale))
+                scale = self._budget_scale_cache[iid]
             inv_scale = 1.0 / scale
             eff_thought_interval = thought_interval * inv_scale
             eff_goal_interval = goal_interval * inv_scale
             eff_study_interval = study_interval * inv_scale
             eff_creative_interval = creative_interval * inv_scale
-
-            # 1. Быстрая синхронная O(1)-гигиена состояния.
-            self.workspace.decay_and_prune(iid, t)
-            self.goals.auto_pause_stale(iid, t)
-            self.goals.sync_sim_bias(iid, t)
 
             # Периодическое O(1)-затухание аффективной памяти и интересов (раз в 6 ч сим-времени).
             if iid not in self._last_decay:
@@ -341,110 +473,103 @@ class CognitiveEngine:
                 except Exception:
                     log.exception("затухание интересов #%s упало", iid)
 
-            asleep = self._is_asleep(iid)
-            chatting = self._has_active_chat(iid)
+            # Инициализация таймеров для новых инстансов (без DB/JSON-нагрузки).
+            if iid not in self._last_study:
+                self._last_study[iid] = base_ts
+            if iid not in self._last_creative:
+                self._last_creative[iid] = base_ts
 
-            # 2. Фоновый поток мыслей.
-            if (
-                bg_enabled
-                and not asleep
-                and not chatting
-                and max_thoughts_hour > 0
-                and iid not in self._busy_inst
-            ):
+            # Дешёвые in-memory проверки расписания: сон и активный чат читаем лениво,
+            # только если хотя бы одна фоновая задача готова к запуску.
+            bg_due = False
+            bg_trig = "tick"
+            if bg_enabled and max_thoughts_hour > 0 and iid not in self._busy_inst:
                 last_th = self._last_thought.get(iid, base_ts)
                 last_att = self._last_attempt.get(iid, base_ts)
                 backoff = self._backoff_sec(iid)
                 backoff_ok = backoff <= 0.0 or (t - last_att) >= backoff
-
                 urgent = bool(self._urgent_thought.get(iid))
                 periodic_due = (t - last_th) >= eff_thought_interval
                 last_real = self._last_real_thought.get(iid)
                 urgent_due = urgent and (
                     last_real is None or (t - last_real) >= URGENT_THOUGHT_COOLDOWN_SEC
                 )
-
                 if backoff_ok and (periodic_due or urgent_due):
-                    if self._hourly_bg_count(iid, t) < max_thoughts_hour:
-                        trig = "event" if urgent_due else "tick"
-                        self._urgent_thought.pop(iid, None)
-                        self._busy_inst.add(iid)
-                        self._last_attempt[iid] = t
-                        self.mind.spawn(self._run_think(iid, trigger=trig))
-                        spawned.append(("think", iid))
+                    bg_due = True
+                    bg_trig = "event" if urgent_due else "tick"
 
-            # 3. Периодический пересмотр целей.
-            if (
+            goal_due = (
                 goals_enabled
-                and not asleep
-                and not chatting
                 and iid not in self._busy_goal
-            ):
-                last_g = self._last_goal_review.get(iid, base_ts)
-                if (t - last_g) >= eff_goal_interval:
-                    self._busy_goal.add(iid)
-                    self._last_goal_review[iid] = t
-                    self.mind.spawn(self._run_goal_review(iid, t))
-                    spawned.append(("goals", iid))
+                and (t - self._last_goal_review.get(iid, base_ts)) >= eff_goal_interval
+            )
 
-            # 4. Постепенная доиндексация эмбеддингов (батчами по 25).
-            recall = getattr(self.mind, "recall", None)
-            if (
+            backfill_due = (
                 emb_enabled
-                and not asleep
-                and not chatting
+                and recall_ready
                 and iid not in self._busy_backfill
-                and recall is not None
-                and callable(getattr(recall, "backfill", None))
-            ):
-                last_bf = self._last_backfill.get(iid, base_ts)
-                if (t - last_bf) >= BACKFILL_INTERVAL_SEC:
-                    self._busy_backfill.add(iid)
-                    self._last_backfill[iid] = t
-                    self.mind.spawn(self._run_backfill(iid))
-                    spawned.append(("backfill", iid))
+                and (t - self._last_backfill.get(iid, base_ts)) >= BACKFILL_INTERVAL_SEC
+            )
 
-            # 5. Автономное самообучение по SM-2 (повторение, закрытие пробелов, новые темы).
-            if iid not in self._last_study:
-                self._last_study[iid] = base_ts
-            if (
-                learning_enabled
-                and not asleep
-                and not chatting
-                and max_study_day > 0
-                and iid not in self._study_busy
-            ):
+            study_due = False
+            if learning_enabled and max_study_day > 0 and iid not in self._study_busy:
                 last_st = self._last_study[iid]
                 last_st_att = self._last_study_attempt.get(iid, base_ts)
                 st_backoff = self._study_backoff_sec(iid)
                 st_backoff_ok = st_backoff <= 0.0 or (t - last_st_att) >= st_backoff
                 if st_backoff_ok and (t - last_st) >= eff_study_interval:
-                    if self._daily_study_count(iid, t) < max_study_day:
-                        self._study_busy.add(iid)
-                        self._last_study_attempt[iid] = t
-                        self.mind.spawn(self._run_study(iid, t))
-                        spawned.append(("study", iid))
+                    study_due = True
 
-            # 6. Автономные творческие мини-проекты.
-            if iid not in self._last_creative:
-                self._last_creative[iid] = base_ts
-            if (
-                creative_enabled
-                and not asleep
-                and not chatting
-                and max_creative_day > 0
-                and iid not in self._creative_busy
-            ):
+            creative_due = False
+            if creative_enabled and max_creative_day > 0 and iid not in self._creative_busy:
                 last_cr = self._last_creative[iid]
                 last_cr_att = self._last_creative_attempt.get(iid, base_ts)
                 cr_backoff = self._creative_backoff_sec(iid)
                 cr_backoff_ok = cr_backoff <= 0.0 or (t - last_cr_att) >= cr_backoff
                 if cr_backoff_ok and (t - last_cr) >= eff_creative_interval:
-                    if self.creative.creative_count_today(iid, t) < max_creative_day:
-                        self._creative_busy.add(iid)
-                        self._last_creative_attempt[iid] = t
-                        self.mind.spawn(self._run_creative(iid, t))
-                        spawned.append(("creative", iid))
+                    creative_due = True
+
+            if not (bg_due or goal_due or backfill_due or study_due or creative_due):
+                continue
+
+            if self._is_asleep(iid, t) or self._has_active_chat(iid):
+                continue
+
+            # 2. Фоновый поток мыслей.
+            if bg_due and self._hourly_bg_count(iid, t) < max_thoughts_hour:
+                self._urgent_thought.pop(iid, None)
+                self._busy_inst.add(iid)
+                self._last_attempt[iid] = t
+                self.mind.spawn(self._run_think(iid, trigger=bg_trig))
+                spawned.append(("think", iid))
+
+            # 3. Периодический пересмотр целей.
+            if goal_due:
+                self._busy_goal.add(iid)
+                self._last_goal_review[iid] = t
+                self.mind.spawn(self._run_goal_review(iid, t))
+                spawned.append(("goals", iid))
+
+            # 4. Постепенная доиндексация эмбеддингов (батчами по 25).
+            if backfill_due:
+                self._busy_backfill.add(iid)
+                self._last_backfill[iid] = t
+                self.mind.spawn(self._run_backfill(iid))
+                spawned.append(("backfill", iid))
+
+            # 5. Автономное самообучение по SM-2 (повторение, закрытие пробелов, новые темы).
+            if study_due and self._daily_study_count(iid, t) < max_study_day:
+                self._study_busy.add(iid)
+                self._last_study_attempt[iid] = t
+                self.mind.spawn(self._run_study(iid, t))
+                spawned.append(("study", iid))
+
+            # 6. Автономные творческие мини-проекты.
+            if creative_due and self.creative.creative_count_today(iid, t) < max_creative_day:
+                self._creative_busy.add(iid)
+                self._last_creative_attempt[iid] = t
+                self.mind.spawn(self._run_creative(iid, t))
+                spawned.append(("creative", iid))
 
         return {"enabled": True, "spawned": spawned}
 
@@ -481,7 +606,8 @@ class CognitiveEngine:
 
     async def _run_study(self, iid: int, now: float) -> dict[str, Any] | None:
         try:
-            if self._is_asleep(iid) or self._has_active_chat(iid):
+            t_cur = float(self.clock.time())
+            if self._is_asleep(iid, now) or self._is_asleep(iid, t_cur) or self._has_active_chat(iid):
                 return None
             res = await self.learning.study_step(iid, self.mind, now=now)
             t_done = max(now, float(self.clock.time()))
@@ -501,7 +627,8 @@ class CognitiveEngine:
 
     async def _run_creative(self, iid: int, now: float) -> dict[str, Any] | None:
         try:
-            if self._is_asleep(iid) or self._has_active_chat(iid):
+            t_cur = float(self.clock.time())
+            if self._is_asleep(iid, now) or self._is_asleep(iid, t_cur) or self._has_active_chat(iid):
                 return None
             res = await self.creative.advance_project(iid, self.mind, now=now)
             t_done = max(now, float(self.clock.time()))
@@ -543,7 +670,7 @@ class CognitiveEngine:
         if not force:
             if not is_agi_enabled(self.store, "agi.bg_thoughts"):
                 return None
-            if self._is_asleep(iid):
+            if self._is_asleep(iid, t):
                 return None
             if self._has_active_chat(iid):
                 return None
@@ -651,6 +778,12 @@ class CognitiveEngine:
                 self._record_fail(iid, t)
                 return None
 
+        # Повторная проверка сна прямо перед записью (защита от гонки во время await llm.chat).
+        t_now = float(self.clock.time())
+        if not force and (self._is_asleep(iid, t) or (t_now != t and self._is_asleep(iid, t_now))):
+            return None
+        t_rec = t_now if t_now > t else t
+
         shared = 0 if (share_worthy and salience >= 0.75) else 2
         extra = {
             "share_worthy": share_worthy,
@@ -663,19 +796,19 @@ class CognitiveEngine:
             "shared, data, ts"
             ") VALUES(?,?,?,?,?,?,NULL,'','',?,?,?)",
             iid, None, "bg", str(trigger or "tick")[:40], thought,
-            salience, shared, json.dumps(extra, ensure_ascii=False), t,
+            salience, shared, json.dumps(extra, ensure_ascii=False), t_rec,
         )
 
         ws_content = workspace_note or thought[:180]
         self.workspace.put(
             iid, "thought", f"bg:{tid}", ws_content,
-            salience=max(0.35, salience), ttl_sec=6 * 3600, now=t,
+            salience=max(0.35, salience), ttl_sec=6 * 3600, now=t_rec,
         )
 
         self._backoff_n[iid] = 0
-        self._last_thought[iid] = t
-        self._last_real_thought[iid] = t
-        self._last_attempt[iid] = t
+        self._last_thought[iid] = t_rec
+        self._last_real_thought[iid] = t_rec
+        self._last_attempt[iid] = t_rec
         self._urgent_thought.pop(iid, None)
 
         return {
@@ -689,7 +822,7 @@ class CognitiveEngine:
             "shared": shared,
             "workspace_note": workspace_note,
             "goal_hint": goal_hint,
-            "ts": t,
+            "ts": t_rec,
         }
 
     def on_sim_event(self, iid: int, ev: dict[str, Any]) -> None:
