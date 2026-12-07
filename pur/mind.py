@@ -125,6 +125,9 @@ class Mind:
         self.tricky = None                  # Tricky Towers (tricky.TrickyTowers), ставит app.py
         self.cognition = None               # когнитивная архитектура (cognition.CognitiveEngine), ставит app.py
         self.shown_thoughts = {}            # разговор → id фоновых мыслей, показанных в рабочей памяти
+        self._last_affect = {}              # разговор → сработавшие аффективные маркеры последнего хода
+        self.last_route = {}                # разговор → метаданные DynamicContextRouter последнего промпта
+        self._social_seen_msg = {}          # разговор → последний id сообщения, учтённый в SocialGraph
         self.sensing = {}                   # разговор → задачи «рассматривает/слушает вложение»
         self.listen_for = {}                # разговор → сколько секунд слушать голосовое
 
@@ -406,6 +409,67 @@ class Mind:
                                "ORDER BY id DESC LIMIT 10", cid, st.get("answered_id", 0))
         return any(URGENT_RE.search(r["content"]) for r in fresh)
 
+    def _observe_group_social(self, iid, cid, prev_ans, now_ts):
+        """Zero-LLM обновление SocialGraph по новым сообщениям в групповом чате (идемпотентно по id)."""
+        if not self.cognition:
+            return
+        social_eng = getattr(self.cognition, "social", None)
+        if social_eng is None or not is_agi_enabled(self.store, "agi.social_graph"):
+            return
+        since_id = max(int(prev_ans or 0), int(self._social_seen_msg.get(cid) or 0))
+        fresh_rows = self.store.all(
+            "SELECT id, user_id, author, content, ts FROM messages "
+            "WHERE conv_id=? AND role='user' AND id>? ORDER BY id",
+            cid, since_id,
+        )
+        if not fresh_rows:
+            return
+        prev_rows = self.store.all(
+            "SELECT user_id, author FROM messages "
+            "WHERE conv_id=? AND role='user' AND user_id IS NOT NULL AND id<=? "
+            "ORDER BY id DESC LIMIT 16",
+            cid, since_id,
+        )
+        recent_speakers = []
+        name_to_uid = {}
+        for pr in reversed(prev_rows):
+            puid = int(pr["user_id"])
+            if not recent_speakers or recent_speakers[-1] != puid:
+                recent_speakers.append(puid)
+            auth = str(pr.get("author") or "").strip().lower()
+            if auth:
+                name_to_uid[auth] = puid
+        recent_speakers = recent_speakers[-4:]
+
+        for row in fresh_rows:
+            self._social_seen_msg[cid] = int(row["id"])
+            raw_uid = row.get("user_id")
+            if raw_uid is None:
+                continue
+            uid = int(raw_uid)
+            uname = str(row.get("author") or "").strip()
+            if uname:
+                name_to_uid[uname.lower()] = uid
+            content = str(row.get("content") or "")
+            if uname and content.startswith(f"{uname}: "):
+                content = content[len(uname) + 2:]
+            reply_uid = None
+            m_rep = re.match(r"^\(в ответ на ([^:«\)]+)", content)
+            if m_rep:
+                cand_name = m_rep.group(1).strip().lower()
+                cand_uid = name_to_uid.get(cand_name)
+                if cand_uid and cand_uid != uid:
+                    reply_uid = cand_uid
+            msg_ts = float(row.get("ts") or now_ts)
+            social_eng.observe_group_message(
+                iid, cid, uid, uname, content,
+                reply_to_user_id=reply_uid,
+                recent_speakers=recent_speakers[-4:],
+                now=msg_ts,
+            )
+            if not recent_speakers or recent_speakers[-1] != uid:
+                recent_speakers.append(uid)
+
     # ---------- ответ ----------
     async def reply(self, cid, woke=False, nudged=False, situation=None):
         """nudged — /nudge или «отвечу позже» подошло: читает сразу, даже если спит."""
@@ -443,6 +507,10 @@ class Mind:
             situation = situation or prompts.SEEN_LATE.format(reason=seen_reason)
         addressed = None
         if conv["kind"] == "group":
+            try:
+                self._observe_group_social(iid, cid, st.get("answered_id", 0), self.now())
+            except Exception:
+                log.exception("social_graph: ошибка наблюдения за группой")
             addressed = self.addressed.pop(cid, None) or st.get("pending_addressed") or (True if nudged else None)
             chance = GROUP_CHANCE_ACTIVE if self.active(cid) else GROUP_CHANCE
             if not addressed and not urgent and random.random() > chance:
@@ -470,15 +538,20 @@ class Mind:
 
         (self.careful.add if urgent else self.careful.discard)(cid)
         last_user = self.last_user_id(cid)
-        if self.cognition and (getattr(self.cognition, "metacog", None) or getattr(self.cognition, "tom", None)):
+        if self.cognition:
             prev_ans = st.get("answered_id", 0)
             fresh_rows = self.store.all(
-                "SELECT content FROM messages WHERE conv_id=? AND role='user' AND id>? ORDER BY id",
+                "SELECT id, user_id, author, content, ts FROM messages WHERE conv_id=? AND role='user' AND id>? ORDER BY id",
                 cid, prev_ans,
             )
             user_texts = [r["content"] for r in fresh_rows if r.get("content")]
+            now_ts = self.now()
+            if conv["kind"] == "group":
+                try:
+                    self._observe_group_social(iid, cid, prev_ans, now_ts)
+                except Exception:
+                    log.exception("social_graph: ошибка наблюдения за группой")
             if user_texts:
-                now_ts = self.now()
                 if getattr(self.cognition, "metacog", None):
                     try:
                         self.cognition.metacog.evaluate_turn_outcome(iid, cid, user_texts, now_ts)
@@ -494,6 +567,19 @@ class Mind:
                         self.cognition.tom.observe_user_messages(iid, conv["user_id"], user_texts, now_ts)
                     except Exception:
                         log.exception("theory of mind: ошибка наблюдения за сообщениями")
+                affect_eng = getattr(self.cognition, "affect", None)
+                if affect_eng is not None and is_agi_enabled(self.store, "agi.affect"):
+                    try:
+                        joined_user_text = "\n".join(user_texts)
+                        triggered_affect = affect_eng.react_to_text(iid, joined_user_text, sim=self.sim, now=now_ts)
+                        self._last_affect[cid] = triggered_affect or []
+                    except Exception:
+                        self._last_affect[cid] = []
+                        log.exception("аффективная память: ошибка реакции на текст")
+                else:
+                    self._last_affect[cid] = []
+            else:
+                self._last_affect[cid] = []
         history = self.recent(cid)
         rep = await self.think(cid, history, situation)
         st = self.conv_state(cid)
@@ -970,107 +1056,301 @@ class Mind:
         self.shown_thoughts[cid] = []
         if self.cognition:
             now = self.now()
-            ws = getattr(self.cognition, "workspace", None)
-            if ws is not None:
-                try:
-                    ws_block = ws.render_prompt(iid, now=now)
-                    if ws_block:
-                        parts.append(ws_block)
-                        header_len = len(ws_block.splitlines()[0]) if ws_block else 0
-                        top_ws = ws.top(iid, limit=6, max_chars=max(0, 700 - header_len - 1), now=now)
-                        cand_tids = []
-                        for it in top_ws:
-                            key = str(it.get("key") or "")
-                            if it.get("slot") == "thought" and key.startswith("bg:"):
-                                try:
-                                    cand_tids.append(int(key[3:]))
-                                except ValueError:
-                                    pass
-                        if cand_tids:
-                            marks = ",".join("?" * len(cand_tids))
-                            unshared = self.store.all(
-                                f"SELECT id FROM thoughts WHERE instance_id=? AND kind='bg' AND shared=0 AND id IN ({marks})",
-                                iid, *cand_tids,
-                            )
-                            self.shown_thoughts[cid] = [r["id"] for r in unshared]
-                except Exception:
-                    log.exception("ошибка рендера GlobalWorkspace")
-            try:
-                bel_rows = []
-                if self.recall and callable(getattr(self.recall, "beliefs", None)) and query:
-                    bel_rows = self.recall.beliefs(iid, query, limit=6, q_vec=q_vec)
-                bel_store = getattr(self.cognition, "beliefs", None)
-                if bel_store is not None:
-                    top_rows = bel_store.top_for(iid, limit=6)
-                    seen_b = {b["id"] for b in bel_rows}
-                    for b in top_rows:
-                        if b["id"] not in seen_b and len(bel_rows) < 6:
-                            seen_b.add(b["id"])
-                            bel_rows.append(b)
-                if bel_rows:
-                    bel_header = "Твои усвоенные уроки и наблюдения (учитывай на деле, не цитируй в лоб):"
-                    bel_lines, used_ids = [], []
-                    used_len = len(bel_header)
-                    for b in bel_rows:
-                        rule = str(b.get("rule") or "").strip()
-                        if not rule:
-                            continue
-                        dom = str(b.get("domain") or "general").strip()
-                        line = f"- [{dom}] {rule}"
-                        if used_len + 1 + len(line) > 450:
-                            avail = 450 - used_len - 1 - len(f"- [{dom}] ")
-                            if not bel_lines and avail >= 16:
-                                bel_lines.append(f"- [{dom}] {rule[:avail - 1].rstrip()}…")
-                                used_ids.append(b["id"])
-                            break
-                        bel_lines.append(line)
-                        used_len += 1 + len(line)
-                        used_ids.append(b["id"])
-                    if bel_lines:
-                        parts.append((bel_header + "\n" + "\n".join(bel_lines))[:450])
-                        if bel_store is not None and callable(getattr(bel_store, "touch_used", None)):
-                            bel_store.touch_used(iid, used_ids, now=now)
-            except Exception:
-                log.exception("ошибка подбора убеждений для промпта")
-            learning_eng = getattr(self.cognition, "learning", None)
-            if learning_eng is not None and query and is_agi_enabled(self.store, "agi.learning"):
-                try:
-                    learn_block = learning_eng.render_prompt(iid, query, now=now, max_chars=360)
-                    if learn_block:
-                        parts.append(learn_block)
-                except Exception:
-                    log.exception("ошибка рендера LearningEngine для промпта")
+            is_group = conv["kind"] == "group"
+
+            # Текст для классификации режима DynamicContextRouter — последний ход собеседника (или situation).
+            if is_group:
+                last_u = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+                route_text = (last_u or situation or "")[-500:]
+            else:
+                tail_u = []
+                for m in reversed(history):
+                    if m["role"] != "user":
+                        break
+                    tail_u.append(m["content"])
+                    if len(tail_u) >= 3:
+                        break
+                if tail_u:
+                    route_text = "\n".join(reversed(tail_u))[-500:]
+                else:
+                    last_u = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+                    route_text = (last_u or situation or "")[-500:]
+
             tom_eng = getattr(self.cognition, "tom", None)
+            tom_model = None
+            route_tom_mood = "neutral"
             if (
-                conv["kind"] == "dm"
+                not is_group
                 and conv.get("user_id")
                 and tom_eng is not None
                 and is_agi_enabled(self.store, "agi.tom")
             ):
                 try:
-                    tom_block = tom_eng.render_prompt(iid, conv["user_id"], now=now, max_chars=260)
+                    tom_model = tom_eng.get(iid, conv["user_id"], now=now)
+                    if isinstance(tom_model, dict) and float(tom_model.get("mood_confidence") or 0.0) >= 0.35:
+                        route_tom_mood = str(tom_model.get("inferred_mood") or "neutral")
+                except Exception:
+                    tom_model = None
+
+            active_game = ""
+            if self.chess and self.chess.ready and self.chess.status_text(cid):
+                active_game = "chess"
+            elif mc_plat and getattr(mc_plat, "in_world", False):
+                active_game = "minecraft"
+            elif self.tricky and self.tricky.online:
+                active_game = "tricky"
+
+            triggered_affect = self._last_affect.get(cid)
+            has_conflict = bool(
+                triggered_affect
+                and any(float(m.get("valence") or 0.0) <= -0.45 for m in triggered_affect if isinstance(m, dict))
+            )
+
+            router = getattr(self.cognition, "router", None)
+            if router is not None and callable(getattr(router, "classify", None)) and callable(getattr(router, "assemble", None)):
+                mode = router.classify(
+                    route_text,
+                    is_group=is_group,
+                    tom_mood=route_tom_mood,
+                    active_game=active_game,
+                    has_conflict=has_conflict,
+                )
+                alloc = router.allocate(mode) if callable(getattr(router, "allocate", None)) else {}
+            else:
+                mode = "group" if is_group else "technical"
+                alloc = {}
+
+            def _budget(key, default_cap):
+                if router is None or key not in alloc:
+                    return default_cap
+                return int(alloc[key])
+
+            blocks = {}
+            ws_cand_tids = []
+            bel_used_ids = []
+            bel_store = getattr(self.cognition, "beliefs", None)
+
+            # 1. GlobalWorkspace
+            ws = getattr(self.cognition, "workspace", None)
+            ws_cap = _budget("workspace", 700)
+            if ws is not None and ws_cap > 0:
+                try:
+                    ws_block = ws.render_prompt(iid, now=now)
+                    if ws_block:
+                        blocks["workspace"] = ws_block
+                        header_len = len(ws_block.splitlines()[0]) if ws_block else 0
+                        top_ws = ws.top(iid, limit=6, max_chars=max(0, min(700, ws_cap) - header_len - 1), now=now)
+                        for it in top_ws:
+                            key = str(it.get("key") or "")
+                            if it.get("slot") == "thought" and key.startswith("bg:"):
+                                try:
+                                    ws_cand_tids.append(int(key[3:]))
+                                except ValueError:
+                                    pass
+                except Exception:
+                    log.exception("ошибка рендера GlobalWorkspace")
+
+            # 2. BeliefStore
+            bel_cap = _budget("beliefs", 450)
+            if bel_cap > 0:
+                try:
+                    bel_rows = []
+                    if self.recall and callable(getattr(self.recall, "beliefs", None)) and query:
+                        bel_rows = self.recall.beliefs(iid, query, limit=6, q_vec=q_vec)
+                    if bel_store is not None:
+                        top_rows = bel_store.top_for(iid, limit=6)
+                        seen_b = {b["id"] for b in bel_rows}
+                        for b in top_rows:
+                            if b["id"] not in seen_b and len(bel_rows) < 6:
+                                seen_b.add(b["id"])
+                                bel_rows.append(b)
+                    if bel_rows:
+                        bel_header = "Твои усвоенные уроки и наблюдения (учитывай на деле, не цитируй в лоб):"
+                        bel_lines = []
+                        max_b = max(80, min(450, bel_cap))
+                        used_len = len(bel_header)
+                        for b in bel_rows:
+                            rule = str(b.get("rule") or "").strip()
+                            if not rule:
+                                continue
+                            dom = str(b.get("domain") or "general").strip()
+                            line = f"- [{dom}] {rule}"
+                            if used_len + 1 + len(line) > max_b:
+                                avail = max_b - used_len - 1 - len(f"- [{dom}] ")
+                                if not bel_lines and avail >= 16:
+                                    bel_lines.append(f"- [{dom}] {rule[:avail - 1].rstrip()}…")
+                                    bel_used_ids.append(b["id"])
+                                break
+                            bel_lines.append(line)
+                            used_len += 1 + len(line)
+                            bel_used_ids.append(b["id"])
+                        if bel_lines:
+                            blocks["beliefs"] = (bel_header + "\n" + "\n".join(bel_lines))[:max_b]
+                except Exception:
+                    log.exception("ошибка подбора убеждений для промпта")
+
+            # 3. LearningEngine
+            learning_eng = getattr(self.cognition, "learning", None)
+            learn_cap = _budget("learning", 360)
+            if learning_eng is not None and query and learn_cap > 0 and is_agi_enabled(self.store, "agi.learning"):
+                try:
+                    learn_block = learning_eng.render_prompt(iid, query, now=now, max_chars=learn_cap)
+                    if learn_block:
+                        blocks["learning"] = learn_block
+                except Exception:
+                    log.exception("ошибка рендера LearningEngine для промпта")
+
+            # 4. TheoryOfMind (только DM)
+            tom_cap = _budget("tom", 260)
+            if (
+                not is_group
+                and conv.get("user_id")
+                and tom_eng is not None
+                and tom_cap > 0
+                and is_agi_enabled(self.store, "agi.tom")
+            ):
+                try:
+                    tom_block = tom_eng.render_prompt(iid, conv["user_id"], now=now, max_chars=tom_cap)
                     if tom_block:
-                        parts.append(tom_block)
+                        blocks["tom"] = tom_block
                 except Exception:
                     log.exception("ошибка рендера TheoryOfMind для промпта")
-            reas_eng = getattr(self.cognition, "reasoning", None)
-            if reas_eng is not None and query and is_agi_enabled(self.store, "agi.reasoning"):
+
+            # 5. SocialGraph (только group)
+            social_eng = getattr(self.cognition, "social", None)
+            social_cap = _budget("social", 300)
+            if is_group and social_eng is not None and social_cap > 0 and is_agi_enabled(self.store, "agi.social_graph"):
                 try:
-                    reas_block = reas_eng.render_prompt(iid, query, max_chars=240)
+                    sp_ids = [m["user_id"] for m in history if m["role"] == "user" and m["user_id"]]
+                    social_block = social_eng.render_group_prompt(iid, cid, speakers=sp_ids, max_chars=social_cap)
+                    if social_block:
+                        blocks["social"] = social_block
+                except Exception:
+                    log.exception("ошибка рендера SocialGraph для промпта")
+
+            # 6. ReasoningEngine
+            reas_eng = getattr(self.cognition, "reasoning", None)
+            reas_cap = _budget("reasoning", 240)
+            if reas_eng is not None and query and reas_cap > 0 and is_agi_enabled(self.store, "agi.reasoning"):
+                try:
+                    reas_block = reas_eng.render_prompt(iid, query, max_chars=reas_cap)
                     if reas_block:
-                        parts.append(reas_block)
+                        blocks["reasoning"] = reas_block
                 except Exception:
                     log.exception("ошибка рендера ReasoningEngine для промпта")
+
+            # 7. AffectiveMemory (из _last_affect[cid], с безопасным read-only фоллбеком если хода ещё не было)
+            affect_eng = getattr(self.cognition, "affect", None)
+            affect_cap = _budget("affect", 220)
+            if affect_eng is not None and affect_cap > 0 and is_agi_enabled(self.store, "agi.affect"):
+                try:
+                    aff_block = ""
+                    if cid in self._last_affect:
+                        if triggered_affect:
+                            aff_block = affect_eng.render_prompt(triggered_markers=triggered_affect, max_chars=affect_cap)
+                    elif route_text:
+                        aff_block = affect_eng.render_prompt(iid, route_text, now=now, max_chars=affect_cap)
+                    if aff_block:
+                        blocks["affect"] = aff_block
+                except Exception:
+                    log.exception("ошибка рендера AffectiveMemory для промпта")
+
+            # 8. NarrativeIdentity
+            narr_eng = getattr(self.cognition, "narrative", None)
+            narr_cap = _budget("narrative", 280)
+            if narr_eng is not None and narr_cap > 0 and is_agi_enabled(self.store, "agi.narrative"):
+                try:
+                    narr_block = narr_eng.render_prompt(iid, now=now, max_chars=narr_cap)
+                    if narr_block:
+                        blocks["narrative"] = narr_block
+                except Exception:
+                    log.exception("ошибка рендера NarrativeIdentity для промпта")
+
+            # 9. EpistemicVigilance
+            ep_eng = getattr(self.cognition, "epistemic", None)
+            ep_cap = _budget("epistemic", 260)
+            if ep_eng is not None and ep_cap > 0 and is_agi_enabled(self.store, "agi.epistemic"):
+                try:
+                    ep_block = ep_eng.render_prompt(iid, query=route_text or query, max_chars=ep_cap)
+                    if ep_block:
+                        blocks["epistemic"] = ep_block
+                except Exception:
+                    log.exception("ошибка рендера EpistemicVigilance для промпта")
+
+            # 10. CreativeStudio
+            cr_eng = getattr(self.cognition, "creative", None)
+            cr_cap = _budget("creative", 240)
+            if cr_eng is not None and cr_cap > 0 and is_agi_enabled(self.store, "agi.creative"):
+                try:
+                    cr_block = cr_eng.render_prompt(iid, max_chars=cr_cap)
+                    if cr_block:
+                        blocks["creative"] = cr_block
+                except Exception:
+                    log.exception("ошибка рендера CreativeStudio для промпта")
+
+            # 11. CounterfactualSimulator (только при should_simulate==True -> быстрый детерминированный simulate_options!)
+            cf_eng = getattr(self.cognition, "counterfactual", None)
+            cf_cap = _budget("counterfactual", 240)
+            if cf_eng is not None and cf_cap > 0 and is_agi_enabled(self.store, "agi.counterfactual"):
+                try:
+                    mood_v = 0.0
+                    if self.sim:
+                        try:
+                            mood_v = float((self.sim.get(iid).get("mood") or {}).get("v", 0.0))
+                        except Exception:
+                            mood_v = 0.0
+                    cf_dom = "mc" if active_game == "minecraft" else "dialogue"
+                    if cf_eng.should_simulate(iid, route_text, tom=tom_model, mood_v=mood_v, domain=cf_dom):
+                        cf_res = cf_eng.simulate_options(iid, route_text, domain=cf_dom, tom=tom_model)
+                        cf_block = cf_eng.render_prompt(cf_res, max_chars=cf_cap)
+                        if cf_block:
+                            blocks["counterfactual"] = cf_block
+                except Exception:
+                    log.exception("ошибка рендера CounterfactualSimulator для промпта")
+
+            # 12. SkillLibrary
             skills_eng = getattr(self.cognition, "skills", None)
-            if skills_eng is not None and query and is_agi_enabled(self.store, "agi.skills"):
+            sk_cap = _budget("skills", 220)
+            if skills_eng is not None and query and sk_cap > 0 and is_agi_enabled(self.store, "agi.skills"):
                 try:
                     sk_block = skills_eng.render_for_planner(iid, query, domain=None, limit=2)
                     if sk_block:
-                        if len(sk_block) > 220:
-                            sk_block = sk_block[:219].rstrip() + "…"
-                        parts.append(sk_block)
+                        blocks["skills"] = sk_block
                 except Exception:
                     log.exception("ошибка рендера SkillLibrary для промпта")
+
+            # Сборка блоков через DynamicContextRouter (#11)
+            if router is not None and callable(getattr(router, "assemble", None)):
+                try:
+                    combined_cog, route_meta = router.assemble(mode, blocks)
+                except Exception:
+                    log.exception("ошибка DynamicContextRouter.assemble")
+                    combined_cog = "\n\n".join(v for v in blocks.values() if v)
+                    route_meta = {"mode": mode, "chars": len(combined_cog), "total_cap": 0, "included": list(blocks.keys())}
+            else:
+                combined_cog = "\n\n".join(v for v in blocks.values() if v)
+                route_meta = {"mode": "fallback", "chars": len(combined_cog), "total_cap": 0, "included": list(blocks.keys())}
+
+            self.last_route[cid] = route_meta
+            if combined_cog:
+                parts.append(combined_cog)
+
+            included_set = set(route_meta.get("included") or ())
+            if "workspace" in included_set and ws_cand_tids:
+                try:
+                    marks = ",".join("?" * len(ws_cand_tids))
+                    unshared = self.store.all(
+                        f"SELECT id FROM thoughts WHERE instance_id=? AND kind='bg' AND shared=0 AND id IN ({marks})",
+                        iid, *ws_cand_tids,
+                    )
+                    self.shown_thoughts[cid] = [r["id"] for r in unshared]
+                except Exception:
+                    log.exception("не удалось отметить кандидатов показанных мыслей")
+            if "beliefs" in included_set and bel_used_ids and bel_store is not None and callable(getattr(bel_store, "touch_used", None)):
+                try:
+                    bel_store.touch_used(iid, bel_used_ids, now=now)
+                except Exception:
+                    log.exception("не удалось обновить touch_used для убеждений")
         chat = self.target_chat(cid)
         if chat:
             parts.append(prompts.PLATFORM.get(chat["platform"], ""))
@@ -1149,6 +1429,7 @@ class Mind:
         iid = conv["instance_id"]
         day = f"{self.clock.now():%d.%m}"
         search_q = None
+        calc_code = None
         if self.scrub_links(cid, rep) and self.chess and self.chess.ready \
                 and not any(str(a.get("type", "")).lower() == "chess" for a in rep.actions):
             # дала «ссылку на партию» словами — значит, собралась бросить вызов: бросаем по-настоящему
@@ -1291,6 +1572,67 @@ class Mind:
                         log.info("гипотеза #%s: %s", hid, statement[:80])
                     except Exception:
                         log.exception("действие hypothesis не выполнилось")
+            elif (
+                kind == "calc"
+                and self.cognition
+                and getattr(self.cognition, "sandbox", None)
+                and is_agi_enabled(self.store, "agi.sandbox")
+            ):
+                code = str(a.get("code") or text).strip()[:2000]
+                if code:
+                    calc_code = code
+            elif (
+                kind == "fact_check"
+                and self.cognition
+                and getattr(self.cognition, "epistemic", None)
+                and is_agi_enabled(self.store, "agi.epistemic")
+            ):
+                claim = str(a.get("claim") or text).strip()[:360]
+                if claim:
+                    self.spawn(self._run_fact_check(iid, claim, now=self.now()))
+                    log.info("запущен фактчекинг: %s", claim[:80])
+            elif (
+                kind == "creative"
+                and self.cognition
+                and getattr(self.cognition, "creative", None)
+                and is_agi_enabled(self.store, "agi.creative")
+            ):
+                op = str(a.get("op") or "start").strip().lower()
+                title = str(a.get("title") or text).strip()[:160]
+                proj_kind = str(a.get("kind") or "note").strip().lower()
+                inspiration = str(a.get("inspiration") or "").strip()[:300]
+                steps_arg = a.get("steps") if isinstance(a.get("steps"), list) else None
+                raw_pid = a.get("id") if a.get("id") is not None else a.get("project_id")
+                pid = None
+                if raw_pid is not None and not isinstance(raw_pid, bool):
+                    try:
+                        pid = int(str(raw_pid).strip().lstrip("#"))
+                    except (TypeError, ValueError):
+                        pid = None
+                cr = self.cognition.creative
+                try:
+                    if op in ("start", "create", "add") and title:
+                        new_pid = cr.create(
+                            iid, title, kind=proj_kind, inspiration=inspiration,
+                            steps=steps_arg, now=self.now(),
+                        )
+                        log.info("творческий проект #%s создан: %s", new_pid, title[:80])
+                    elif op in ("step", "advance"):
+                        if pid is None and title:
+                            low_t = title.lower()
+                            for p in cr.list_all(iid, limit=20):
+                                if p["title"].lower() == low_t or low_t in p["title"].lower():
+                                    pid = p["id"]
+                                    break
+                            if pid is None:
+                                pid = cr.create(
+                                    iid, title, kind=proj_kind, inspiration=inspiration,
+                                    steps=steps_arg, now=self.now(),
+                                )
+                        self.spawn(self._run_creative_action(iid, pid, now=self.now()))
+                        log.info("запущен шаг творческого проекта (id=%s)", pid)
+                except Exception:
+                    log.exception("действие creative не выполнилось")
             elif kind == "tricky" and self.tricky and self.tricky.online:
                 self.spawn(self.tricky.exec_action(a))
         if rep.reaction and rep.decision in ("reply", "react") and react_to:
@@ -1308,6 +1650,10 @@ class Mind:
             result = "sent" if await self.deliver(cid, rep, default_reply) else "failed"
         else:
             log.info("решила %s", "поставить только реакцию" if rep.decision == "react" else "промолчать")
+        if calc_code and self.cognition and getattr(self.cognition, "sandbox", None) and is_agi_enabled(self.store, "agi.sandbox"):
+            calc_res = await self.do_calc(cid, calc_code)
+            if result != "sent" and calc_res == "sent":
+                result = "sent"
         if search_q and self.search and self.now() - self.last_search_ts > SEARCH_COOLDOWN:
             await self.do_search(cid, search_q)
         return result
@@ -1343,6 +1689,60 @@ class Mind:
         if rep:
             rep.actions = [a for a in rep.actions if a.get("type") != "search"]
             await self.act(cid, rep)
+
+    async def do_calc(self, cid, code):
+        conv = self.ident.conv(cid)
+        iid = conv["instance_id"]
+        res = self.cognition.sandbox.run(code)
+        log.info("песочница: %s → ok=%s (%s)", code[:120], res.get("ok"), (res.get("result") or res.get("error") or "")[:120])
+        if res.get("ok"):
+            result_str = res.get("result") or res.get("output") or "(пусто)"
+            if res.get("output") and res.get("result") and res["output"] != res["result"]:
+                result_str = f"{res['result']} (вывод: {res['output'][:200]})"
+            ep = getattr(self.cognition, "epistemic", None)
+            if ep is not None and is_agi_enabled(self.store, "agi.epistemic"):
+                try:
+                    ep.record_claim(
+                        iid,
+                        f"Расчёт `{code[:140]}` = {result_str[:160]}",
+                        source_kind="sandbox_calc",
+                        reliability=0.95,
+                        evidence=f"SafeSandbox ({res.get('steps', 0)} шагов)",
+                        now=self.now(),
+                    )
+                except Exception:
+                    log.exception("эпистемика: ошибка записи результата расчёта")
+        else:
+            result_str = f"ошибка расчёта: {res.get('error') or 'не удалось выполнить'}"
+        situation = prompts.SANDBOX_DONE.format(code=code[:240], result=result_str[:400])
+        rep = await self.think(cid, self.recent(cid), situation)
+        if rep:
+            rep.actions = [a for a in rep.actions if str(a.get("type", "")).lower() != "calc"]
+            return await self.act(cid, rep)
+        return "none"
+
+    async def _run_fact_check(self, iid, claim, now=None):
+        try:
+            ep = getattr(self.cognition, "epistemic", None) if self.cognition else None
+            if ep is None:
+                return None
+            res = await ep.fact_check(iid, claim, search=self.search, llm=self.llm, now=now)
+            log.info("фактчекинг #%s: «%s» → %s (%.2f)", iid, claim[:60],
+                     (res or {}).get("status"), float((res or {}).get("reliability") or 0.0))
+            return res
+        except Exception:
+            log.exception("фактчекинг не удался")
+            return None
+
+    async def _run_creative_action(self, iid, pid, now=None):
+        try:
+            cr = getattr(self.cognition, "creative", None) if self.cognition else None
+            if cr is None:
+                return None
+            return await cr.advance_project(iid, self, now=now, project_id=pid, force=True)
+        except Exception:
+            log.exception("творческий шаг из диалога не удался")
+            return None
 
     # ---------- доставка ----------
     def limit_rare(self, cid, part):

@@ -6,6 +6,7 @@
 import logging
 
 from . import config, prompts
+from .cognition.contracts import is_agi_enabled
 from .llm import ROLES
 from .textutil import human_gap
 
@@ -20,6 +21,12 @@ HELP = """/status — что с ней, отношение, модели
 /skills [домен] — библиотека процедурных навыков и их надёжность
 /tom — модель собеседника (настрой, потребности, стиль общения)
 /hypotheses — открытые, подтверждённые и опровергнутые гипотезы
+/calc <код/выражение> — точный расчёт в безопасной Python-песочнице
+/chapters — автобиографические главы жизни и динамические интересы
+/projects — творческие мини-проекты и черновики
+/claims [статус] — проверенные и спорные утверждения (фактчекинг)
+/social — социальный граф и профиль групповых чатов
+/diag — самодиагностика (аудит, сбои LLM, проблемные модели, бюджет)
 /think — запустить фоновую мысль прямо сейчас
 /recall <запрос> — гибридный поиск по памяти (FTS5 + векторы)
 /model [роль] [модели] — посмотреть или сменить модели (роли: chat, smart, vision, audio, tts, embed)
@@ -46,6 +53,14 @@ _TOGGLE_SHORT = (
     ("agi.skills", "навыки"),
     ("agi.tom", "tom"),
     ("agi.reasoning", "гипотезы"),
+    ("agi.counterfactual", "симулятор"),
+    ("agi.affect", "аффект"),
+    ("agi.narrative", "главы"),
+    ("agi.epistemic", "фактчек"),
+    ("agi.creative", "творчество"),
+    ("agi.sandbox", "песочница"),
+    ("agi.social_graph", "соцграф"),
+    ("agi.auto_budget", "автобюджет"),
 )
 
 
@@ -321,6 +336,17 @@ class Commands:
                 f"учёба и навыки: понятий {ls.get('total', 0)} (ср. {avg_m}%, к повтору {ls.get('due', 0)}, "
                 f"пробелов {ls.get('with_gaps', 0)}, сессий {ls.get('studied_today', 0)}/{cnt.get('max_study_day', 3)}), "
                 f"навыков {act_sk}, гипотез {open_h}"
+            )
+        if "budget_scale" in snap or "creative_projects" in snap:
+            b_scale = float(snap.get("budget_scale", 1.0))
+            disp_n = cnt.get("disputed_claims", 0)
+            lines.append(
+                f"расширенная когниция: глав {cnt.get('chapters', 0)}, интересов {cnt.get('interests', 0)}, "
+                f"аффектов {cnt.get('affective_tags', 0)}, утверждений {cnt.get('epistemic_claims', 0)}"
+                f"{f' (спорных {disp_n})' if disp_n else ''}, "
+                f"проектов {cnt.get('active_creative', 0)}/{cnt.get('creative_projects', 0)} "
+                f"(шагов {cnt.get('creative_today', 0)}/{cnt.get('max_creative_day', 2)}), "
+                f"соц. связей {cnt.get('social_edges', 0)}, бюджет {b_scale:.2f}"
             )
         ws = snap.get("workspace") or []
         if ws:
@@ -623,4 +649,183 @@ class Commands:
                 lines.append(f"  [{via}] {txt}")
         if not any_hit:
             lines.append("ничего не нашлось")
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_calc(self, m, uid, args):
+        code = args.strip()
+        if not code:
+            await self.say(m, "использование: /calc <выражение или код Python>")
+            return
+        cog = getattr(self.mind, "cognition", None)
+        sb = getattr(cog, "sandbox", None) if cog is not None else None
+        if sb is None:
+            await self.say(m, "песочница расчётов недоступна")
+            return
+        if not is_agi_enabled(self.store, "agi.sandbox"):
+            await self.say(m, "песочница расчётов выключена (agi.sandbox=0)")
+            return
+        res = sb.run(code)
+        if res.get("ok"):
+            lines = [f"🧮 Результат: {res.get('result') or '(пусто)'}"]
+            if res.get("output") and res["output"] != res.get("result"):
+                lines.append(f"вывод:\n{res['output'][:1500]}")
+            lines.append(f"(шагов AST: {res.get('steps', 0)})")
+            await self.say(m, "\n".join(lines))
+        else:
+            err_lines = [f"🧮 Ошибка: {res.get('error') or 'не удалось выполнить'}"]
+            if res.get("output"):
+                err_lines.append(f"вывод до ошибки:\n{res['output'][:800]}")
+            await self.say(m, "\n".join(err_lines))
+
+    async def cmd_chapters(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        narr = getattr(cog, "narrative", None) if cog is not None else None
+        if narr is None:
+            await self.say(m, "модуль глав жизни и интересов недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        now = self.mind.now()
+        chaps = narr.list_chapters(iid, limit=8)
+        ints = narr.top_interests(iid, limit=10, now=now)
+        if not chaps and not ints:
+            await self.say(m, "глав жизни и интересов пока нет")
+            return
+        lines = []
+        if chaps:
+            lines.append(f"Главы жизни ({len(chaps)}):")
+            for ch in chaps:
+                ps = self.mind.clock.local(ch["period_start"]).strftime("%d.%m") if ch.get("period_start") else "?"
+                pe = self.mind.clock.local(ch["period_end"]).strftime("%d.%m") if ch.get("period_end") else "?"
+                themes = ", ".join((ch.get("themes") or [])[:4])
+                th_s = f" · темы: {themes}" if themes else ""
+                lines.append(f"#{ch['id']} «{ch['title']}» ({ps}–{pe}, настрой {ch.get('mood_avg', 0.0):+.2f}){th_s}")
+                lines.append(f"  {str(ch.get('summary') or '')[:220]}")
+                if ch.get("growth_notes"):
+                    lines.append(f"  рост: {str(ch['growth_notes'])[:160]}")
+        else:
+            lines.append("Главы жизни: пока нет")
+        if ints:
+            lines.append(f"Интересы ({len(ints)}):")
+            for it in ints:
+                pct = int(round(float(it.get("effective_weight", it.get("weight", 0.0))) * 100))
+                lines.append(f"  - {it['topic']} ({pct}%, {it.get('origin', 'chat')})")
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_projects(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        cr = getattr(cog, "creative", None) if cog is not None else None
+        if cr is None:
+            await self.say(m, "модуль творческих проектов недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        st_arg = args.strip().lower() or None
+        rows = cr.list_all(iid, status=st_arg, limit=15)
+        if not rows:
+            await self.say(m, f"творческих проектов со статусом «{st_arg}» нет" if st_arg else "творческих проектов пока нет")
+            return
+        lines = [f"Творческие проекты ({len(rows)}):"]
+        for p in rows[:12]:
+            steps = p.get("steps") or []
+            done_n = sum(1 for s in steps if isinstance(s, dict) and s.get("done"))
+            prog = f"{done_n}/{len(steps)} шагов" if steps else "без плана"
+            lines.append(f"#{p['id']} [{p['status']} · {p['kind']} · {prog}] «{p['title']}»")
+            art = " ".join(str(p.get("artifact") or "").split())
+            if art:
+                lines.append(f"  черновик: {art[:180]}{'…' if len(art) > 180 else ''}")
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_claims(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        ep = getattr(cog, "epistemic", None) if cog is not None else None
+        if ep is None:
+            await self.say(m, "модуль эпистемической проверки недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        st_arg = args.strip().lower() or None
+        rows = ep.list_all(iid, status=st_arg, limit=20)
+        if not rows:
+            await self.say(m, f"утверждений со статусом «{st_arg}» нет" if st_arg else "утверждений пока нет")
+            return
+        disputed_n = sum(1 for c in rows if c.get("status") == "disputed")
+        header = f"Утверждения ({len(rows)}" + (f", спорных: {disputed_n}" if disputed_n else "") + "):"
+        lines = [header]
+        for c in rows[:15]:
+            pct = int(round(float(c.get("reliability") or 0.0) * 100))
+            st_lbl = str(c.get("status") or "unverified")
+            mark = "⚠️ " if st_lbl == "disputed" else ("❌ " if st_lbl == "refuted" else ("✅ " if st_lbl == "verified" else "• "))
+            lines.append(f"{mark}#{c['id']} [{st_lbl} · {pct}% · {c.get('source_kind', '?')}] {str(c.get('claim') or '')[:150]}")
+            if c.get("conflict_with"):
+                lines.append(f"   конфликт: {str(c['conflict_with'])[:160]}")
+            elif c.get("evidence"):
+                lines.append(f"   основание: {str(c['evidence'])[:160]}")
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_social(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        soc = getattr(cog, "social", None) if cog is not None else None
+        if soc is None:
+            await self.say(m, "модуль социального графа недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        snap = soc.snapshot(iid, conv_id=conv["id"] if conv["kind"] == "group" else None)
+        edges = snap.get("edges") or []
+        profiles = snap.get("profiles") or []
+        if not edges and not profiles:
+            await self.say(m, "данных социального графа групп пока нет")
+            return
+        lines = ["Социальный граф групп:"]
+        for prof in profiles[:5]:
+            vibe = prof.get("vibe") or "—"
+            lines.append(f"Группа #{prof['conv_id']} · атмосфера: {vibe}")
+            experts = prof.get("experts") or {}
+            if experts:
+                ex_s = ", ".join(
+                    f"{dom}: {info.get('name') if isinstance(info, dict) else info}"
+                    for dom, info in list(experts.items())[:5]
+                )
+                lines.append(f"  знатоки: {ex_s}")
+            memes = prof.get("memes") or []
+            if memes:
+                lines.append("  словечки/мемы: " + ", ".join(str(x) for x in memes[-6:]))
+        if edges:
+            lines.append(f"Связи ({len(edges)}):")
+            for e in edges[:15]:
+                note = f" ({e['notes']})" if e.get("notes") else ""
+                lines.append(
+                    f"  #{e['conv_id']} {e['user_a_name']} ↔ {e['user_b_name']}: "
+                    f"{e['relation']}, aff={float(e.get('affinity') or 0.5):.2f}, ×{e.get('interactions', 0)}{note}"
+                )
+        await self.say(m, "\n".join(lines))
+
+    async def cmd_diag(self, m, uid, args):
+        cog = getattr(self.mind, "cognition", None)
+        diag = getattr(cog, "diagnostics", None) if cog is not None else None
+        if diag is None:
+            await self.say(m, "модуль самодиагностики недоступен")
+            return
+        conv = self.conv_of(m, uid)
+        iid = conv["instance_id"]
+        now = self.mind.now()
+        rep = diag.run_daily(iid, self.mind, now=now)
+        scale = diag.current_budget_scale(iid)
+        tl = diag.timeline(iid, days=7)
+        fail_pct = int(round(float(rep.get("llm_fail_rate") or 0.0) * 100))
+        sk_pct = int(round(float(rep.get("skill_success_rate") or 0.0) * 100))
+        probs = rep.get("problem_models") or []
+        lines = [
+            f"Диагностика ({rep.get('day', '—')}):",
+            f"аудит (24ч): ошибок {rep.get('audit_errors', 0)}, странностей {rep.get('audit_oddities', 0)}",
+            f"LLM (24ч): вызовов {rep.get('llm_calls', 0)}, сбои {fail_pct}%",
+            f"ошибок ожидания: {rep.get('pred_errors', 0)} · навыки: {sk_pct}% · "
+            f"настроение: v={float(rep.get('avg_mood_v') or 0.0):+.2f}, a={float(rep.get('avg_mood_a') or 0.3):.2f}",
+            f"бюджет фона (budget_scale): {scale:.2f}",
+            "проблемные модели: " + (", ".join(probs) if probs else "нет"),
+        ]
+        if len(tl) > 1:
+            hist_s = ", ".join(f"{r['day'][-5:]}:{float(r.get('budget_scale', 1.0)):.2f}" for r in tl[-5:])
+            lines.append(f"история ({len(tl)} дн.): {hist_s}")
         await self.say(m, "\n".join(lines))

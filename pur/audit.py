@@ -411,6 +411,96 @@ class Audit:
                     f"петля в графе понятий (concept_links #{ln['id']}: src_id==dst_id=={ln['src_id']})",
                 ))
 
+        # 10. расширенная когниция: творчество во сне, диапазоны аффекта / эпистемики / диагностики
+        def _in_range(val, lo, hi):
+            if val is None or isinstance(val, bool):
+                return False
+            try:
+                fv = float(val)
+                return math.isfinite(fv) and lo <= fv <= hi
+            except (TypeError, ValueError):
+                return False
+
+        creative_count = 0
+        affect_count = 0
+        claims_count = 0
+        if self._has_table("thoughts"):
+            cr_thoughts = self.store.all(
+                "SELECT id, ts, trigger, text FROM thoughts WHERE instance_id=? AND kind='creative' "
+                "AND ts>=? AND ts<=? ORDER BY ts ASC, id ASC",
+                iid, since, until,
+            )
+            for th in cr_thoughts:
+                x, _ = self.at(tl, th["ts"])
+                if x and x[2] == "sleep" and th["ts"] < x[1] - 1:
+                    out.append(finding(
+                        "странно", "творчество во сне", th["ts"],
+                        f"творческая мысль во сне: «{str(th.get('text') or '')[:70]}»",
+                    ))
+
+        if self._has_table("creative_projects"):
+            cr_rows = self.store.all(
+                "SELECT id, title, updated, created, completed FROM creative_projects WHERE instance_id=?",
+                iid,
+            )
+            creative_count = len(cr_rows)
+            for pr in cr_rows:
+                ts_c = float(pr.get("updated") or pr.get("created") or 0)
+                if since <= ts_c <= until:
+                    x, _ = self.at(tl, ts_c)
+                    if x and x[2] == "sleep" and ts_c < x[1] - 1:
+                        out.append(finding(
+                            "странно", "творчество во сне", ts_c,
+                            f"творческий проект #{pr['id']} «{str(pr.get('title') or '')[:60]}» обновлялся во сне",
+                        ))
+
+        if self._has_table("affective_tags"):
+            aff_rows = self.store.all(
+                "SELECT id, target_key, label, valence, arousal, updated FROM affective_tags WHERE instance_id=?",
+                iid,
+            )
+            affect_count = len(aff_rows)
+            for af in aff_rows:
+                ats = float(af.get("updated") or until)
+                lbl = str(af.get("label") or af.get("target_key") or "")[:40]
+                if not _in_range(af.get("valence"), -1.0, 1.0):
+                    out.append(finding(
+                        "ошибка", "аффект и верификация", ats,
+                        f"аффективный тег #{af['id']} «{lbl}»: valence вне [-1, 1] ({af.get('valence')})",
+                    ))
+                if not _in_range(af.get("arousal"), 0.0, 1.0):
+                    out.append(finding(
+                        "ошибка", "аффект и верификация", ats,
+                        f"аффективный тег #{af['id']} «{lbl}»: arousal вне [0, 1] ({af.get('arousal')})",
+                    ))
+
+        if self._has_table("epistemic_claims"):
+            cl_rows = self.store.all(
+                "SELECT id, claim, reliability, updated, created FROM epistemic_claims WHERE instance_id=?",
+                iid,
+            )
+            claims_count = len(cl_rows)
+            for cl in cl_rows:
+                cts = float(cl.get("updated") or cl.get("created") or until)
+                if not _in_range(cl.get("reliability"), 0.0, 1.0):
+                    out.append(finding(
+                        "ошибка", "аффект и верификация", cts,
+                        f"утверждение #{cl['id']} «{str(cl.get('claim') or '')[:50]}»: reliability вне [0, 1] ({cl.get('reliability')})",
+                    ))
+
+        if self._has_table("diagnostics_log"):
+            dg_rows = self.store.all(
+                "SELECT id, day, budget_scale, ts FROM diagnostics_log WHERE instance_id=?",
+                iid,
+            )
+            for dg in dg_rows:
+                dts = float(dg.get("ts") or until)
+                if not _in_range(dg.get("budget_scale"), 0.2, 1.0):
+                    out.append(finding(
+                        "ошибка", "аффект и верификация", dts,
+                        f"диагностика #{dg['id']} ({dg.get('day') or '?'}): budget_scale вне [0.2, 1.0] ({dg.get('budget_scale')})",
+                    ))
+
         acts = {}
         for x in tl:
             acts[x[2]] = acts.get(x[2], 0) + (min(x[1], until) - max(x[0], since)) / 3600
@@ -424,6 +514,7 @@ class Audit:
             "sleep": [f"{loc(x[0]):%d.%m %H:%M}–{loc(x[1]):%H:%M}" for x in sleeps][-7:],
             "bg_thoughts": bg_count, "active_goals": active_goals_count, "active_beliefs": active_beliefs_count,
             "study_thoughts": study_count, "concepts": concepts_count, "active_skills": skills_count,
+            "creative_projects": creative_count, "affective_tags": affect_count, "epistemic_claims": claims_count,
         })
         out.sort(key=lambda f: (LEVELS.index(f["level"]), f["ts"]))
         return {"findings": out, "stats": stats, "from": since, "to": until}

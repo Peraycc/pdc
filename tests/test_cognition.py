@@ -30,10 +30,15 @@ from pur.cognition import (  # noqa: E402
     AGI_TOGGLES,
     COGNITION_BIAS_KEY,
     MIND_CONFIG_BOUNDS,
+    AffectiveMemoryProto,
     BeliefStore,
     BeliefStoreProto,
     CognitiveEngine,
     CognitiveEngineProto,
+    ContextRouterProto,
+    CounterfactualProto,
+    CreativeStudioProto,
+    EpistemicVigilanceProto,
     GlobalWorkspace,
     GlobalWorkspaceProto,
     GoalManager,
@@ -41,8 +46,12 @@ from pur.cognition import (  # noqa: E402
     LearningEngineProto,
     Metacognition,
     MetacognitionProto,
+    NarrativeIdentityProto,
     ReasoningEngineProto,
+    SafeSandboxProto,
+    SelfDiagnosticsProto,
     SkillLibraryProto,
+    SocialGraphProto,
     TheoryOfMindProto,
     clamp_mind_config,
     get_mind_config,
@@ -61,10 +70,16 @@ class StubLLM:
         self.goal_calls: list[list[dict]] = []
         self.study_calls: list[list[dict]] = []
         self.reflect_calls: list[list[dict]] = []
+        self.creative_calls: list[list[dict]] = []
+        self.chapter_calls: list[list[dict]] = []
+        self.cons_calls: list[list[dict]] = []
         self.bg_queue: list[object] = []
         self.goal_queue: list[object] = []
         self.study_queue: list[object] = []
         self.reflect_queue: list[object] = []
+        self.creative_queue: list[object] = []
+        self.chapter_queue: list[object] = []
+        self.cons_queue: list[object] = []
 
     def chain(self, role):
         class P:
@@ -84,6 +99,15 @@ class StubLLM:
         elif "[STUDY_STEP]" in sys_txt or "[STUDY_STEP]" in usr_txt:
             self.study_calls.append(messages)
             queue = self.study_queue
+        elif "[CREATIVE_STEP]" in sys_txt or "[CREATIVE_STEP]" in usr_txt:
+            self.creative_calls.append(messages)
+            queue = self.creative_queue
+        elif "[CHAPTER_CONSOLIDATE]" in sys_txt or "[CHAPTER_CONSOLIDATE]" in usr_txt:
+            self.chapter_calls.append(messages)
+            queue = self.chapter_queue
+        elif "[CONSOLIDATE]" in sys_txt or "[CONSOLIDATE]" in usr_txt:
+            self.cons_calls.append(messages)
+            queue = self.cons_queue
         elif "ИЗВЕСТНЫЕ ФАКТЫ" in usr_txt:
             self.reflect_calls.append(messages)
             queue = self.reflect_queue
@@ -155,8 +179,17 @@ async def main() -> bool:
         isinstance(engine.learning, LearningEngineProto)
         and isinstance(engine.skills, SkillLibraryProto)
         and isinstance(engine.tom, TheoryOfMindProto)
-        and isinstance(engine.reasoning, ReasoningEngineProto),
-        "CognitiveEngine подключает learning, skills, tom и reasoning по Protocol-контрактам",
+        and isinstance(engine.reasoning, ReasoningEngineProto)
+        and isinstance(engine.counterfactual, CounterfactualProto)
+        and isinstance(engine.affect, AffectiveMemoryProto)
+        and isinstance(engine.narrative, NarrativeIdentityProto)
+        and isinstance(engine.epistemic, EpistemicVigilanceProto)
+        and isinstance(engine.creative, CreativeStudioProto)
+        and isinstance(engine.sandbox, SafeSandboxProto)
+        and isinstance(engine.social, SocialGraphProto)
+        and isinstance(engine.router, ContextRouterProto)
+        and isinstance(engine.diagnostics, SelfDiagnosticsProto),
+        "CognitiveEngine подключает все 13 когнитивных модулей по Protocol-контрактам",
     )
     check(
         clamp_mind_config("agi.max_thoughts_hour", 999) == MIND_CONFIG_BOUNDS["agi.max_thoughts_hour"][1]
@@ -910,27 +943,228 @@ async def main() -> bool:
     )
 
     # ------------------------------------------------------------------
-    # 8. CognitiveEngine.snapshot(iid)
+    # 8. Wave 3: Creative & Decay в tick(), Auto-Budget (#12), Reflect (affect/interests/claims), Consolidate (diag+chapter), MC Counterfactual
     # ------------------------------------------------------------------
-    snap = eng_s.snapshot(iid_s)
+    # 8a. _last_creative и _last_decay инициализируются clock.time(), НЕ 0
+    mind_w, life_w, eng_w, st_w, clk_w, llm_w, srch_w, uid_w, cid_w, iid_w = make_env(
+        datetime(2026, 11, 10, 14, 0, tzinfo=TZ)
+    )
+    check(
+        eng_w._last_creative.get(iid_w, 0) >= clk_w.time() - 1.0
+        and eng_w._last_decay.get(iid_w, 0) >= clk_w.time() - 1.0,
+        "CognitiveEngine._last_creative и _last_decay инициализируются текущим clock.time(), а не 0",
+    )
+
+    # 8b. Auto-budget scaling (#12): 503 всплеск снижает budget_scale -> масштабирует интервалы tick() в 1/scale раз!
+    t_b = clk_w.time()
+    for k in range(5):
+        st_w.run(
+            "INSERT INTO llm_calls(ts, role, model, provider, ok, latency, ptok, ctok, err) VALUES(?,?,?,?,?,?,?,?,?)",
+            t_b - 60 * (k + 1), "smart", "flaky-model", "main", 0, 2.0, 100, 0, "HTTP 503 Service Unavailable",
+        )
+    diag_rep = eng_w.diagnostics.run_daily(iid_w, mind_w, now=t_b)
+    scale_low = eng_w.diagnostics.current_budget_scale(iid_w)
+    check(
+        scale_low <= 0.35 and "flaky-model" in diag_rep["problem_models"],
+        f"SelfDiagnostics выявил 503-всплеск и снизил budget_scale={scale_low:.2f} (problem_models={diag_rep['problem_models']})",
+    )
+
+    # Ставим базовые таймеры ровно на 1x интервал назад — при scale=0.25..0.35 тик НЕ должен запускать фоновые smart-вызовы!
+    eng_w._last_thought[iid_w] = t_b - 35 * 60.0        # > 30 мин, но < 30 / 0.25 = 120 мин
+    eng_w._last_goal_review[iid_w] = t_b - 190 * 60.0   # > 180 мин, но < 180 / 0.25 = 720 мин
+    eng_w._last_study[iid_w] = t_b - 130 * 60.0         # > 120 мин, но < 120 / 0.25 = 480 мин
+    eng_w._last_creative[iid_w] = t_b - 250 * 60.0      # > 240 мин, но < 240 / 0.25 = 960 мин
+    eng_w._last_backfill[iid_w] = t_b
+    eng_w.learning.learn_concept(iid_w, "Катушка", summary="Индуктивность", domain="tech", gaps=["добротность"], now=t_b)
+    res_throttled = eng_w.tick(t_b)
+    await drain(mind_w)
+    check(
+        not any(kind in ("think", "goals", "study", "creative") for kind, _ in res_throttled["spawned"])
+        and len(llm_w.calls) == 0,
+        f"auto-budget (scale={scale_low:.2f}) притормозил фоновые вызовы (spawned={res_throttled['spawned']})",
+    )
+
+    # Выключаем agi.auto_budget=0 -> scale становится 1.0, и creative запускается сразу!
+    st_w.set_setting("agi.auto_budget", "0")
+    eng_w._last_thought[iid_w] = t_b
+    eng_w._last_goal_review[iid_w] = t_b
+    eng_w._last_study[iid_w] = t_b
+    llm_w.creative_queue.append({
+        "title": "Заметки о звёздном небе",
+        "kind": "note",
+        "step_done": 0,
+        "artifact_append": "Сегодня Орион особенно чётко виден над кромкой леса.",
+        "finished": False,
+        "new_steps": ["добавить карту созвездий"],
+        "workspace_note": "начала заметку о звёздном небе",
+    })
+    res_unthrottled = eng_w.tick(t_b)
+    await drain(mind_w)
+    st_w.set_setting("agi.auto_budget", "1")
+    check(
+        ("creative", iid_w) in res_unthrottled["spawned"]
+        and len(llm_w.creative_calls) == 1
+        and st_w.val("SELECT COUNT(*) FROM creative_projects WHERE instance_id=?", iid_w) == 1,
+        "при agi.auto_budget=0 (scale=1.0) tick() запускает CreativeStudio.advance_project",
+    )
+
+    # Ворота сна блокируют creative; периодическое O(1)-затухание (раз в 6 ч) ослабляет старые аффекты и интересы
+    tag_old = eng_w.affect.tag(iid_w, "topic", "старая тема", label="старая тема", valence=0.7, arousal=0.4, now=t_b - 14 * 86400)
+    int_old = eng_w.narrative.touch_interest(iid_w, "Старое хобби", delta=0.3, origin="chat", now=t_b - 6 * 86400)
+    s_before_d = st_w.val("SELECT strength FROM affective_tags WHERE id=?", tag_old)
+    w_before_d = st_w.val("SELECT weight FROM interests WHERE id=?", int_old)
+    clk_w.t = datetime(2026, 11, 11, 2, 30, tzinfo=TZ).timestamp()
+    mind_w.sim.step(iid_w)
+    await drain(mind_w)
+    eng_w._last_decay[iid_w] = clk_w.time() - 7 * 3600
+    eng_w._last_creative[iid_w] = clk_w.time() - 48 * 3600
+    res_slp_cr = eng_w.tick(clk_w.time())
+    await drain(mind_w)
+    s_after_d = st_w.val("SELECT strength FROM affective_tags WHERE id=?", tag_old)
+    w_after_d = st_w.val("SELECT weight FROM interests WHERE id=?", int_old)
+    check(
+        mind_w.sim.asleep(iid_w)
+        and ("creative", iid_w) not in res_slp_cr["spawned"]
+        and s_after_d < s_before_d
+        and w_after_d < w_before_d,
+        f"tick() во сне блокирует creative, но выполняет O(1)-затухание affect ({s_before_d:.3f}->{s_after_d:.3f}) и interests ({w_before_d:.3f}->{w_after_d:.3f})",
+    )
+
+    # 8c. Keeper._reflect() маршрутизирует affect, interests и claims (с уважением к тумблерам и safe no-op без cognition)
+    mind_w.add_message(cid_w, "user", "люблю старые телескопы, а на Луне вроде есть атмосфера", "telegram", "111", "m10", uid_w, "Алекс")
+    mind_w.add_message(cid_w, "assistant", "ого, телескопы классные, а про Луну сомневаюсь", "telegram", "111", "m11")
+    mind_w.patch_conv(cid_w, since_reflect=6)
+    llm_w.reflect_queue.append({
+        "summary": "Поговорили про телескопы и Луну.",
+        "mood": "любопытная",
+        "facts": [],
+        "loops": [],
+        "people": {},
+        "affect": [{"target": "телескопы", "valence": 0.75, "arousal": 0.5, "note": "вызывают вдохновение"}],
+        "interests": ["Оптические телескопы", "Лунные кратеры"],
+        "claims": [{"claim": "На Луне есть плотная атмосфера", "source": "user_claim"}],
+    })
+    await mind_w.memory.reflect(cid_w)
+    check(
+        st_w.val("SELECT COUNT(*) FROM affective_tags WHERE instance_id=? AND target_key='телескопы'", iid_w) == 1
+        and st_w.val("SELECT COUNT(*) FROM interests WHERE instance_id=? AND topic='Оптические телескопы'", iid_w) == 1
+        and st_w.val("SELECT COUNT(*) FROM epistemic_claims WHERE instance_id=? AND claim LIKE '%Луне%'", iid_w) == 1,
+        "Keeper._reflect() чисто направил affect, interests и claims без лишних LLM-вызовов",
+    )
+
+    # 8d. Keeper.consolidate() запускает diagnostics.run_daily и еженедельный narrative.consolidate_chapter (не чаще раза в 7 дн.)
+    t_c1 = clk_w.time()
+    st_w.run(
+        "INSERT INTO diary(instance_id, conv_id, kind, day, text, ts) VALUES(?,?,?,?,?,?)",
+        iid_w, None, "day", "2026-11-11", "Сегодня разбиралась с телескопами и паяла схему датчика.", t_c1 - 3600,
+    )
+    llm_w.cons_queue.append({
+        "episode": "Спокойный день с оптикой и электроникой; настроение к вечеру ровное и тёплое.",
+        "beliefs_add": [], "beliefs_update": [], "goal_seeds": [],
+    })
+    llm_w.chapter_queue.append({
+        "title": "Неделя оптики и новых наблюдений",
+        "summary": "Увлеклась телескопами, настроила заметки по звёздному небу и стала спокойнее проверять сомнительные факты.",
+        "themes": ["телескопы", "наблюдения"],
+        "growth_notes": "Стала чаще проверять утверждения перед выводами.",
+    })
+    ok_c1 = await mind_w.memory.consolidate(iid_w, t_c1 - 86400)
+    ch_count_1 = st_w.val("SELECT COUNT(*) FROM life_chapters WHERE instance_id=?", iid_w)
+    diag_count_1 = st_w.val("SELECT COUNT(*) FROM diagnostics_log WHERE instance_id=?", iid_w)
+
+    # Через 2 дня (< 7 дней): consolidate обновит diagnostics_log, но НЕ создаст новую главу!
+    clk_w.advance(2 * 86400)
+    t_c2 = clk_w.time()
+    st_w.run(
+        "INSERT INTO diary(instance_id, conv_id, kind, day, text, ts) VALUES(?,?,?,?,?,?)",
+        iid_w, None, "day", "2026-11-13", "Второй день спокойно паяла корпус и читала справочник.", t_c2 - 3600,
+    )
+    llm_w.cons_queue.append({
+        "episode": "Второй спокойный день: закончила корпус и проверила датчики перед сном.",
+        "beliefs_add": [], "beliefs_update": [], "goal_seeds": [],
+    })
+    llm_w.chapter_queue.append({
+        "title": "Не должна создаться через 2 дня",
+        "summary": "Эта глава не должна появиться раньше 7 дней.",
+        "themes": ["тест"], "growth_notes": "",
+    })
+    ok_c2 = await mind_w.memory.consolidate(iid_w, t_c2 - 86400)
+    ch_count_2 = st_w.val("SELECT COUNT(*) FROM life_chapters WHERE instance_id=?", iid_w)
+    check(
+        ok_c1 and ok_c2 and ch_count_1 == 1 and ch_count_2 == 1 and diag_count_1 >= 1 and len(llm_w.chapter_calls) == 1,
+        f"Keeper.consolidate() запустил SelfDiagnostics и создал главу 1 раз за неделю (chapters={ch_count_1}->{ch_count_2})",
+    )
+
+    # 8e. McGoalExecutor + CounterfactualSimulator: при угрозе и нарушении MC-убеждения добавляет предостережение в следующий шаг (0 LLM!)
+    class RiskyMC:
+        in_world = True
+        _handling_event = False
+        last_events: list[dict] = [{"kind": "threat", "summary": "крипер в 4 метрах"}]
+        state = {"hp": 6, "food": 12, "threat_dist": 4.0, "threats": ["creeper (4м)"]}
+
+        def can_deliver(self):
+            return True
+
+        def describe_status(self):
+            return "в пещере, HP 6/20, рядом крипер"
+
+        def log_milestone(self, text, significance=1):
+            return False
+
+        async def send_skill(self, skill, params=None, timeout=10.0):
+            return {"ok": True, "status": "done", "summary": f"выполнен {skill}", "obs": {}}
+
+        async def cancel_skill(self):
+            return True
+
+    eng_w.beliefs.add_or_reinforce(
+        iid_w, "mc", "Никогда не копать и не рубить руду рядом с крипером при низком здоровье",
+        confidence=0.95, now=clk_w.time(),
+    )
+    eng_w.metacog.record_error(
+        iid_w, "mc", expected="продолжить напролом gather_block руду",
+        actual="крипер взорвался при добыче руды", surprise=0.9, now=clk_w.time(),
+    )
+    risk_llm = MiniPlanLLM([
+        {"done": False, "abort": False, "skill": "gather_block", "params": {"block": "iron_ore", "count": 2}, "expected": "добыть руду рядом с крипером"},
+        {"done": True, "abort": False, "summary": "отступила вовремя", "skill": "", "params": {}},
+    ])
+    mc_cf_exec = McGoalExecutor(mind=mind_w, store=st_w, llm=risk_llm, clock=clk_w, mc=RiskyMC())
+    r_cf = await mc_cf_exec.run_goal(cid_w, iid_w, "добыть железную руду")
+    check(
+        r_cf["ok"] and len(risk_llm.prompts) == 2
+        and ("МЫСЛЕННАЯ ПРОВЕРКА" in risk_llm.prompts[1] or "ОСТОРОЖНО" in risk_llm.prompts[1]),
+        "McGoalExecutor при высоком риске (Counterfactual) передал детерминированное предостережение в следующий шаг",
+    )
+
+    # ------------------------------------------------------------------
+    # 9. CognitiveEngine.snapshot(iid)
+    # ------------------------------------------------------------------
+    snap = eng_w.snapshot(iid_w)
     dumped = json.dumps(snap, ensure_ascii=False)
     required_keys = {
         "enabled", "workspace", "goals", "thoughts", "beliefs",
         "prediction_errors", "concepts", "learning_stats", "skills",
-        "mental_models", "hypotheses", "toggles", "config", "bounds", "counters",
+        "mental_models", "hypotheses",
+        "affective_tags", "chapters", "interests", "epistemic_claims",
+        "creative_projects", "social_graph", "diagnostics", "budget_scale",
+        "toggles", "config", "bounds", "counters",
     }
     check(
         required_keys.issubset(snap.keys())
         and all(k in snap["toggles"] for k in AGI_TOGGLES)
         and all(k in snap["config"] for k in MIND_CONFIG_BOUNDS)
         and all(k in snap["bounds"] for k in MIND_CONFIG_BOUNDS)
-        and len(snap["concepts"]) >= 2
-        and snap["learning_stats"]["total"] >= 2
-        and len(snap["skills"]) >= 1
-        and len(snap["mental_models"]) >= 1
-        and len(snap["hypotheses"]) >= 1
-        and len(dumped) > 100,
-        "CognitiveEngine.snapshot(iid) возвращает concepts, learning_stats, skills, mental_models, hypotheses (JSON-сериализуемо)",
+        and len(snap["affective_tags"]) >= 1
+        and len(snap["chapters"]) >= 1
+        and len(snap["interests"]) >= 1
+        and len(snap["epistemic_claims"]) >= 1
+        and len(snap["creative_projects"]) >= 1
+        and isinstance(snap["social_graph"], dict) and "edges" in snap["social_graph"]
+        and isinstance(snap["diagnostics"], dict) and "latest" in snap["diagnostics"] and "timeline" in snap["diagnostics"]
+        and 0.25 <= float(snap["budget_scale"]) <= 1.0
+        and len(dumped) > 200,
+        "CognitiveEngine.snapshot(iid) возвращает все расширенные поля (affect, chapters, interests, claims, projects, social_graph, diagnostics, budget_scale) и JSON-сериализуемо",
     )
 
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")

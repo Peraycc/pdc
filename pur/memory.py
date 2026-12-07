@@ -9,7 +9,7 @@ import logging
 import re
 from datetime import datetime
 
-from . import prompts
+from . import config, prompts
 from .cognition.contracts import is_agi_enabled
 from .textutil import day_label, parse_json
 
@@ -195,7 +195,7 @@ class Keeper:
                 delta = mind.add_bond(iid, conv["user_id"], max(-step, min(step, float(data["bond"]))), "reflect")
             except (TypeError, ValueError):
                 pass
-        n_lessons, n_errors, n_concepts, n_hyps, tom_upd = self._apply_reflect_cognition(
+        n_lessons, n_errors, n_concepts, n_hyps, tom_upd, n_affect, n_interests, n_claims = self._apply_reflect_cognition(
             iid, conv, data, speakers, now
         )
         extra_parts = []
@@ -209,6 +209,12 @@ class Keeper:
             extra_parts.append(f"гипотез +{n_hyps}")
         if tom_upd:
             extra_parts.append("ToM обновлён")
+        if n_affect:
+            extra_parts.append(f"аффектов +{n_affect}")
+        if n_interests:
+            extra_parts.append(f"интересов +{n_interests}")
+        if n_claims:
+            extra_parts.append(f"утверждений +{n_claims}")
         extra = (", " + ", ".join(extra_parts)) if extra_parts else ""
         log.info("рефлексия #%s: фактов +%d (заменено %d), петель +%d (закрыто %d), отношение %+.1f, настроение «%s»%s",
                  cid, added, replaced, new_loops, closed, delta, mood, extra)
@@ -225,17 +231,21 @@ class Keeper:
             return None
 
     def _apply_reflect_cognition(self, iid, conv, data, speakers, now):
-        """Применить опциональные lessons, prediction_errors, concepts_learned, user_mental_model и hypotheses из JSON рефлексии."""
+        """Применить опциональные lessons, prediction_errors, concepts_learned, user_mental_model, hypotheses, affect, interests и claims из JSON рефлексии."""
         cog = getattr(self.mind, "cognition", None)
         if cog is None:
-            return 0, 0, 0, 0, False
+            return 0, 0, 0, 0, False, 0, 0, 0
         dm = conv["kind"] == "dm"
         beliefs_api = getattr(cog, "beliefs", None)
         metacog_api = getattr(cog, "metacog", None)
         learning_api = getattr(cog, "learning", None)
         tom_api = getattr(cog, "tom", None)
         reasoning_api = getattr(cog, "reasoning", None)
+        affect_api = getattr(cog, "affect", None)
+        narrative_api = getattr(cog, "narrative", None)
+        epistemic_api = getattr(cog, "epistemic", None)
         n_lessons = n_errors = n_concepts = n_hyps = 0
+        n_affect = n_interests = n_claims = 0
         tom_upd = False
 
         raw_lessons = data.get("lessons")
@@ -400,7 +410,93 @@ class Keeper:
                 except Exception as e:
                     log.warning("рефлексия: не удалось сохранить гипотезу (%s)", str(e)[:160])
 
-        return n_lessons, n_errors, n_concepts, n_hyps, tom_upd
+        raw_affect = data.get("affect")
+        if (
+            isinstance(raw_affect, list)
+            and affect_api is not None
+            and is_agi_enabled(self.store, "agi.affect")
+        ):
+            valid_types = ("concept", "fact", "event", "person", "place", "topic")
+            for item in raw_affect[:5]:
+                if not isinstance(item, dict):
+                    continue
+                target = str(item.get("target") or item.get("target_key") or item.get("label") or "").strip()
+                if len(target) < 2 or is_refusal(target):
+                    continue
+                tt = str(item.get("target_type") or item.get("type") or "topic").strip().lower()
+                if tt not in valid_types:
+                    tt = "topic"
+                label = str(item.get("label") or target).strip()[:120]
+                note = str(item.get("note") or "").strip()[:220]
+                if note and is_refusal(note):
+                    note = ""
+                try:
+                    val = max(-1.0, min(1.0, float(item.get("valence", 0.0))))
+                except (TypeError, ValueError):
+                    val = 0.0
+                try:
+                    aro = max(0.0, min(1.0, float(item.get("arousal", 0.3))))
+                except (TypeError, ValueError):
+                    aro = 0.3
+                try:
+                    if affect_api.tag(
+                        iid, tt, target[:120], label=label, valence=val, arousal=aro, note=note, now=now,
+                    ):
+                        n_affect += 1
+                except Exception as e:
+                    log.warning("рефлексия: не удалось сохранить аффект «%s» (%s)", target[:40], str(e)[:160])
+
+        raw_interests = data.get("interests")
+        if (
+            isinstance(raw_interests, list)
+            and narrative_api is not None
+            and is_agi_enabled(self.store, "agi.narrative")
+        ):
+            for item in raw_interests[:5]:
+                if isinstance(item, str):
+                    topic = item.strip()
+                    delta = 0.12
+                elif isinstance(item, dict):
+                    topic = str(item.get("topic") or item.get("name") or "").strip()
+                    try:
+                        delta = max(-1.0, min(1.0, float(item.get("delta", 0.12))))
+                    except (TypeError, ValueError):
+                        delta = 0.12
+                else:
+                    continue
+                if len(topic) < 2 or is_refusal(topic):
+                    continue
+                try:
+                    if narrative_api.touch_interest(iid, topic[:120], delta=delta, origin="reflect", now=now):
+                        n_interests += 1
+                except Exception as e:
+                    log.warning("рефлексия: не удалось обновить интерес «%s» (%s)", topic[:40], str(e)[:160])
+
+        raw_claims = data.get("claims")
+        if (
+            isinstance(raw_claims, list)
+            and epistemic_api is not None
+            and is_agi_enabled(self.store, "agi.epistemic")
+        ):
+            for item in raw_claims[:5]:
+                if isinstance(item, str):
+                    claim_txt = item.strip()
+                    source_kind = "user_claim"
+                elif isinstance(item, dict):
+                    claim_txt = str(item.get("claim") or item.get("text") or "").strip()
+                    source_kind = str(item.get("source") or item.get("source_kind") or "user_claim").strip().lower()
+                else:
+                    continue
+                if len(claim_txt) < 6 or is_refusal(claim_txt):
+                    continue
+                try:
+                    res_c = epistemic_api.record_claim(iid, claim_txt[:360], source_kind=source_kind, now=now)
+                    if res_c and res_c.get("id"):
+                        n_claims += 1
+                except Exception as e:
+                    log.warning("рефлексия: не удалось сохранить утверждение (%s)", str(e)[:160])
+
+        return n_lessons, n_errors, n_concepts, n_hyps, tom_upd, n_affect, n_interests, n_claims
 
     KINDS = {"fact", "like", "dislike", "person", "work", "plan", "health", "self", "shared"}
 
@@ -848,6 +944,39 @@ class Keeper:
             self.store.patch_state("instances", iid, consolidate_ts=now)
             log.info("консолидация #%s (%s): эпизод=%s, убеждений +%d/обн %d, целей +%d, ошибок закрыто %d",
                      iid, day, "да" if ep_saved else "нет", b_added, b_updated, g_added, len(errors))
+
+            # Ежедневная самодиагностика и адаптивный бюджет (в отдельном try/except).
+            diag_api = getattr(cog, "diagnostics", None) if cog is not None else None
+            if diag_api is not None and is_agi_enabled(self.store):
+                try:
+                    diag_api.run_daily(iid, self.mind, now=now)
+                except Exception:
+                    log.exception("самодиагностика #%s не удалась", iid)
+
+            # Еженедельное сведение автобиографической главы (в отдельном try/except, раз в chapter_days дней).
+            narr_api = getattr(cog, "narrative", None) if cog is not None else None
+            if narr_api is not None and is_agi_enabled(self.store, "agi.narrative"):
+                try:
+                    raw_cd = self.store.setting("agi.chapter_days")
+                    try:
+                        chapter_days = max(1, int(float(raw_cd))) if raw_cd is not None else max(1, int(getattr(config, "AGI_CHAPTER_DAYS", 7)))
+                    except (TypeError, ValueError):
+                        chapter_days = 7
+                    last_ch = (
+                        self.store.one(
+                            "SELECT period_end, created FROM life_chapters WHERE instance_id=? "
+                            "ORDER BY COALESCE(period_end, created) DESC, id DESC LIMIT 1",
+                            iid,
+                        )
+                        if self._has_table("life_chapters")
+                        else None
+                    )
+                    last_ch_ts = float(last_ch["period_end"] or last_ch["created"] or 0.0) if last_ch else 0.0
+                    if last_ch is None or (now - last_ch_ts) >= chapter_days * 86400.0:
+                        await narr_api.consolidate_chapter(iid, self.mind, now=now)
+                except Exception:
+                    log.exception("консолидация главы жизни #%s не удалась", iid)
+
             return True
         finally:
             self._consolidating.discard(iid)

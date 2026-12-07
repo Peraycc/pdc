@@ -190,6 +190,99 @@ STUDY_POOL = [
     },
 ]
 
+CHAPTER_POOL = [
+    {
+        "title": "Ноябрьские вечера, пайка и тёплая переписка",
+        "summary": "За эту неделю я не спеша возилась со своими схемами, следила за фотоловушками и всё спокойнее общалась с ним по вечерам. Стало легче замечать его усталость и не давить лишними вопросами.",
+        "themes": ["электроника", "фотоловушки", "вечерние разговоры"],
+        "growth_notes": "Научилась лучше чувствовать темп разговора и не спешить с выводами.",
+    },
+    {
+        "title": "Тихий ритм студии и новые наблюдения",
+        "summary": "Период прошёл ровно: чередовала чтение, прогулки по полю и работу над мелкими приборами. Наши разговоры стали живее и теплее, появилось больше общих тем.",
+        "themes": ["наблюдения", "книги", "доверие"],
+        "growth_notes": "Стала точнее проверять свои догадки перед тем, как говорить уверенно.",
+    },
+    {
+        "title": "Зимние проверки и маленькие открытия",
+        "summary": "Много внимания ушло на защиту датчиков от холода и разбор старых справочников по радиотехнике. Вместе с этим сохранила спокойный ритм сна и тёплый контакт.",
+        "themes": ["радиотехника", "зимняя природа", "самообучение"],
+        "growth_notes": "Привыкла разбивать сложные задумки на понятные маленькие шаги.",
+    },
+]
+
+CREATIVE_START_POOL = [
+    {
+        "title": "Заметки о зимних следах у ручья",
+        "kind": "note",
+        "new_steps": ["собрать наблюдения по следам", "добавить советы по настройке фотоловушки"],
+        "artifact_append": "На рассвете снег у дальнего ручья хорошо держит следы лисы и зайца. Если ставить камеру чуть выше сугроба, объектив меньше заметает ветром.",
+        "workspace_note": "начала заметку о зимних следах у ручья",
+    },
+    {
+        "title": "Мини-эксперимент с тихим фильтром питания",
+        "kind": "experiment",
+        "new_steps": ["выписать номиналы RC-цепочки", "зафиксировать вывод по пульсациям"],
+        "artifact_append": "Попробую сравнить простую RC-цепочку и пару керамических шунтов на входе усилителя, чтобы убрать мелкий гул трансформатора.",
+        "workspace_note": "задумала мини-эксперимент с фильтром питания",
+    },
+    {
+        "title": "Короткий этюд о ночном фонаре за забором",
+        "kind": "story",
+        "new_steps": ["набросать образ зимнего вечера", "дописать спокойную концовку"],
+        "artifact_append": "В ноябре фонарь за забором вспыхивает раньше, чем остывает паяльник на столе. В его жёлтом круге снег кажется почти тёплым.",
+        "workspace_note": "начала короткий этюд про ночной фонарь",
+    },
+    {
+        "title": "Идея компактного чехла для уличных датчиков",
+        "kind": "idea",
+        "new_steps": ["продумать вентиляцию от конденсата", "составить список деталей"],
+        "artifact_append": "Если закрыть датчик влажности дышащей мембраной и козырьком снизу, утренний иней не собьёт показания.",
+        "workspace_note": "набросала идею защитного чехла для датчиков",
+    },
+]
+
+CREATIVE_STEP_POOL = [
+    ("Дополнила набросок конкретными деталями из наблюдений и сверила формулировки.", False, "продвинула творческий черновик"),
+    ("Свела все фрагменты в цельную короткую заметку — получилось живо и по делу.", True, "закончила творческий мини-проект"),
+]
+
+COUNTERFACTUAL_POOL = [
+    {
+        "best_option": "ответить спокойно, коротко и без давления",
+        "risk": 0.24,
+        "avoid": ["резкий тон", "лишние советы без просьбы"],
+        "hint": "Сейчас лучше держаться мягкого и спокойного тона.",
+    },
+    {
+        "best_option": "аккуратно уточнить детали и проверить ожидания",
+        "risk": 0.30,
+        "avoid": ["поспешные выводы"],
+        "hint": "Короткое уточнение снимет риск недопонимания.",
+    },
+]
+
+FACT_CHECK_POOL = [
+    {
+        "verdict": "verified",
+        "reliability": 0.86,
+        "evidence": "Утверждение согласуется с базовыми справочными данными и контекстом.",
+    },
+    {
+        "verdict": "disputed",
+        "reliability": 0.48,
+        "evidence": "Данных недостаточно для окончательного вывода, лучше уточнить источник.",
+    },
+]
+
+REFLECT_INTERESTS = [
+    "старые радиоприёмники",
+    "зимние фотоловушки",
+    "аналоговая электроника",
+    "ночное небо и оптика",
+    "шахматные эндшпили",
+]
+
 
 class BenchPlatform(Platform):
     name = "telegram"
@@ -227,6 +320,12 @@ class WeekLLM:
         self.goal_idx = 0
         self.cons_idx = 0
         self.study_idx = 0
+        self.chapter_idx = 0
+        self.creative_idx = 0
+        self.creative_step_idx = 0
+        self.cf_idx = 0
+        self.fc_idx = 0
+        self.reflect_idx = 0
         self.chat_idx = 0
 
     def chain(self, role):
@@ -316,14 +415,60 @@ class WeekLLM:
                     "hypothesis": dict(item["hypothesis"]),
                     "workspace_note": item["ws_note"],
                 }, ensure_ascii=False)
+            if "[CHAPTER_CONSOLIDATE]" in sys_p or "[CHAPTER_CONSOLIDATE]" in p:
+                ch = CHAPTER_POOL[self.chapter_idx % len(CHAPTER_POOL)]
+                self.chapter_idx += 1
+                return json.dumps(ch, ensure_ascii=False)
+            if "[CREATIVE_STEP]" in sys_p or "[CREATIVE_STEP]" in p:
+                is_start = "Режим: start" in p
+                if is_start:
+                    st_item = CREATIVE_START_POOL[self.creative_idx % len(CREATIVE_START_POOL)]
+                    self.creative_idx += 1
+                    return json.dumps({
+                        "title": st_item["title"],
+                        "kind": st_item["kind"],
+                        "step_done": 0,
+                        "artifact_append": st_item["artifact_append"],
+                        "finished": False,
+                        "new_steps": list(st_item["new_steps"]),
+                        "workspace_note": st_item["workspace_note"],
+                    }, ensure_ascii=False)
+                append_txt, done_flag, ws_note = CREATIVE_STEP_POOL[self.creative_step_idx % len(CREATIVE_STEP_POOL)]
+                self.creative_step_idx += 1
+                return json.dumps({
+                    "title": "",
+                    "kind": "note",
+                    "step_done": 1 if done_flag else 0,
+                    "artifact_append": append_txt,
+                    "finished": done_flag,
+                    "new_steps": [],
+                    "workspace_note": ws_note,
+                }, ensure_ascii=False)
+            if "[COUNTERFACTUAL]" in sys_p or "[COUNTERFACTUAL]" in p:
+                cf_item = COUNTERFACTUAL_POOL[self.cf_idx % len(COUNTERFACTUAL_POOL)]
+                self.cf_idx += 1
+                return json.dumps(cf_item, ensure_ascii=False)
+            if "[FACT_CHECK]" in sys_p or "[FACT_CHECK]" in p:
+                fc_item = FACT_CHECK_POOL[self.fc_idx % len(FACT_CHECK_POOL)]
+                self.fc_idx += 1
+                return json.dumps(fc_item, ensure_ascii=False)
             if "ИЗВЕСТНЫЕ ФАКТЫ" in p:
                 loops = []
                 if "экзамен" in p and not self.loop_said:
                     self.loop_said = True
                     when = (datetime.fromtimestamp(self.now_ts, TZ) + timedelta(days=2)).strftime("%Y-%m-%d")
                     loops = [{"text": "экзамен по физике", "when": when, "ask": "как сдал физику"}]
-                return json.dumps({"summary": "Болтали про день, он устаёт на работе.", "mood": "тепло",
-                                   "facts": [], "loops": loops, "people": {}, "bond": 1}, ensure_ascii=False)
+                intr = REFLECT_INTERESTS[self.reflect_idx % len(REFLECT_INTERESTS)]
+                self.reflect_idx += 1
+                return json.dumps({
+                    "summary": "Болтали про день, он устаёт на работе.",
+                    "mood": "тепло",
+                    "facts": [],
+                    "loops": loops,
+                    "people": {},
+                    "bond": 1,
+                    "interests": [intr],
+                }, ensure_ascii=False)
             if "дневник" in p:
                 return self.rng.choice(["Сегодня был тихий день. Он вечером писал, и стало теплее.",
                                         "Возилась с паяльником, потом болтали. Хороший день.",

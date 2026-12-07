@@ -53,6 +53,10 @@ class FakeLLM:
         self.calls, self.queue = [], []
         self._bg_n = 0
         self._study_n = 0
+        self._chapter_n = 0
+        self._creative_n = 0
+        self._cf_n = 0
+        self._fc_n = 0
 
     def chain(self, role):
         if role == "embed":
@@ -113,6 +117,40 @@ class FakeLLM:
                         "prediction": "следующее повторение пройдёт увереннее",
                     },
                     "workspace_note": f"повторила учебную тему #{self._study_n}",
+                }, ensure_ascii=False)
+            if "[CHAPTER_CONSOLIDATE]" in sys_p or "[CHAPTER_CONSOLIDATE]" in prompt:
+                self._chapter_n += 1
+                return json.dumps({
+                    "title": f"Глава недели #{self._chapter_n}: пайка и разговоры",
+                    "summary": "Спокойно возилась со своими проектами, следила за ловушками и тепло общалась с ним по вечерам.",
+                    "themes": ["пайка", "фотоловушки", "разговоры"],
+                    "growth_notes": "Научилась лучше улавливать его усталость и темп беседы.",
+                }, ensure_ascii=False)
+            if "[CREATIVE_STEP]" in sys_p or "[CREATIVE_STEP]" in prompt:
+                self._creative_n += 1
+                return json.dumps({
+                    "title": f"Мини-заметка #{self._creative_n}",
+                    "kind": "note",
+                    "step_done": 0,
+                    "artifact_append": f"Набросок #{self._creative_n}: проверила схему антенны и записала наблюдения.",
+                    "finished": self._creative_n >= 2,
+                    "new_steps": ["дописать вывод"],
+                    "workspace_note": f"продвинула заметку #{self._creative_n}",
+                }, ensure_ascii=False)
+            if "[COUNTERFACTUAL]" in sys_p or "[COUNTERFACTUAL]" in prompt:
+                self._cf_n += 1
+                return json.dumps({
+                    "best_option": "ответить спокойно, коротко и с поддержкой",
+                    "risk": 0.25,
+                    "avoid": ["резкий тон"],
+                    "hint": "Лучше ответить мягко и без давления.",
+                }, ensure_ascii=False)
+            if "[FACT_CHECK]" in sys_p or "[FACT_CHECK]" in prompt:
+                self._fc_n += 1
+                return json.dumps({
+                    "verdict": "verified",
+                    "reliability": 0.88,
+                    "evidence": "Подтверждено справочными данными и поиском.",
                 }, ensure_ascii=False)
             if "дневник" in prompt:
                 return "Сегодня он написал мне сразу в двух местах, и я почти не перегрелась."
@@ -383,8 +421,17 @@ async def main():
         and getattr(mind.cognition, "learning", None) is not None
         and getattr(mind.cognition, "skills", None) is not None
         and getattr(mind.cognition, "tom", None) is not None
-        and getattr(mind.cognition, "reasoning", None) is not None,
-        "app.build() подключил CognitiveEngine с learning, skills, tom, reasoning и mc_planner",
+        and getattr(mind.cognition, "reasoning", None) is not None
+        and getattr(mind.cognition, "counterfactual", None) is not None
+        and getattr(mind.cognition, "affect", None) is not None
+        and getattr(mind.cognition, "narrative", None) is not None
+        and getattr(mind.cognition, "epistemic", None) is not None
+        and getattr(mind.cognition, "creative", None) is not None
+        and getattr(mind.cognition, "sandbox", None) is not None
+        and getattr(mind.cognition, "social", None) is not None
+        and getattr(mind.cognition, "router", None) is not None
+        and getattr(mind.cognition, "diagnostics", None) is not None,
+        "app.build() подключил CognitiveEngine со всеми 9 новыми Wave-2 модулями и mc_planner",
     )
     check(store.val("SELECT COUNT(*) FROM diary WHERE instance_id=? AND kind='episode'", iid) >= 1,
           "Life.diary() выполнил ночную консолидацию (diary kind='episode')")
@@ -473,8 +520,9 @@ async def main():
     i_sk = sp_sk.find("ПРОВЕРЕННЫЕ ПРИЁМЫ")
     i_sit2 = sp_sk.find("Ситуация:")
     check(
-        0 <= i_life2 < i_learn < i_tom < i_reas < i_sk < i_sit2,
-        "Learning, TheoryOfMind, Reasoning и Skills стоят строго после LIFE и до Ситуация",
+        all(0 <= i_life2 < pos < i_sit2 for pos in (i_learn, i_tom, i_reas, i_sk))
+        and (mind.last_route.get(cid) or {}).get("mode") == "technical",
+        f"DynamicContextRouter (mode={(mind.last_route.get(cid) or {}).get('mode')}): Learning, ToM, Reasoning и Skills стоят строго после LIFE и до Ситуация",
     )
     pid_row = store.one("SELECT lapses, summary FROM concepts WHERE instance_id=? AND name='ПИД-регулятор'", iid)
     check(pid_row and pid_row["lapses"] >= 1 and "фильтр шума" in pid_row["summary"],
@@ -502,7 +550,158 @@ async def main():
           and "Гипотезы" in cmd_outs[12] and "коэффициент D" in cmd_outs[12],
           f"админ-команды /learn, /learn <тема>, /skills, /tom, /hypotheses работают ({[s[:22] for s in cmd_outs[8:]]})")
 
-    # 15. Audit: когнитивные проверки и инварианты обучения
+    # 14б. Wave 3 интеграция: DynamicContextRouter, AffectiveMemory, SocialGraph, calc/fact_check/creative actions и новые команды
+    # 1) AffectiveMemory somatic reaction в Mind.reply() + инъекция в system_prompt
+    mind.cognition.affect.tag(
+        iid, "topic", "паяльник", label="паяльник", valence=0.85, arousal=0.60,
+        note="успокаивает и радует", now=clock.time(),
+    )
+    mood_v_before = float(mind.sim.get(iid)["mood"]["v"])
+    llm.queue.append({"decision": "reply", "messages": [{"text": "обожаю возиться с паяльником"}]})
+    await mind.on_incoming(msg("telegram", "111", "111", "как там твой паяльник поживает?"))
+    await settle(mind, clock)
+    mood_v_after = float(mind.sim.get(iid)["mood"]["v"])
+    sp_aff = chat_calls()[-1][1][0]["content"]
+    check(
+        mood_v_after > mood_v_before
+        and bool(mind._last_affect.get(cid))
+        and "ЭМОЦИОНАЛЬНЫЙ ОТКЛИК" in sp_aff
+        and sp_aff.find("Твоя жизнь сейчас:") < sp_aff.find("ЭМОЦИОНАЛЬНЫЙ ОТКЛИК") < sp_aff.find("Ситуация:"),
+        f"Mind.reply() вызвал AffectiveMemory.react_to_text (v: {mood_v_before:.3f}->{mood_v_after:.3f}) и вставил отклик после LIFE",
+    )
+
+    # 2) DynamicContextRouter режимы: casual (экономит токены), emotional (+counterfactual), group (+social, без tom)
+    store.run("UPDATE mental_models SET inferred_mood='neutral', mood_confidence=0.1 WHERE instance_id=?", iid)
+    llm.queue.append({"decision": "reply", "messages": [{"text": "норм, сижу у окна"}]})
+    await mind.on_incoming(msg("telegram", "111", "111", "привет, как дела?"))
+    await settle(mind, clock)
+    route_casual = mind.last_route.get(cid) or {}
+    check(
+        route_casual.get("mode") == "casual" and route_casual.get("chars", 9999) <= 900
+        and "learning" not in (route_casual.get("included") or [])
+        and "skills" not in (route_casual.get("included") or []),
+        f"DynamicContextRouter: casual режим экономит бюджет ({route_casual})",
+    )
+
+    llm.queue.append({"decision": "reply", "messages": [{"text": "я рядом, не торопись"}]})
+    await mind.on_incoming(msg("telegram", "111", "111", "мне так грустно и тревожно сегодня, плохо мне"))
+    await settle(mind, clock)
+    route_emo = mind.last_route.get(cid) or {}
+    sp_emo = chat_calls()[-1][1][0]["content"]
+    check(
+        route_emo.get("mode") == "emotional"
+        and "МЫСЛЕННАЯ ПРОВЕРКА" in sp_emo
+        and sp_emo.find("Твоя жизнь сейчас:") < sp_emo.find("МЫСЛЕННАЯ ПРОВЕРКА") < sp_emo.find("Ситуация:"),
+        f"DynamicContextRouter: emotional режим включает детерминированный Counterfactual ({route_emo.get('included')})",
+    )
+
+    # 3) SocialGraph в групповом чате + маршрутизация group (social есть, tom нет)
+    llm.queue.append({"decision": "reply", "messages": [{"text": "ого, круто разбираетесь"}]})
+    await mind.on_incoming(msg("discord", "chan1", "222", "резистор на 10 ком и транзистор спасут схему питания, советую проверить",
+                               kind="group", name="Алекс", title="#общий", server="Клуб", mentions_bot=False))
+    await settle(mind, clock, 2)
+    await mind.on_incoming(msg("discord", "chan1", "333", "ахах спасибо Алекс, транзистор реально выручил! пур, что думаешь?",
+                               kind="group", name="Петя", title="#общий", server="Клуб", mentions_bot=True))
+    await settle(mind, clock)
+    gcid = store.val("SELECT id FROM convs WHERE kind='group'")
+    sg_snap = mind.cognition.social.snapshot(iid, conv_id=gcid)
+    route_grp = mind.last_route.get(gcid) or {}
+    sp_grp = chat_calls()[-1][1][0]["content"]
+    check(
+        len(sg_snap["edges"]) >= 1
+        and len(sg_snap["profiles"]) >= 1
+        and route_grp.get("mode") == "group"
+        and "КОНТЕКСТ ГРУППЫ" in sp_grp
+        and "ЧУВСТВО СОБЕСЕДНИКА" not in sp_grp,
+        f"SocialGraph обновил связи/профиль группы и DynamicContextRouter (group) вставил КОНТЕКСТ ГРУППЫ без ToM",
+    )
+
+    # 4) Dialogue Actions: calc (SafeSandbox + epistemic + SANDBOX_DONE), fact_check (async), creative (start + step)
+    llm.queue.append({
+        "decision": "reply",
+        "messages": [{"text": "щас посчитаю"}],
+        "actions": [{"type": "calc", "code": "sum(x*x for x in range(1, 6))"}],
+    })
+    llm.queue.append({
+        "decision": "reply",
+        "messages": [{"text": "ровно 55 получается!"}],
+        "actions": [{"type": "calc", "code": "1+1"}],  # рекурсивный calc должен быть вырезан
+    })
+    calc_calls_before = len(chat_calls())
+    await mind.on_incoming(msg("telegram", "111", "111", "посчитай сумму квадратов от 1 до 5"))
+    await settle(mind, clock)
+    calc_calls_after = chat_calls()[calc_calls_before:]
+    sb_claim = store.one(
+        "SELECT * FROM epistemic_claims WHERE instance_id=? AND source_kind='sandbox_calc' ORDER BY id DESC LIMIT 1",
+        iid,
+    )
+    check(
+        len(calc_calls_after) == 2
+        and "55" in calc_calls_after[1][1][0]["content"]
+        and sb_claim is not None and sb_claim["status"] == "verified" and sb_claim["reliability"] >= 0.94
+        and "55" in said()[0],
+        "Mind.act() выполнил calc через SafeSandbox, записал verified epistemic_claim и провёл follow-up без рекурсии",
+    )
+
+    llm.queue.append({
+        "decision": "reply",
+        "messages": [{"text": "проверю этот факт и начну заметку про антенны"}],
+        "actions": [
+            {"type": "fact_check", "claim": "Вода кипит при 100 градусах при нормальном давлении"},
+            {"type": "creative", "op": "start", "title": "Заметки про антенны", "kind": "note"},
+            {"type": "creative", "op": "step", "title": "Заметки про антенны"},
+        ],
+    })
+    await mind.on_incoming(msg("telegram", "111", "111", "проверь факт про кипение воды и запиши идею про антенны"))
+    await settle(mind, clock)
+    fc_row = store.one(
+        "SELECT * FROM epistemic_claims WHERE instance_id=? AND claim LIKE '%кипит%' ORDER BY id DESC LIMIT 1",
+        iid,
+    )
+    cr_row = store.one(
+        "SELECT * FROM creative_projects WHERE instance_id=? AND title='Заметки про антенны'",
+        iid,
+    )
+    check(
+        fc_row is not None and fc_row["status"] == "verified"
+        and cr_row is not None and bool(cr_row["artifact"]),
+        "Mind.act() обработал fact_check (async) и creative (start + step)",
+    )
+
+    # Спорное утверждение для проверки подсветки в /claims
+    store.run("INSERT INTO facts(instance_id, about, text, kind, importance, ts) VALUES(?,?,?,?,?,?)",
+              iid, uid_dm, "У него рыжий кот", "fact", 3, clock.time())
+    mind.cognition.epistemic.record_claim(iid, "У него никогда не было рыжего кота", source_kind="user_claim", now=clock.time())
+    mind.cognition.narrative.touch_interest(iid, "Радиоастрономия", delta=0.25, origin="chat", now=clock.time())
+
+    # Новые админ-команды: /calc (успех и блок побега), /chapters, /projects, /claims, /social, /diag
+    adv_cmds = (
+        "/calc 2 ** 10 + 24",
+        "/calc import os",
+        "/chapters",
+        "/projects",
+        "/claims",
+        "/social",
+        "/diag",
+        "/mind",
+    )
+    for cmd_txt in adv_cmds:
+        await mind.on_incoming(msg("telegram", "111", "111", cmd_txt))
+        await settle(mind, clock, 1)
+    adv_outs = [t for _, t, _ in tg.sent[-len(adv_cmds):]]
+    check(
+        "1048" in adv_outs[0]
+        and "Ошибка" in adv_outs[1]
+        and ("Главы жизни" in adv_outs[2] and "Радиоастрономия" in adv_outs[2])
+        and ("Творческие проекты" in adv_outs[3] and "Заметки про антенны" in adv_outs[3])
+        and ("Утверждения" in adv_outs[4] and "disputed" in adv_outs[4] and "конфликт:" in adv_outs[4])
+        and ("Социальный граф" in adv_outs[5] and "Алекс" in adv_outs[5])
+        and ("Диагностика" in adv_outs[6] and "budget_scale" in adv_outs[6])
+        and "расширенная когниция:" in adv_outs[7],
+        f"новые админ-команды /calc, /chapters, /projects, /claims, /social, /diag и обновлённый /mind работают",
+    )
+
+    # 15. Audit: когнитивные проверки и инварианты обучения + расширенной когниции
     from pur.audit import Audit
     now_a = clock.time()
     tl_a = Audit(mind).timeline(iid, now_a)
@@ -512,6 +711,8 @@ async def main():
                   iid, "bg", "tick", "Мысль посреди ночной зарядки", 0.5, 2, (slp[0] + slp[1]) / 2)
         store.run("INSERT INTO thoughts(instance_id, kind, trigger, text, salience, shared, ts) VALUES(?,?,?,?,?,?,?)",
                   iid, "study", "review", "Повторяла конспекты во сне", 0.58, 2, (slp[0] + slp[1]) / 2)
+        store.run("INSERT INTO thoughts(instance_id, kind, trigger, text, salience, shared, ts) VALUES(?,?,?,?,?,?,?)",
+                  iid, "creative", "tick", "Писала этюд посреди сна", 0.55, 2, (slp[0] + slp[1]) / 2)
     for k in range(5):
         store.run("INSERT INTO thoughts(instance_id, kind, trigger, text, salience, shared, ts) VALUES(?,?,?,?,?,?,?)",
                   iid, "bg", "tick", "Одинаковая навязчивая мысль про старый паяльник на столе", 0.5, 2, now_a - 300 + k * 20)
@@ -531,14 +732,30 @@ async def main():
         "INSERT INTO skills(instance_id, domain, name, norm_name, mastery, created, updated) VALUES(?,?,?,?,?,?,?)",
         iid, "mc", "Битый навык", "битый навык", -0.2, now_a, now_a,
     )
+    store.run(
+        "INSERT INTO affective_tags(instance_id, target_type, target_key, label, valence, arousal, strength, hits, note, updated) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        iid, "topic", "битый_аффект", "битый аффект", 2.5, -0.3, 0.8, 1, "", now_a,
+    )
+    store.run(
+        "INSERT INTO epistemic_claims(instance_id, claim, norm_claim, source_kind, reliability, status, created, updated) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        iid, "Битое утверждение", "битое утверждение", "guess", 1.4, "unverified", now_a, now_a,
+    )
+    store.run(
+        "INSERT INTO diagnostics_log(instance_id, day, budget_scale, ts) VALUES(?,?,?,?)",
+        iid, "2026-11-01", 0.05, now_a,
+    )
     rep_a = Audit(mind).run(iid, since=now_a - 3 * 86400, until=now_a)
     a_rules = {f["rule"] for f in rep_a["findings"]}
     edu_errs = [f for f in rep_a["findings"] if f["rule"] == "обучение" and f["level"] == "ошибка"]
-    check((not slp or ("мысли во сне" in a_rules and "учёба во сне" in a_rules))
+    adv_errs = [f for f in rep_a["findings"] if f["rule"] == "аффект и верификация" and f["level"] == "ошибка"]
+    check((not slp or ("мысли во сне" in a_rules and "учёба во сне" in a_rules and "творчество во сне" in a_rules))
           and "перегрев мыслей" in a_rules
           and "зависшая цель" in a_rules and "убеждения" in a_rules
-          and len(edu_errs) >= 3,
-          f"Audit поймал все когнитивные и учебные инварианты: {sorted(a_rules)} (ошибок обучения: {len(edu_errs)})")
+          and len(edu_errs) >= 3
+          and len(adv_errs) >= 4,
+          f"Audit поймал все когнитивные, учебные и расширенные инварианты: {sorted(a_rules)} (обучение={len(edu_errs)}, аффект/вериф={len(adv_errs)})")
 
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)

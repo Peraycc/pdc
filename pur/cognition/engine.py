@@ -1,10 +1,13 @@
 """CognitiveEngine: фасад когнитивной архитектуры PUR («Разум Пур»).
 
 Агрегирует `GlobalWorkspace`, `BeliefStore`, `GoalManager`, `Metacognition`, `LearningEngine`,
-`SkillLibrary`, `TheoryOfMind`, `ReasoningEngine` и опциональный `McGoalExecutor`. Обеспечивает
+`SkillLibrary`, `TheoryOfMind`, `ReasoningEngine`, `CounterfactualSimulator`, `AffectiveMemory`,
+`NarrativeIdentity`, `EpistemicVigilance`, `CreativeStudio`, `SafeSandbox`, `SocialGraph`,
+`DynamicContextRouter`, `SelfDiagnostics` и опциональный `McGoalExecutor`. Обеспечивает
 фоновый поток мыслей (`smart`), анти-руминацию через выделенный `Repeats` без чат-гиммиков,
-контроль почасового бюджета по SQLite, автономное самообучение по SM-2, сон/чат-ворота,
-O(1) слушатели событий симуляции и полную сводку `snapshot(iid)` для Пульта и `/mind`.
+контроль почасового бюджета по SQLite, адаптивное масштабирование фоновых интервалов по
+`SelfDiagnostics.current_budget_scale`, автономное самообучение по SM-2, творческие мини-проекты,
+сон/чат-ворота, O(1) слушатели событий симуляции и полную сводку `snapshot(iid)` для Пульта и `/mind`.
 """
 from __future__ import annotations
 
@@ -17,7 +20,9 @@ from .. import prompts
 from ..memory import is_refusal
 from ..repeats import Repeats
 from ..textutil import date_line, parse_json
+from .affect import AffectiveMemory
 from .beliefs import BeliefStore
+from .context_router import DynamicContextRouter
 from .contracts import (
     AGI_TOGGLES,
     COGNITION_BIAS_KEY,
@@ -25,17 +30,25 @@ from .contracts import (
     get_mind_config,
     is_agi_enabled,
 )
+from .counterfactual import CounterfactualSimulator
+from .creativity import CreativeStudio
+from .diagnostics import SelfDiagnostics
+from .epistemic import EpistemicVigilance
 from .goals import GoalManager
 from .learning import LearningEngine
 from .metacog import Metacognition
+from .narrative import NarrativeIdentity
 from .reasoning import ReasoningEngine
+from .sandbox import SafeSandbox
 from .skills_lib import SkillLibrary
+from .social_graph import SocialGraph
 from .tom import TheoryOfMind
 from .workspace import GlobalWorkspace
 
 log = logging.getLogger("cognition.engine")
 
 BACKFILL_INTERVAL_SEC = 10 * 60.0
+DECAY_INTERVAL_SEC = 6 * 3600.0
 URGENT_THOUGHT_COOLDOWN_SEC = 5 * 60.0
 BASE_BACKOFF_SEC = 120.0
 MAX_BACKOFF_SEC = 3600.0
@@ -132,6 +145,17 @@ class CognitiveEngine:
         )
         self.skills = SkillLibrary(self.store, self.clock)
         self.tom = TheoryOfMind(self.store, self.clock)
+        self.counterfactual = CounterfactualSimulator(
+            self.store, self.clock, beliefs=self.beliefs, metacog=self.metacog
+        )
+        self.affect = AffectiveMemory(self.store, self.clock)
+        self.narrative = NarrativeIdentity(self.store, self.clock)
+        self.epistemic = EpistemicVigilance(self.store, self.clock)
+        self.creative = CreativeStudio(self.store, self.clock, workspace=self.workspace)
+        self.sandbox = SafeSandbox()
+        self.social = SocialGraph(self.store, self.clock, ident=getattr(mind, "ident", None))
+        self.router = DynamicContextRouter()
+        self.diagnostics = SelfDiagnostics(self.store, self.clock)
         self.mc_planner = _build_mc_planner(mind)
 
         # Выделенный детектор анти-руминации: без чат-гиммиков из карточки персонажа.
@@ -148,12 +172,17 @@ class CognitiveEngine:
         self._last_backfill: dict[int, float] = {}
         self._last_study: dict[int, float] = {}
         self._last_study_attempt: dict[int, float] = {}
+        self._last_creative: dict[int, float] = {}
+        self._last_creative_attempt: dict[int, float] = {}
+        self._last_decay: dict[int, float] = {}
         self._backoff_n: dict[int, int] = {}
         self._study_backoff_n: dict[int, int] = {}
+        self._creative_backoff_n: dict[int, int] = {}
         self._busy_inst: set[int] = set()
         self._busy_goal: set[int] = set()
         self._busy_backfill: set[int] = set()
         self._study_busy: set[int] = set()
+        self._creative_busy: set[int] = set()
         self._urgent_thought: dict[int, bool] = {}
 
         try:
@@ -165,6 +194,9 @@ class CognitiveEngine:
                 self._last_backfill[iid] = t0
                 self._last_study[iid] = t0
                 self._last_study_attempt[iid] = t0
+                self._last_creative[iid] = t0
+                self._last_creative_attempt[iid] = t0
+                self._last_decay[iid] = t0
         except Exception:
             pass
 
@@ -194,6 +226,16 @@ class CognitiveEngine:
     def _record_study_fail(self, iid: int, t: float) -> None:
         self._study_backoff_n[iid] = min(MAX_BACKOFF_POW, self._study_backoff_n.get(iid, 0) + 1)
         self._last_study_attempt[iid] = t
+
+    def _creative_backoff_sec(self, iid: int) -> float:
+        n = self._creative_backoff_n.get(iid, 0)
+        if n <= 0:
+            return 0.0
+        return min(MAX_BACKOFF_SEC, BASE_BACKOFF_SEC * (2 ** (n - 1)))
+
+    def _record_creative_fail(self, iid: int, t: float) -> None:
+        self._creative_backoff_n[iid] = min(MAX_BACKOFF_POW, self._creative_backoff_n.get(iid, 0) + 1)
+        self._last_creative_attempt[iid] = t
 
     def _daily_study_count(self, iid: int, now: float) -> int:
         return int(
@@ -250,13 +292,16 @@ class CognitiveEngine:
         thought_interval = cfg["agi.thought_min"] * 60.0
         goal_interval = cfg["agi.goal_min"] * 60.0
         study_interval = cfg["agi.study_min"] * 60.0
+        creative_interval = cfg["agi.creative_min"] * 60.0
         max_thoughts_hour = cfg["agi.max_thoughts_hour"]
         max_study_day = cfg["agi.max_study_day"]
+        max_creative_day = cfg["agi.max_creative_day"]
 
         bg_enabled = is_agi_enabled(self.store, "agi.bg_thoughts")
         goals_enabled = is_agi_enabled(self.store, "agi.goals")
         emb_enabled = is_agi_enabled(self.store, "agi.embeddings")
         learning_enabled = is_agi_enabled(self.store, "agi.learning")
+        creative_enabled = is_agi_enabled(self.store, "agi.creative")
 
         spawned: list[tuple[str, int]] = []
         instances = self.store.all("SELECT id, created FROM instances")
@@ -265,10 +310,36 @@ class CognitiveEngine:
             iid = int(inst["id"])
             base_ts = self._base_ts(iid, inst.get("created"))
 
+            # Авто-масштабирование бюджета фоновых вызовов (#12): при сбоях/503 интервалы растут в 1/scale раз.
+            try:
+                scale = float(self.diagnostics.current_budget_scale(iid))
+            except Exception:
+                scale = 1.0
+            scale = max(0.25, min(1.0, scale))
+            inv_scale = 1.0 / scale
+            eff_thought_interval = thought_interval * inv_scale
+            eff_goal_interval = goal_interval * inv_scale
+            eff_study_interval = study_interval * inv_scale
+            eff_creative_interval = creative_interval * inv_scale
+
             # 1. Быстрая синхронная O(1)-гигиена состояния.
             self.workspace.decay_and_prune(iid, t)
             self.goals.auto_pause_stale(iid, t)
             self.goals.sync_sim_bias(iid, t)
+
+            # Периодическое O(1)-затухание аффективной памяти и интересов (раз в 6 ч сим-времени).
+            if iid not in self._last_decay:
+                self._last_decay[iid] = base_ts
+            if (t - self._last_decay[iid]) >= DECAY_INTERVAL_SEC:
+                self._last_decay[iid] = t
+                try:
+                    self.affect.decay(iid, t)
+                except Exception:
+                    log.exception("затухание аффективной памяти #%s упало", iid)
+                try:
+                    self.narrative.decay_interests(iid, t)
+                except Exception:
+                    log.exception("затухание интересов #%s упало", iid)
 
             asleep = self._is_asleep(iid)
             chatting = self._has_active_chat(iid)
@@ -287,7 +358,7 @@ class CognitiveEngine:
                 backoff_ok = backoff <= 0.0 or (t - last_att) >= backoff
 
                 urgent = bool(self._urgent_thought.get(iid))
-                periodic_due = (t - last_th) >= thought_interval
+                periodic_due = (t - last_th) >= eff_thought_interval
                 last_real = self._last_real_thought.get(iid)
                 urgent_due = urgent and (
                     last_real is None or (t - last_real) >= URGENT_THOUGHT_COOLDOWN_SEC
@@ -310,7 +381,7 @@ class CognitiveEngine:
                 and iid not in self._busy_goal
             ):
                 last_g = self._last_goal_review.get(iid, base_ts)
-                if (t - last_g) >= goal_interval:
+                if (t - last_g) >= eff_goal_interval:
                     self._busy_goal.add(iid)
                     self._last_goal_review[iid] = t
                     self.mind.spawn(self._run_goal_review(iid, t))
@@ -347,12 +418,33 @@ class CognitiveEngine:
                 last_st_att = self._last_study_attempt.get(iid, base_ts)
                 st_backoff = self._study_backoff_sec(iid)
                 st_backoff_ok = st_backoff <= 0.0 or (t - last_st_att) >= st_backoff
-                if st_backoff_ok and (t - last_st) >= study_interval:
+                if st_backoff_ok and (t - last_st) >= eff_study_interval:
                     if self._daily_study_count(iid, t) < max_study_day:
                         self._study_busy.add(iid)
                         self._last_study_attempt[iid] = t
                         self.mind.spawn(self._run_study(iid, t))
                         spawned.append(("study", iid))
+
+            # 6. Автономные творческие мини-проекты.
+            if iid not in self._last_creative:
+                self._last_creative[iid] = base_ts
+            if (
+                creative_enabled
+                and not asleep
+                and not chatting
+                and max_creative_day > 0
+                and iid not in self._creative_busy
+            ):
+                last_cr = self._last_creative[iid]
+                last_cr_att = self._last_creative_attempt.get(iid, base_ts)
+                cr_backoff = self._creative_backoff_sec(iid)
+                cr_backoff_ok = cr_backoff <= 0.0 or (t - last_cr_att) >= cr_backoff
+                if cr_backoff_ok and (t - last_cr) >= eff_creative_interval:
+                    if self.creative.creative_count_today(iid, t) < max_creative_day:
+                        self._creative_busy.add(iid)
+                        self._last_creative_attempt[iid] = t
+                        self.mind.spawn(self._run_creative(iid, t))
+                        spawned.append(("creative", iid))
 
         return {"enabled": True, "spawned": spawned}
 
@@ -406,6 +498,26 @@ class CognitiveEngine:
             return None
         finally:
             self._study_busy.discard(iid)
+
+    async def _run_creative(self, iid: int, now: float) -> dict[str, Any] | None:
+        try:
+            if self._is_asleep(iid) or self._has_active_chat(iid):
+                return None
+            res = await self.creative.advance_project(iid, self.mind, now=now)
+            t_done = max(now, float(self.clock.time()))
+            if res is not None:
+                self._creative_backoff_n[iid] = 0
+                self._last_creative[iid] = t_done
+                self._last_creative_attempt[iid] = t_done
+            else:
+                self._record_creative_fail(iid, t_done)
+            return res
+        except Exception:
+            log.exception("творческий шаг #%s упал", iid)
+            self._record_creative_fail(iid, float(self.clock.time()))
+            return None
+        finally:
+            self._creative_busy.discard(iid)
 
     async def think_once(
         self,
@@ -655,6 +767,41 @@ class CognitiveEngine:
         mental_models = self.tom.list_all(iid, limit=15, now=t)
         hypotheses = self.reasoning.list_all(iid, limit=25)
 
+        try:
+            affective_tags = self.affect.list_all(iid, limit=30)
+        except Exception:
+            affective_tags = []
+        try:
+            chapters = self.narrative.list_chapters(iid, limit=12)
+        except Exception:
+            chapters = []
+        try:
+            interests = self.narrative.top_interests(iid, limit=15, now=t)
+        except Exception:
+            interests = []
+        try:
+            epistemic_claims = self.epistemic.list_all(iid, limit=30)
+        except Exception:
+            epistemic_claims = []
+        try:
+            creative_projects = self.creative.list_all(iid, limit=20)
+            creative_today = self.creative.creative_count_today(iid, t)
+        except Exception:
+            creative_projects = []
+            creative_today = 0
+        try:
+            social_graph = self.social.snapshot(iid)
+        except Exception:
+            social_graph = {"edges": [], "profiles": []}
+        try:
+            diag_latest = self.diagnostics.latest(iid)
+            diag_timeline = self.diagnostics.timeline(iid, days=7)
+            budget_scale = self.diagnostics.current_budget_scale(iid)
+        except Exception:
+            diag_latest = None
+            diag_timeline = []
+            budget_scale = 1.0
+
         day_start = self.clock.local(t).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         bg_hour = self._hourly_bg_count(iid, t)
         bg_today = int(
@@ -674,6 +821,8 @@ class CognitiveEngine:
         unresolved_errors = sum(1 for e in pred_errors if not e["resolved"])
         active_skills_count = sum(1 for s in skills_list if s.get("status") == "active")
         open_hypotheses_count = sum(1 for h in hypotheses if h.get("status") == "open")
+        disputed_claims_count = sum(1 for c in epistemic_claims if c.get("status") == "disputed")
+        active_creative_count = sum(1 for p in creative_projects if p.get("status") == "active")
         search_today = self.goals.search_count_today(iid, t)
         bias = (self.store.get_state("instances", iid) or {}).get(COGNITION_BIAS_KEY) or {}
 
@@ -698,6 +847,18 @@ class CognitiveEngine:
             "skills": skills_list,
             "mental_models": mental_models,
             "hypotheses": hypotheses,
+            "affective_tags": affective_tags,
+            "chapters": chapters,
+            "interests": interests,
+            "epistemic_claims": epistemic_claims,
+            "creative_projects": creative_projects,
+            "social_graph": social_graph,
+            "diagnostics": {
+                "latest": diag_latest,
+                "timeline": diag_timeline,
+                "budget_scale": budget_scale,
+            },
+            "budget_scale": budget_scale,
             "toggles": toggles,
             "config": cfg,
             "bounds": {k: list(v) for k, v in MIND_CONFIG_BOUNDS.items()},
@@ -721,5 +882,16 @@ class CognitiveEngine:
                 "active_skills": active_skills_count,
                 "open_hypotheses": open_hypotheses_count,
                 "mental_models": len(mental_models),
+                "affective_tags": len(affective_tags),
+                "chapters": len(chapters),
+                "interests": len(interests),
+                "epistemic_claims": len(epistemic_claims),
+                "disputed_claims": disputed_claims_count,
+                "creative_projects": len(creative_projects),
+                "active_creative": active_creative_count,
+                "creative_today": creative_today,
+                "max_creative_day": cfg["agi.max_creative_day"],
+                "social_edges": len(social_graph.get("edges") or []),
+                "budget_scale": budget_scale,
             },
         }

@@ -118,6 +118,7 @@ class McGoalExecutor:
         beliefs: Any = None,
         metacog: Any = None,
         skills: Any = None,
+        counterfactual: Any = None,
         mc: Any = None,
         wall_timeout: float = 120.0,
         skill_timeout: float = 25.0,
@@ -130,6 +131,7 @@ class McGoalExecutor:
         self._beliefs = beliefs
         self._metacog = metacog
         self._skills = skills
+        self._counterfactual = counterfactual
         self._mc = mc
         self.wall_timeout = max(1.0, float(wall_timeout))
         self.skill_timeout = max(0.2, float(skill_timeout))
@@ -176,6 +178,106 @@ class McGoalExecutor:
             return self._skills
         cog = getattr(self.mind, "cognition", None)
         return getattr(cog, "skills", None)
+
+    def _get_counterfactual(self) -> Any:
+        if self._counterfactual is not None:
+            return self._counterfactual
+        cog = getattr(self.mind, "cognition", None)
+        return getattr(cog, "counterfactual", None)
+
+    def _check_step_risk(
+        self,
+        iid: int,
+        mc: Any,
+        goal: str,
+        skill: str,
+        params: dict[str, Any],
+        expected: str,
+    ) -> str:
+        """Быстрая детерминированная (zero-LLM) проверка риска шага через CounterfactualSimulator."""
+        cf = self._get_counterfactual()
+        if (
+            cf is None
+            or not iid
+            or not is_agi_enabled(self.store, "agi.counterfactual")
+            or not callable(getattr(cf, "should_simulate", None))
+            or not callable(getattr(cf, "simulate_options", None))
+        ):
+            return ""
+        safe_skills = ("flee_threat", "eat_food", "stop", "sleep_bed")
+        raw_st = getattr(mc, "state", None)
+        mc_state_eval: dict[str, Any] = dict(raw_st) if isinstance(raw_st, dict) else {}
+        has_threat = bool(mc_state_eval.get("threats") or mc_state_eval.get("threat") or mc_state_eval.get("hostiles"))
+        if not has_threat and mc_state_eval.get("threat_dist") is not None:
+            try:
+                has_threat = float(mc_state_eval["threat_dist"]) <= 12.0
+            except (TypeError, ValueError):
+                has_threat = False
+        if has_threat:
+            mc_state_eval["threat"] = True
+        low_hp = False
+        hp_val = mc_state_eval.get("hp", mc_state_eval.get("health"))
+        if hp_val is not None and not isinstance(hp_val, bool):
+            try:
+                low_hp = float(hp_val) <= 10.0
+            except (TypeError, ValueError):
+                low_hp = False
+
+        has_risky_intent = (skill not in safe_skills) and (has_threat or low_hp)
+        params_s = json.dumps(params, ensure_ascii=False)
+        situation = f"цель: {goal}; состояние: {self._describe_world(mc)}; шаг: {skill}({params_s})"
+        try:
+            if not cf.should_simulate(
+                iid,
+                situation,
+                domain="mc",
+                has_risky_intent=has_risky_intent,
+                mc_state=mc_state_eval,
+            ):
+                return ""
+            planned_desc = f"продолжить напролом {skill}({params_s}): {expected or goal}" if (has_threat or low_hp) and skill not in safe_skills else f"выполнить {skill}({params_s}): {expected or goal}"
+            opts = (
+                [planned_desc]
+                if skill in safe_skills
+                else [planned_desc, "отойти от угрозы и поесть в безопасном месте (flee_threat / eat_food)"]
+            )
+            sim_res = cf.simulate_options(
+                iid,
+                situation,
+                options=opts,
+                domain="mc",
+                beliefs=self._get_beliefs(),
+                metacog=self._get_metacog(),
+            )
+        except Exception:
+            log.exception("mc_planner: ошибка детерминированной проверки риска")
+            return ""
+        if not isinstance(sim_res, dict):
+            return ""
+        overall_risk = float(sim_res.get("risk") or 0.0)
+        scores_list = sim_res.get("scores") or []
+        planned_risk = (
+            float(scores_list[0].get("risk") or 0.0)
+            if scores_list and isinstance(scores_list[0], dict)
+            else overall_risk
+        )
+        step_risk = max(overall_risk, planned_risk)
+        avoid_list = sim_res.get("avoid") or []
+        if step_risk >= 0.75 and avoid_list:
+            rendered = ""
+            if callable(getattr(cf, "render_prompt", None)):
+                try:
+                    rendered = cf.render_prompt(sim_res, max_chars=240)
+                except Exception:
+                    rendered = ""
+            caution = rendered or (
+                f"ОСТОРОЖНО (риск {int(round(step_risk * 100))}%): "
+                f"{sim_res.get('hint') or 'оцени безопасность'}; "
+                f"избегай: {', '.join(str(x) for x in avoid_list[:2])}"
+            )
+            log.info("mc_planner: высокий риск шага %s (%.2f): %s", skill, step_risk, caution[:160])
+            return caution
+        return ""
 
     def _record_skill_experience(
         self,
@@ -370,6 +472,7 @@ class McGoalExecutor:
         parse_failures = 0
         outcome_ok: bool | None = None
         matched_skill_ids: list[int] = []
+        caution_hint: str = ""
 
         skills_lib = self._get_skills()
         if skills_lib is not None and iid and is_agi_enabled(self.store, "agi.skills"):
@@ -418,9 +521,14 @@ class McGoalExecutor:
                     except Exception:
                         log.exception("mc_planner: ошибка рендера SkillLibrary")
 
+                state_txt = self._describe_world(mc)
+                if caution_hint:
+                    state_txt = f"{state_txt}\n{caution_hint}"
+                    caution_hint = ""
+
                 user_prompt = plan_tpl.format(
                     goal=goal,
-                    state=self._describe_world(mc),
+                    state=state_txt,
                     events=_format_events(getattr(mc, "last_events", []) or []),
                     history=_format_history(history),
                     beliefs=beliefs_block,
@@ -512,6 +620,11 @@ class McGoalExecutor:
                     self._record_error(iid, f"выполнить навык {skill or '(пусто)'}", "неизвестный навык в плане", surprise=0.55)
                     history.append({"step": step, "skill": skill or "(empty)", "params": params, "status": "failed", "summary": "неизвестный навык"})
                     continue
+
+                step_caution = self._check_step_risk(iid, mc, goal, skill, params, expected)
+                if step_caution:
+                    caution_hint = step_caution
+                    self._active["caution"] = step_caution
 
                 self._active["skill"] = skill
                 rem_budget = max(0.5, self.wall_timeout - (self._now() - started_ts))
