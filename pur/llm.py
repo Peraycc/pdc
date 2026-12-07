@@ -366,10 +366,27 @@ class Gateway:
         prov = self.providers.get(provider) or self.providers["main"]
         key = (prov.key or "").strip()
         headers = {"Authorization": f"Bearer {key}"} if key else {}
-        r = await self.client.get(f"{prov.url}/models", headers=headers)
+        r = await self.client.get(f"{prov.url}/models", headers=headers, timeout=20)
         if r.status_code >= 400:
             raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
-        return sorted(m.get("id", "") for m in r.json().get("data", []))
+        payload = r.json()
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict):
+            items = payload.get("data") or payload.get("models") or []
+        else:
+            items = []
+        ids = []
+        for item in items:
+            if isinstance(item, str):
+                mid = item.strip()
+            elif isinstance(item, dict):
+                mid = str(item.get("id") or item.get("name") or "").strip()
+            else:
+                mid = ""
+            if mid:
+                ids.append(mid)
+        return sorted(set(ids))
 
     # --- статистика ---
     def _stat(self, role, model, prov, ok, latency=None, ptok=0, ctok=0, err=None):

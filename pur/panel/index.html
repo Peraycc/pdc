@@ -1121,29 +1121,126 @@ async function renderLife() {
 
 // ---------- Модели ----------
 const ROLE = { chat: "Реплики", smart: "Память и дневник", vision: "Зрение (M6)", audio: "Слух (M6)", tts: "Речь TTS (M7)", embed: "Эмбеддинги" };
+const TESTABLE_ROLES = new Set(["chat", "smart", "vision", "tts", "embed"]);
+let modelCatalog = { provider: "main", models: [], error: "", filter: "", target: "smart", loading: false };
+function formatChainItem(model, provider) {
+  return provider && provider !== "main" ? model + "@" + provider : model;
+}
+function renderCatalogRows() {
+  const box = $("#mlList"), cnt = $("#mlCount");
+  if (!box) return;
+  const f = (modelCatalog.filter || "").trim().toLowerCase();
+  const matched = f ? modelCatalog.models.filter(x => x.toLowerCase().includes(f)) : modelCatalog.models;
+  const shown = matched.slice(0, 120);
+  if (cnt) cnt.textContent = f ? `${matched.length} из ${modelCatalog.models.length}` : `${modelCatalog.models.length} шт.`;
+  if (!shown.length) {
+    box.innerHTML = '<div class="muted small" style="padding:8px 0">ничего не найдено</div>';
+    return;
+  }
+  box.innerHTML = `<ul class="list">${shown.map(id => `<li style="padding:5px 0"><span class="chain grow" style="font-size:12px;word-break:break-all">${esc(id)}</span><button class="btn sec sm" data-mset="${esc(id)}">Поставить</button><button class="btn ghost sm" data-madd="${esc(id)}" title="Добавить запасной в цепочку">+</button></li>`).join("")}</ul>`
+    + (matched.length > shown.length ? `<div class="muted small" style="padding-top:6px">показаны первые ${shown.length} из ${matched.length} — уточни фильтр</div>` : "");
+  box.querySelectorAll("[data-mset]").forEach(b => b.onclick = async () => {
+    const role = modelCatalog.target || "chat";
+    const item = formatChainItem(b.dataset.mset, modelCatalog.provider);
+    renderModels(await act("model", { role, chain: item }, `${role}: ${item}`));
+  });
+  box.querySelectorAll("[data-madd]").forEach(b => b.onclick = async () => {
+    const role = modelCatalog.target || "chat";
+    const item = formatChainItem(b.dataset.madd, modelCatalog.provider);
+    const inp = view.querySelector(`[data-role="${role}"]`);
+    const cur = (inp ? inp.value : "").split(",").map(s => s.trim()).filter(Boolean);
+    if (!cur.includes(item)) cur.push(item);
+    renderModels(await act("model", { role, chain: cur.join(", ") }, `${role}: +${item}`));
+  });
+}
 async function renderModels(data) {
   const m = data || await api("models");
-  view.innerHTML = Object.keys(m.roles).map(r => `
+  if (!m.providers.includes(modelCatalog.provider)) modelCatalog.provider = m.providers[0] || "main";
+  const dlOpts = modelCatalog.models.map(id => `<option value="${esc(formatChainItem(id, modelCatalog.provider))}">`).join("");
+  view.innerHTML = `<datalist id="models-dl">${dlOpts}</datalist>` + Object.keys(m.roles).map(r => {
+    const saved = m.roles[r].map(x => formatChainItem(x.model, x.provider)).join(", ");
+    return `
   <div class="card stack">
     <div class="row between"><h2 style="margin:0">${esc(ROLE[r] || r)} · ${esc(r)}</h2>${m.overrides[r] ? '<span class="tag">из пульта</span>' : '<span class="tag">из .env</span>'}</div>
-    <input class="chain" data-role="${r}" placeholder="${r === "embed" ? "пусто = локальный фоллбек local:ngram256 (напр. bge-m3@ollama)" : ""}" value="${esc(m.roles[r].map(x => x.model + (x.provider !== "main" ? "@" + x.provider : "")).join(", "))}">
+    <input class="chain" data-role="${r}" data-saved="${esc(saved)}" list="models-dl" placeholder="${r === "embed" ? "пусто = локальный фоллбек local:ngram256 (напр. bge-m3@ollama)" : ""}" value="${esc(saved)}">
     <div class="row" style="gap:6px">
       <button class="btn sm" data-save="${r}">Сохранить</button>
       ${m.overrides[r] ? `<button class="btn ghost sm" data-reset="${r}">Вернуть из .env</button>` : ""}
-      ${r === "chat" || r === "smart" || r === "embed" ? `<button class="btn sec sm" data-test="${r}" style="margin-left:auto">Проверить</button>` : ""}
+      ${TESTABLE_ROLES.has(r) ? `<button class="btn sec sm" data-test="${r}" style="margin-left:auto">Проверить</button>` : ""}
     </div>
     <div class="muted small" id="t-${r}">${r === "embed" && !m.roles[r].length ? "MODEL_EMBED не задан — используется встроенный локальный фоллбек local:ngram256" : (m.timeouts[r] ? "ждёт ответа до " + m.timeouts[r] + " с, потом следующая модель" : "первая модель в списке, через запятую — запасные")}</div>
-  </div>`).join("") + `
+  </div>`;
+  }).join("") + `
+  <div class="card stack">
+    <div class="row between"><h2 style="margin:0">Список моделей у провайдера</h2>${modelCatalog.models.length ? `<span class="pill" id="mlCount">${modelCatalog.models.length} шт.</span>` : ""}</div>
+    <div class="row wrap" style="gap:6px">
+      <select id="mlProv" style="width:auto">${m.providers.map(p => `<option value="${esc(p)}" ${p === modelCatalog.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}</select>
+      <select id="mlTarget" style="width:auto">${Object.keys(m.roles).map(r => `<option value="${esc(r)}" ${r === modelCatalog.target ? "selected" : ""}>роль: ${esc(r)}</option>`).join("")}</select>
+      <button class="btn sec sm" id="mlFetch" style="margin-left:auto"${modelCatalog.loading ? " disabled" : ""}>${modelCatalog.loading ? "Загружаю…" : "Запросить список"}</button>
+    </div>
+    ${modelCatalog.error ? `<div class="small err">${esc(modelCatalog.error)}</div>` : ""}
+    ${modelCatalog.models.length ? `<input id="mlFilter" placeholder="Фильтр по названию…" value="${esc(modelCatalog.filter)}"><div id="mlList" style="max-height:260px;overflow:auto"></div>` : (!modelCatalog.error ? '<div class="muted small">Нажми «Запросить список», чтобы получить доступные модели через /models и подставлять их в один клик.</div>' : "")}
+  </div>
   <div class="card"><h2>За сутки</h2>${m.stats.length ? `<table><tr><th>модель</th><th class="n">ок</th><th class="n">время</th><th class="n">токены</th></tr>${m.stats.map(s => `<tr><td><span class="chain">${esc(s.model)}</span><div class="muted small">${esc(s.role)}</div></td><td class="n ${s.ok < s.calls ? "err" : ""}">${s.ok || 0}/${s.calls}</td><td class="n">${s.lat != null ? s.lat + " с" : "—"}</td><td class="n muted">${s.ptok}→${s.ctok}</td></tr>`).join("")}</table>` : '<div class="empty">запросов не было</div>'}</div>
   ${m.errors.length ? `<div class="card"><h2>Последние сбои</h2><ul class="list">${m.errors.map(e => `<li><div class="grow"><span class="chain">${esc(e.model)}</span> <span class="muted small">${esc(e.role)} · ${esc(e.ts)}</span><div class="small err">${esc(e.err)}</div></div></li>`).join("")}</ul></div>` : ""}
   <p class="muted small" style="padding:0 4px">Провайдеры: ${m.providers.map(esc).join(", ")}. Модель у другого провайдера — <span class="chain">имя@провайдер</span>.</p>`;
-  view.querySelectorAll("[data-save]").forEach(b => b.onclick = async () => { const r = b.dataset.save; renderModels(await act("model", { role: r, chain: $(`[data-role="${r}"]`).value }, "Сохранено")); });
+  const saveRole = async (r, b) => {
+    const inp = view.querySelector(`[data-role="${r}"]`);
+    if (!inp) return;
+    if (b) b.disabled = true;
+    try { renderModels(await act("model", { role: r, chain: inp.value }, "Сохранено")); }
+    finally { if (b) b.disabled = false; }
+  };
+  view.querySelectorAll("[data-role]").forEach(inp => {
+    const r = inp.dataset.role;
+    const sb = view.querySelector(`[data-save="${r}"]`);
+    inp.oninput = () => { if (sb) sb.textContent = inp.value.trim() !== (inp.dataset.saved || "").trim() ? "Сохранить *" : "Сохранить"; };
+    inp.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); saveRole(r, sb); } };
+  });
+  view.querySelectorAll("[data-save]").forEach(b => b.onclick = () => saveRole(b.dataset.save, b));
   view.querySelectorAll("[data-reset]").forEach(b => b.onclick = async () => renderModels(await act("model", { role: b.dataset.reset, chain: "" }, "Как в .env")));
   view.querySelectorAll("[data-test]").forEach(b => b.onclick = async () => {
-    const r = b.dataset.test, out = $("#t-" + r); b.disabled = true; out.textContent = "проверяю…";
-    try { const t = await api("model_test", { role: r }); const msg = t.note || t.text || ""; out.innerHTML = t.ok ? `<span style="color:var(--ok)">готово (${t.secs} с):</span> ${esc(msg)}` : `<span class="err">ошибка (${t.secs} с): ${esc(msg)}</span>`; }
+    const r = b.dataset.test, out = $("#t-" + r), inp = view.querySelector(`[data-role="${r}"]`), sb = view.querySelector(`[data-save="${r}"]`);
+    b.disabled = true;
+    try {
+      if (inp && inp.value.trim() !== (inp.dataset.saved || "").trim()) {
+        out.textContent = "сохраняю…";
+        await act("model", { role: r, chain: inp.value }, "Сохранено");
+        inp.dataset.saved = inp.value.trim();
+        if (sb) sb.textContent = "Сохранить";
+      }
+      out.textContent = "проверяю…";
+      const t = await api("model_test", { role: r });
+      const msg = t.note || t.text || "";
+      out.innerHTML = t.ok ? `<span style="color:var(--ok)">готово (${t.secs} с):</span> ${esc(msg)}` : `<span class="err">ошибка (${t.secs} с): ${esc(msg)}</span>`;
+    }
     catch (e) { out.innerHTML = `<span class="err">${esc(e.message)}</span>`; } finally { b.disabled = false; }
   });
+  const mlProv = $("#mlProv"); if (mlProv) mlProv.onchange = () => { modelCatalog.provider = mlProv.value; };
+  const mlTarget = $("#mlTarget"); if (mlTarget) mlTarget.onchange = () => { modelCatalog.target = mlTarget.value; };
+  const mlFetch = $("#mlFetch");
+  if (mlFetch) mlFetch.onclick = async () => {
+    modelCatalog.provider = mlProv ? mlProv.value : "main";
+    modelCatalog.loading = true; modelCatalog.error = "";
+    renderModels(m);
+    try {
+      const r = await api("model_list?provider=" + encodeURIComponent(modelCatalog.provider));
+      modelCatalog.models = Array.isArray(r.models) ? r.models : [];
+      modelCatalog.error = r.error || "";
+      if (!modelCatalog.error) toast(`Загружено моделей: ${modelCatalog.models.length}`);
+    } catch (e) {
+      modelCatalog.models = [];
+      modelCatalog.error = e.message;
+    } finally {
+      modelCatalog.loading = false;
+      renderModels(m);
+    }
+  };
+  const mlFilter = $("#mlFilter");
+  if (mlFilter) {
+    mlFilter.oninput = () => { modelCatalog.filter = mlFilter.value; renderCatalogRows(); };
+    renderCatalogRows();
+  }
 }
 
 // ---------- Лог ----------

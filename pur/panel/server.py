@@ -1340,8 +1340,14 @@ class Panel:
         role = str(b.get("role", ""))
         if role not in ROLES:
             return {"error": f"роль: {', '.join(ROLES)}"}
-        value = str(b.get("chain") or "").strip()
+        raw = str(b.get("chain") or "")
+        parts = [p.strip() for p in raw.replace("\n", ",").split(",") if p.strip()]
+        value = ", ".join(parts)
         self.store.set_setting(f"model.{role}", value or None)
+        for attr in ("no_json_mode", "no_embed", "no_embed_dim"):
+            cache = getattr(self.llm, attr, None)
+            if isinstance(cache, set):
+                cache.clear()
         return await self.get_models({})
 
     async def do_model_test(self, b):
@@ -1390,10 +1396,12 @@ class Panel:
             return {"ok": False, "text": str(e)[:300], "secs": round(time.time() - t0, 1)}
 
     async def get_model_list(self, q):
+        prov = str(q.get("provider") or "main").strip().lower() or "main"
         try:
-            return {"models": await self.llm.list_models(q.get("provider") or "main")}
+            models = await self.llm.list_models(prov)
+            return {"provider": prov, "models": models, "count": len(models)}
         except Exception as e:
-            return {"models": [], "error": str(e)[:200]}
+            return {"provider": prov, "models": [], "count": 0, "error": str(e)[:200]}
 
     # ---------- лог ----------
     async def get_log(self, q):

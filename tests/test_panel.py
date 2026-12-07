@@ -723,6 +723,73 @@ async def main():
               and r_oh_eval.status_code == 404 and r_oh_del.status_code == 404
               and other_h_row is not None and other_h_row["status"] == "open" and other_h_row["evidence_for"] == 0,
               "изоляция instance_id: чужие понятия, навыки и гипотезы нельзя оценить или удалить")
+
+        # 25. POST /api/model нормализует цепочку и сбрасывает кэши no_json_mode / no_embed / no_embed_dim
+        mind.llm.no_json_mode = {("main", "old-model")}
+        mind.llm.no_embed = {("main", "old-emb")}
+        mind.llm.no_embed_dim = {("main", "old-emb")}
+        m_set = (await c.post("/api/model", json={
+            "role": "smart",
+            "chain": "  gpt-6-sol \n , , deepseek-v4-pro  ",
+        }, headers=H)).json()
+        check(store.setting("model.smart") == "gpt-6-sol, deepseek-v4-pro"
+              and [x["model"] for x in m_set["roles"]["smart"]] == ["gpt-6-sol", "deepseek-v4-pro"]
+              and len(mind.llm.no_json_mode) == 0
+              and len(mind.llm.no_embed) == 0
+              and len(mind.llm.no_embed_dim) == 0,
+              "POST /api/model нормализует цепочку и очищает no_json_mode/no_embed/no_embed_dim")
+
+        # 26. GET /api/model_list: успех и грациозная ошибка + UI элементы списка моделей
+        async def fake_list_models(provider="main"):
+            return ["deepseek-v4-flash", "gpt-6-sol"] if provider == "main" else ["bge-m3"]
+        mind.llm.list_models = fake_list_models
+        ml_ok = (await c.get("/api/model_list?provider=main", headers=H)).json()
+        check(ml_ok == {"provider": "main", "models": ["deepseek-v4-flash", "gpt-6-sol"], "count": 2},
+              "GET /api/model_list возвращает provider, models и count")
+
+        async def fail_list_models(provider="main"):
+            raise RuntimeError("HTTP 502: bad gateway")
+        mind.llm.list_models = fail_list_models
+        ml_err = (await c.get("/api/model_list?provider=main", headers=H)).json()
+        check(ml_err["provider"] == "main" and ml_err["models"] == [] and ml_err["count"] == 0
+              and "502" in ml_err.get("error", ""),
+              "GET /api/model_list грациозно возвращает error при сбое провайдера")
+
+        check("Запросить список" in html_page and "Список моделей у провайдера" in html_page
+              and 'id="models-dl"' in html_page and "data-mset=" in html_page,
+              "UI содержит карточку запроса списка моделей и datalist автодополнения")
+
+        # 27. Gateway.list_models() поддерживает форматы data / models / list
+        from pur.llm import Gateway, Provider
+
+        class _FakeResp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+                self.text = ""
+            def json(self):
+                return self._payload
+
+        class _FakeClient:
+            def __init__(self, payloads):
+                self._payloads = list(payloads)
+            async def get(self, url, headers=None, timeout=None):
+                return _FakeResp(200, self._payloads.pop(0))
+            async def aclose(self):
+                pass
+
+        gw = Gateway(store, clock, providers={"main": Provider("main", "https://example.test/v1", "k")})
+        gw.client = _FakeClient([
+            {"data": [{"id": "b"}, {"id": "a"}, {"id": "b"}, {"id": ""}]},
+            {"models": [{"name": "m2"}, "m1"]},
+            ["z-model", {"id": "a-model"}],
+        ])
+        r_data = await gw.list_models("main")
+        r_mods = await gw.list_models("main")
+        r_list = await gw.list_models("main")
+        await gw.close()
+        check(r_data == ["a", "b"] and r_mods == ["m1", "m2"] and r_list == ["a-model", "z-model"],
+              "Gateway.list_models() корректно парсит data, models и списки строк/объектов")
     await panel.stop()
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)
