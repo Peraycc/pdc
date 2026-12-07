@@ -25,10 +25,16 @@ from pur.app import build  # noqa: E402
 from pur.cognition import (  # noqa: E402
     AGI_TOGGLES,
     MIND_CONFIG_BOUNDS,
+    AffectiveMemory,
     CognitiveEngine,
+    CreativeStudio,
+    EpistemicVigilance,
     LearningEngine,
+    NarrativeIdentity,
     ReasoningEngine,
+    SelfDiagnostics,
     SkillLibrary,
+    SocialGraph,
     TheoryOfMind,
 )
 from pur.llm import Gateway, Provider  # noqa: E402
@@ -78,6 +84,29 @@ class FakeGateway(Gateway):
                         "prediction": "тон резко падает в момент проезда мимо наблюдателя",
                     },
                     "workspace_note": "разобрала эффект Доплера и сдвиг частоты",
+                }, ensure_ascii=False)
+            if "[CHAPTER_CONSOLIDATE]" in joined:
+                return json.dumps({
+                    "title": "Неделя осциллографа и первых гипотез",
+                    "summary": "За этот период Пур разбиралась с приборами в мастерской, изучала волновые явления и проверяла свои наблюдения.",
+                    "themes": ["мастерская", "волны", "наблюдения"],
+                    "growth_notes": "стала аккуратнее формулировать проверяемые прогнозы",
+                }, ensure_ascii=False)
+            if "[CREATIVE_STEP]" in joined:
+                return json.dumps({
+                    "title": "Мини-атлас волн",
+                    "kind": "note",
+                    "step_done": 0,
+                    "artifact_append": "Набросок: резонанс и эффект Доплера связаны через частоту колебаний.",
+                    "finished": False,
+                    "new_steps": ["собрать примеры из жизни", "подвести краткий итог"],
+                    "workspace_note": "продвинула мини-атлас волн",
+                }, ensure_ascii=False)
+            if "[FACT_CHECK]" in joined:
+                return json.dumps({
+                    "verdict": "verified",
+                    "reliability": 0.88,
+                    "evidence": "Подтверждено точными физическими справочниками.",
                 }, ensure_ascii=False)
         return await self.fake.chat(role, messages, **kw)
 
@@ -790,6 +819,287 @@ async def main():
         await gw.close()
         check(r_data == ["a", "b"] and r_mods == ["m1", "m2"] and r_list == ["a-model", "z-model"],
               "Gateway.list_models() корректно парсит data, models и списки строк/объектов")
+
+        # ---------- Слой 8 (Wave 3): Граф знаний, графики диагностики и все расширенные навыки ----------
+        # 28. UI-элементы для всех 8 новых тумблеров, 2 конфигов, 2 подвкладок, SVG графа и инструментов
+        ui_tokens = (
+            "Симулятор “что если”",
+            "Эмоциональная память",
+            "Главы жизни и интересы",
+            "Критическая проверка",
+            "Творческие проекты",
+            "Песочница расчётов",
+            "Соц. граф групп",
+            "Авто-бюджет при сбоях",
+            "agi.creative_min",
+            "agi.max_creative_day",
+            "Граф и Графики",
+            "Проекты и Инструменты",
+            'viewBox="0 0 640 380"',
+            "Запустить диагностику",
+            "Собрать главу",
+            "Шаг проекта",
+            "Проверить поиском",
+            "Посчитать",
+        )
+        check(all(tok in html_page for tok in ui_tokens),
+              "UI содержит 8 новых тумблеров, creative-конфиг, 2 новые подвкладки, SVG-граф и студию инструментов")
+
+        # 29. GET /api/mind при cognition=None тоже содержит все 8 новых расширенных ключей
+        adv_keys = (
+            "affective_tags", "chapters", "interests", "epistemic_claims",
+            "creative_projects", "social_graph", "diagnostics", "budget_scale",
+        )
+        check(all(k in m_none for k in adv_keys)
+              and isinstance(m_none["social_graph"], dict)
+              and "edges" in m_none["social_graph"] and "profiles" in m_none["social_graph"]
+              and isinstance(m_none["diagnostics"], dict)
+              and "latest" in m_none["diagnostics"] and "timeline" in m_none["diagnostics"]
+              and isinstance(m_none["budget_scale"], (int, float)),
+              "GET /api/mind при cognition=None всегда возвращает все 8 расширенных ключей")
+
+        # 30. Все 8 новых тумблеров через POST /api/mind_toggle
+        adv_toggles = (
+            "agi.counterfactual", "agi.affect", "agi.narrative", "agi.epistemic",
+            "agi.creative", "agi.sandbox", "agi.social_graph", "agi.auto_budget",
+        )
+        adv_tog_ok = True
+        for tk in adv_toggles:
+            r_off = (await c.post("/api/mind_toggle", json={"key": tk, "on": False}, headers=H)).json()
+            r_on = (await c.post("/api/mind_toggle", json={"key": tk, "on": True}, headers=H)).json()
+            if not (r_off["ok"] and r_off["toggles"][tk] is False and r_on["ok"] and r_on["toggles"][tk] is True):
+                adv_tog_ok = False
+        check(adv_tog_ok, "POST /api/mind_toggle переключает все 8 новых тумблеров Wave 3")
+
+        # 31. Клампинг agi.creative_min [30, 1440] и agi.max_creative_day [0, 6]
+        r_cr_lo = (await c.post("/api/mind_config", json={"config": {
+            "agi.creative_min": 5, "agi.max_creative_day": -3,
+        }}, headers=H)).json()
+        r_cr_hi = (await c.post("/api/mind_config", json={"config": {
+            "agi.creative_min": 9999, "agi.max_creative_day": 50,
+        }}, headers=H)).json()
+        check(r_cr_lo["ok"] and r_cr_lo["config"]["agi.creative_min"] == 30 and r_cr_lo["config"]["agi.max_creative_day"] == 0
+              and r_cr_hi["ok"] and r_cr_hi["config"]["agi.creative_min"] == 1440 and r_cr_hi["config"]["agi.max_creative_day"] == 6
+              and store.setting("agi.creative_min") == "1440" and store.setting("agi.max_creative_day") == "6",
+              "POST /api/mind_config жёстко клампит agi.creative_min [30,1440] и agi.max_creative_day [0,6]")
+        await c.post("/api/mind_config", json={"config": {"agi.creative_min": 180, "agi.max_creative_day": 2}}, headers=H)
+
+        # 32. POST /api/calc: математика, print, блокировка import os / dunder, пустой код, выключенный тумблер
+        calc_math = (await c.post("/api/calc", json={"code": "sum(x**2 for x in range(1, 11))"}, headers=H)).json()
+        calc_print = (await c.post("/api/calc", json={"code": "x = round(math.sqrt(2), 4)\nprint('ans:', x)"}, headers=H)).json()
+        calc_esc1 = (await c.post("/api/calc", json={"code": "import os\nos.listdir('.')"}, headers=H)).json()
+        calc_esc2 = (await c.post("/api/calc", json={"code": "().__class__.__bases__"}, headers=H)).json()
+        calc_empty = await c.post("/api/calc", json={"code": "   "}, headers=H)
+        check(calc_math["ok"] is True and calc_math["result"] == "385" and calc_math["steps"] > 0
+              and calc_print["ok"] is True and "1.4142" in calc_print["output"]
+              and calc_esc1["ok"] is False and bool(calc_esc1["error"])
+              and calc_esc2["ok"] is False and bool(calc_esc2["error"])
+              and calc_empty.status_code == 400,
+              "POST /api/calc считает математику/print, блокирует import os и dunder-escape, отклоняет пустой код")
+
+        await c.post("/api/mind_toggle", json={"key": "agi.sandbox", "on": False}, headers=H)
+        calc_off = (await c.post("/api/calc", json={"code": "2 + 2"}, headers=H)).json()
+        await c.post("/api/mind_toggle", json={"key": "agi.sandbox", "on": True}, headers=H)
+        check(calc_off["ok"] is False and "выключ" in calc_off["error"].lower() and calc_off["steps"] == 0,
+              "POST /api/calc уважает выключенный тумблер agi.sandbox")
+
+        # 33. POST /api/chapter_now
+        ch_res = (await c.post("/api/chapter_now", json={}, headers=H)).json()
+        check(ch_res["ok"] is True and ch_res["chapter"]
+              and "осциллограф" in ch_res["chapter"]["title"].lower()
+              and len(ch_res["chapter"]["themes"]) >= 2
+              and store.val("SELECT COUNT(*) FROM life_chapters WHERE instance_id=?", iid) >= 1,
+              "POST /api/chapter_now сводит главу жизни через NarrativeIdentity и сохраняет в БД")
+
+        # 34. POST /api/creative_step (create + step + auto) и POST /api/creative_delete
+        cr_new = (await c.post("/api/creative_step", json={"title": "Мини-атлас волн", "kind": "note"}, headers=H)).json()
+        cr_pid = cr_new.get("id")
+        cr_adv = (await c.post("/api/creative_step", json={"id": cr_pid}, headers=H)).json()
+        cr_auto = (await c.post("/api/creative_step", json={}, headers=H)).json()
+        check(cr_new["ok"] is True and cr_pid and cr_new["advanced"] is True
+              and "резонанс" in (cr_new["project"]["artifact"] or "").lower()
+              and len(cr_new["project"]["steps"]) >= 2
+              and cr_adv["ok"] is True and cr_adv["id"] == cr_pid
+              and cr_auto["ok"] is True,
+              "POST /api/creative_step создаёт и продвигает творческий мини-проект")
+
+        cr_del = (await c.post("/api/creative_delete", json={"id": cr_pid}, headers=H)).json()
+        cr_del_miss = await c.post("/api/creative_delete", json={"id": 999999}, headers=H)
+        check(cr_del["ok"] is True
+              and store.val("SELECT id FROM creative_projects WHERE id=?", cr_pid) is None
+              and store.val("SELECT id FROM workspace_items WHERE instance_id=? AND slot='creative' AND key=?", iid, f"proj:{cr_pid}") is None
+              and cr_del_miss.status_code == 404,
+              "POST /api/creative_delete удаляет проект и очищает его запись в workspace_items")
+
+        # Оставим один творческий проект для проверки GET /api/mind
+        cr_keep = (await c.post("/api/creative_step", json={"title": "Этюд о радиоволнах", "kind": "experiment"}, headers=H)).json()
+        cr_keep_id = cr_keep["id"]
+
+        # 35. POST /api/fact_check (по тексту и по id) и POST /api/claim_delete
+        fc_txt = (await c.post("/api/fact_check", json={"claim": "Скорость света в вакууме 299792458 м/с"}, headers=H)).json()
+        fc_id1 = fc_txt["claim"]["id"]
+        ep_eng = EpistemicVigilance(store, clock)
+        cl_rec = ep_eng.record_claim(iid, "Звук распространяется в воздухе со скоростью 343 м/с", source_kind="user_claim")
+        fc_by_id = (await c.post("/api/fact_check", json={"id": cl_rec["id"]}, headers=H)).json()
+        fc_empty = await c.post("/api/fact_check", json={"claim": "  "}, headers=H)
+        check(fc_txt["ok"] is True and fc_txt["claim"]["status"] == "verified" and fc_txt["claim"]["reliability"] >= 0.65
+              and fc_by_id["ok"] is True and fc_by_id["claim"]["id"] == cl_rec["id"] and fc_by_id["claim"]["status"] == "verified"
+              and fc_empty.status_code == 400,
+              "POST /api/fact_check проверяет утверждения по тексту и по id")
+
+        cl_del = (await c.post("/api/claim_delete", json={"id": fc_id1}, headers=H)).json()
+        cl_del_miss = await c.post("/api/claim_delete", json={"id": 999999}, headers=H)
+        check(cl_del["ok"] is True and store.val("SELECT id FROM epistemic_claims WHERE id=?", fc_id1) is None
+              and cl_del_miss.status_code == 404,
+              "POST /api/claim_delete удаляет утверждение и возвращает 404 для отсутствующего")
+
+        # 36. AffectiveMemory + POST /api/affect_delete
+        af_eng = AffectiveMemory(store, clock)
+        af_keep_id = af_eng.tag(iid, "concept", "эффект доплера", label="Эффект Доплера", valence=0.72, arousal=0.5, note="красивая физика")
+        af_del_id = af_eng.tag(iid, "topic", "шум в блоке питания", label="Шум БП", valence=-0.55, arousal=0.6, note="раздражает фон")
+        af_del = (await c.post("/api/affect_delete", json={"id": af_del_id}, headers=H)).json()
+        af_del_miss = await c.post("/api/affect_delete", json={"id": 999999}, headers=H)
+        check(af_del["ok"] is True and store.val("SELECT id FROM affective_tags WHERE id=?", af_del_id) is None
+              and store.val("SELECT id FROM affective_tags WHERE id=?", af_keep_id) == af_keep_id
+              and af_del_miss.status_code == 404,
+              "POST /api/affect_delete удаляет только указанный аффективный маркер")
+
+        # 37. POST /api/diag_run (проблемные модели, budget_scale < 1.0, 7-дневная история)
+        t_now = clock.time()
+        # Добавим вчерашнюю запись в diagnostics_log для многодневного спарклайна
+        prev_day = clock.local(t_now - 86400).strftime("%Y-%m-%d")
+        store.run(
+            "INSERT INTO diagnostics_log(instance_id, day, audit_errors, audit_oddities, llm_calls, llm_fail_rate, "
+            "avg_mood_v, avg_mood_a, pred_errors, skill_success_rate, budget_scale, problem_models, summary, ts) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            iid, prev_day, 0, 1, 12, 0.08, 0.35, 0.4, 1, 0.85, 1.0, "[]", "вчера спокойно", t_now - 86400,
+        )
+        # Симулируем всплеск 503 у модели flaky-llm
+        for i in range(18):
+            store.run(
+                "INSERT INTO llm_calls(ts, role, model, provider, ok, latency, ptok, ctok, err) "
+                "VALUES(?,?,?,?,0,1.2,10,0,?)",
+                t_now - 60 - i, "smart", "flaky-llm", "main", "HTTP 503 Service Unavailable",
+            )
+        diag_res = (await c.post("/api/diag_run", json={}, headers=H)).json()
+        check(diag_res["ok"] is True and diag_res["latest"] is not None
+              and "flaky-llm" in diag_res["latest"]["problem_models"]
+              and diag_res["budget_scale"] < 1.0
+              and len(diag_res["timeline"]) >= 2,
+              f"POST /api/diag_run выявляет проблемные модели, снижает budget_scale ({diag_res['budget_scale']}) и строит timeline")
+
+        # 38. Наполняем интересы, социальный граф и проверяем обогащённый GET /api/mind
+        nar_eng = NarrativeIdentity(store, clock)
+        nar_eng.touch_interest(iid, "Эффект Доплера и акустика", delta=0.35, origin="study")
+        u_bob = mind.ident.user_for("telegram", "555", "Борис")
+        grp_cid = store.run(
+            "INSERT INTO convs(instance_id, kind, user_id, title, state, created) VALUES(?,?,?,?,?,?)",
+            iid, "group", None, "Радиокружок", "{}", t_now,
+        )
+        soc_eng = SocialGraph(store, clock, ident=mind.ident)
+        for _ in range(3):
+            soc_eng.observe_group_message(
+                iid, grp_cid, owner_uid, "Алекс",
+                "Спасибо, резистор и конденсатор по схеме заработали отлично!",
+                reply_to_user_id=u_bob,
+            )
+        mind_w3 = (await c.get("/api/mind", headers=H)).json()
+        check(len(mind_w3["affective_tags"]) >= 1
+              and len(mind_w3["chapters"]) >= 1
+              and len(mind_w3["interests"]) >= 1
+              and len(mind_w3["epistemic_claims"]) >= 1
+              and len(mind_w3["creative_projects"]) >= 1
+              and len(mind_w3["social_graph"]["edges"]) >= 1
+              and len(mind_w3["social_graph"]["profiles"]) >= 1
+              and mind_w3["social_graph"]["profiles"][0]["conv_title"] == "Радиокружок"
+              and mind_w3["diagnostics"]["latest"] is not None
+              and len(mind_w3["diagnostics"]["timeline"]) >= 2
+              and mind_w3["budget_scale"] < 1.0,
+              "GET /api/mind возвращает все обогащённые Wave 3 данные (affect, chapters, interests, claims, creative, social_graph, diagnostics, budget_scale)")
+
+        # 39. GET /api/mind_graph: узлы всех 5 типов, рёбра (concept_links, hypothesis->concept, interest->concept, affect->concept), timeline и кап <= 60
+        c_wave_id = learn_eng.learn_concept(iid, "Звуковые волны", summary="Механические колебания в среде", domain="science")
+        learn_eng.link_concepts(iid, doppler_id, c_wave_id, relation="part_of", note="акустика")
+        reas_eng.propose(iid, "science", "Эффект Доплера применим и к свету", prediction="красное смещение", confidence=0.8, concept_id=doppler_id)
+        mind.cognition.beliefs.add_or_reinforce(iid, "science", "Эффект Доплера удобно проверять на сирене", confidence=0.82)
+
+        mg = (await c.get("/api/mind_graph", headers=H)).json()
+        mg_kinds = {n["kind"] for n in mg["nodes"]}
+        mg_rels = {e["relation"] for e in mg["edges"]}
+        affect_nodes = [n for n in mg["nodes"] if n["kind"] == "affect"]
+        concept_nodes = [n for n in mg["nodes"] if n["kind"] == "concept"]
+        tl_fields = ("day", "avg_mood_v", "avg_mood_a", "pred_errors", "llm_calls", "llm_fail_rate", "budget_scale", "audit_errors", "audit_oddities")
+        check(mg_kinds == {"concept", "belief", "hypothesis", "interest", "affect"}
+              and len(mg["nodes"]) <= 60
+              and all(k in concept_nodes[0] for k in ("id", "kind", "label", "domain", "score", "detail", "gaps", "meta"))
+              and "valence" in affect_nodes[0]
+              and {"part_of", "tests", "interest", "affect"} <= mg_rels
+              and len(mg["timeline"]) >= 2
+              and all(f in mg["timeline"][-1] for f in tl_fields),
+              "GET /api/mind_graph возвращает 5 типов узлов, рёбра concept_links/tests/interest/affect и 7-дневный timeline")
+
+        # Проверяем жёсткий кап <= 60 узлов при большом количестве уникальных записей во всех 5 категориях
+        alpha = "абвгдежзиклмнопрстуфхцчшщэюя"
+        for idx in range(28):
+            tag = alpha[idx % len(alpha)] + alpha[(idx * 7) % len(alpha)] + alpha[(idx * 13) % len(alpha)]
+            learn_eng.learn_concept(iid, f"Термин {tag} альфа", summary="тестовое понятие", domain="general")
+        for idx in range(16):
+            tag = alpha[idx % len(alpha)] + alpha[(idx * 5) % len(alpha)] + alpha[(idx * 11) % len(alpha)]
+            mind.cognition.beliefs.add_or_reinforce(iid, "general", f"Правило {tag} бета проверять всегда", confidence=0.6)
+        for idx in range(12):
+            tag = alpha[idx % len(alpha)] + alpha[(idx * 3) % len(alpha)] + alpha[(idx * 9) % len(alpha)]
+            reas_eng.propose(iid, "science", f"Гипотеза {tag} гамма подтверждается", confidence=0.55)
+        for idx in range(10):
+            tag = alpha[idx % len(alpha)] + alpha[(idx * 4) % len(alpha)] + alpha[(idx * 8) % len(alpha)]
+            nar_eng.touch_interest(iid, f"Увлечение {tag} дельта", delta=0.2)
+            af_eng.tag(iid, "topic", f"маркер_{tag}", label=f"Эмоция {tag}", valence=0.4)
+        mg_big = (await c.get("/api/mind_graph", headers=H)).json()
+        check(len(mg_big["nodes"]) == 60,
+              f"GET /api/mind_graph жёстко ограничивает число узлов <= 60 (получено {len(mg_big['nodes'])})")
+
+        # 40. CSRF защита на всех 8 новых POST-эндпоинтах Wave 3
+        csrf_w3_eps = [
+            ("/api/calc", {"code": "1 + 1"}),
+            ("/api/chapter_now", {}),
+            ("/api/creative_step", {"title": "csrf proj"}),
+            ("/api/creative_delete", {"id": cr_keep_id}),
+            ("/api/fact_check", {"claim": "csrf claim"}),
+            ("/api/claim_delete", {"id": cl_rec["id"]}),
+            ("/api/affect_delete", {"id": af_keep_id}),
+            ("/api/diag_run", {}),
+        ]
+        csrf_w3_st = [(await c.post(ep, json=payload)).status_code for ep, payload in csrf_w3_eps]
+        check(all(st == 403 for st in csrf_w3_st),
+              f"CSRF отклоняет все {len(csrf_w3_eps)} новых POST-эндпоинтов Wave 3 без заголовка (403)")
+
+        # 41. Кросс-инстанс изоляция instance_id для creative, epistemic_claims, affective_tags и mind_graph
+        cr_eng = CreativeStudio(store, clock)
+        other_cr_id = cr_eng.create(other_iid, "Чужой творческий проект", kind="story")
+        other_cl = ep_eng.record_claim(other_iid, "Чужое утверждение другого инстанса", source_kind="user_claim")
+        other_af_id = af_eng.tag(other_iid, "topic", "чужой секретный маркер", label="Чужой маркер", valence=-0.8)
+        nar_eng.touch_interest(other_iid, "Чужой секретный интерес", delta=0.4)
+
+        r_ocr_step = await c.post("/api/creative_step", json={"id": other_cr_id}, headers=H)
+        r_ocr_del = await c.post("/api/creative_delete", json={"id": other_cr_id}, headers=H)
+        r_ocl_fc = await c.post("/api/fact_check", json={"id": other_cl["id"]}, headers=H)
+        r_ocl_del = await c.post("/api/claim_delete", json={"id": other_cl["id"]}, headers=H)
+        r_oaf_del = await c.post("/api/affect_delete", json={"id": other_af_id}, headers=H)
+        mg_iso = (await c.get("/api/mind_graph", headers=H)).json()
+        mind_iso = (await c.get("/api/mind", headers=H)).json()
+        leaked = (
+            any("Чужой" in n["label"] for n in mg_iso["nodes"])
+            or any(p["id"] == other_cr_id for p in mind_iso["creative_projects"])
+            or any(cl["id"] == other_cl["id"] for cl in mind_iso["epistemic_claims"])
+            or any(a["id"] == other_af_id for a in mind_iso["affective_tags"])
+        )
+        check(r_ocr_step.status_code == 404 and r_ocr_del.status_code == 404
+              and r_ocl_fc.status_code == 404 and r_ocl_del.status_code == 404
+              and r_oaf_del.status_code == 404
+              and store.val("SELECT id FROM creative_projects WHERE id=?", other_cr_id) == other_cr_id
+              and store.val("SELECT id FROM epistemic_claims WHERE id=?", other_cl["id"]) == other_cl["id"]
+              and store.val("SELECT id FROM affective_tags WHERE id=?", other_af_id) == other_af_id
+              and not leaked,
+              "изоляция instance_id: чужие проекты, утверждения, аффект и узлы графа нельзя читать, менять или удалять")
     await panel.stop()
     print(f"\n{sum(ok)}/{len(ok)} проверок прошло")
     return all(ok)

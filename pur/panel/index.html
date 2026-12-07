@@ -92,10 +92,25 @@ main{padding:12px 12px 0;max-width:720px;margin:0 auto}
 .seg::-webkit-scrollbar{display:none}
 .seg button{flex:1 0 auto;padding:7px 9px;border-radius:8px;font-size:13px;color:var(--hint);white-space:nowrap}
 .seg button.on{background:var(--card);color:var(--text);font-weight:600}
+.seg.seg-wrap{flex-wrap:wrap;overflow-x:visible;gap:3px}
+.seg.seg-wrap button{flex:1 1 calc(25% - 4px);padding:6px 6px;font-size:12.5px;text-align:center}
 @media (max-width:480px){
-  .seg.seg-wrap{flex-wrap:wrap;overflow-x:visible}
-  .seg.seg-wrap button{flex:1 1 calc(33.33% - 4px);padding:6px 5px;font-size:12px;text-align:center}
+  .seg.seg-wrap button{flex:1 1 calc(50% - 4px);padding:6px 5px;font-size:12px;text-align:center}
 }
+.tag.teal{background:color-mix(in srgb,#2dd4bf 18%,transparent);color:#2dd4bf}
+.tag.blue{background:color-mix(in srgb,#5aa9e6 18%,transparent);color:#5aa9e6}
+.tag.purple{background:color-mix(in srgb,#b48cf2 18%,transparent);color:#b48cf2}
+.kg-wrap{background:var(--bg2);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.kg-svg{display:block;width:100%;height:auto;user-select:none;touch-action:manipulation}
+.kg-chip{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:999px;font-size:12px;background:var(--bg2);color:var(--text);border:1px solid var(--line);transition:.15s}
+.kg-chip.off{opacity:.42}
+.spark-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+@media (max-width:420px){.spark-grid{grid-template-columns:1fr}}
+.spark-card{background:var(--bg2);border-radius:10px;padding:10px;min-width:0}
+.spark-svg{display:block;width:100%;height:64px;margin-top:6px}
+.code-box{font:13px/1.45 var(--mono)}
+.artifact{background:var(--bg2);border-radius:10px;padding:8px 10px;font-size:13px;white-space:pre-wrap;word-break:break-word;max-height:170px;overflow:auto;border:1px solid var(--line)}
+.conflict-box{background:color-mix(in srgb,var(--danger) 12%,transparent);border-left:3px solid var(--danger);padding:6px 9px;border-radius:0 8px 8px 0;font-size:12.5px;margin-top:5px}
 nav{position:fixed;left:0;right:0;bottom:0;z-index:6;background:var(--bg);border-top:1px solid var(--line);display:flex;padding:5px 2px calc(5px + env(safe-area-inset-bottom));scrollbar-width:none}
 nav::-webkit-scrollbar{display:none}
 nav button{flex:1 1 0;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;font-size:10px;line-height:1.15;color:var(--hint);padding:4px 1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -175,6 +190,8 @@ const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;
 const haptic = t => { try { tg && tg.HapticFeedback.impactOccurred(t || "light"); } catch (e) {} };
 const view = $("#view");
 let tab = "she", state = {}, timer = null, convOpen = null, memSeg = "facts", mindSeg = "workspace", thoughtFilter = "all";
+let graphData = null, graphSelectedId = null, graphKinds = { concept: true, belief: true, hypothesis: true, interest: true, affect: true };
+let calcCode = "sum(x**2 for x in range(1, 11))", calcResult = null;
 function recallModeBadge(mode, model, fts) {
   const lex = fts === false ? "LIKE" : "FTS5";
   if (mode === "hybrid_api") return ["ok", lex + " + API" + (model ? " (" + model + ")" : "")];
@@ -276,7 +293,7 @@ async function renderShe() {
 }
 
 // ---------- Разум ----------
-const SLOT_RU = { thought: "мысль", goal: "цель", error: "неожиданность", prediction_error: "неожиданность", uncertainty: "сомнение", curiosity: "интерес", plan: "план", mc: "майнкрафт", mc_plan: "майнкрафт", mood: "настроение", study: "учёба", skill: "навык", tom: "собеседник", hypothesis: "гипотеза" };
+const SLOT_RU = { thought: "мысль", goal: "цель", error: "неожиданность", prediction_error: "неожиданность", uncertainty: "сомнение", curiosity: "интерес", plan: "план", mc: "майнкрафт", mc_plan: "майнкрафт", mood: "настроение", study: "учёба", skill: "навык", tom: "собеседник", hypothesis: "гипотеза", creative: "творчество", affect: "эмоции", narrative: "глава", epistemic: "фактчек", counterfactual: "что если", diagnostics: "диагностика" };
 const TOGGLE_META = [
   ["agi.enabled", "Разум (главный рубильник)", "включает или ставит на паузу весь когнитивный слой"],
   ["agi.bg_thoughts", "Фоновые мысли", "внутренний поток размышлений вне чата и сна"],
@@ -288,6 +305,14 @@ const TOGGLE_META = [
   ["agi.skills", "Навыки-рецепты", "библиотека процедурных приёмов и версионирование"],
   ["agi.tom", "Модель людей (ToM)", "настроение, стиль общения и потребности собеседников"],
   ["agi.reasoning", "Гипотезы/аналогии", "проверяемые гипотезы и кросс-доменные аналогии"],
+  ["agi.counterfactual", "Симулятор “что если”", "мысленная проверка вариантов ответа в деликатных ситуациях"],
+  ["agi.affect", "Эмоциональная память", "соматические маркеры тем и мягкий отклик настроения"],
+  ["agi.narrative", "Главы жизни и интересы", "автобиографические главы и динамика увлечений"],
+  ["agi.epistemic", "Критическая проверка", "надёжность источников, детектор противоречий и фактчекинг"],
+  ["agi.creative", "Творческие проекты", "автономные заметки, истории и мини-эксперименты"],
+  ["agi.sandbox", "Песочница расчётов", "безопасный AST-вычислитель для точной математики"],
+  ["agi.social_graph", "Соц. граф групп", "связи участников, знатоки тем и атмосфера групповых чатов"],
+  ["agi.auto_budget", "Авто-бюджет при сбоях", "снижает фоновую нагрузку при всплесках ошибок моделей"],
 ];
 const CFG_META = [
   ["agi.thought_min", "Интервал фоновых мыслей", "мин"],
@@ -297,16 +322,37 @@ const CFG_META = [
   ["agi.mc_max_steps", "Макс. шагов плана Minecraft", "шагов"],
   ["agi.study_min", "Интервал учёбы (мин)", "мин"],
   ["agi.max_study_day", "Учёба/день", "шт/д"],
+  ["agi.creative_min", "Интервал творчества (мин)", "мин"],
+  ["agi.max_creative_day", "Творческих шагов/день", "шт/д"],
 ];
 const GDOMAIN = { life: "Жизнь", social: "Общение", curiosity: "Любопытство", project: "Проект", mc: "Minecraft", chess: "Шахматы", tricky: "Tricky Towers" };
 const GSTATUS = { active: "активна", paused: "пауза", done: "готово", abandoned: "снята" };
 const BDOMAIN = { social: "Общение", self: "О себе", world: "Мир", chess: "Шахматы", tricky: "Tricky Towers", mc: "Minecraft", general: "Общее" };
 const BSTATUS = { active: "активно", revised: "пересмотрено", archived: "архив" };
 const CDOMAIN = { general: "Общее", tech: "Техника", science: "Наука", project: "Проект", life: "Жизнь", social: "Общение", mc: "Minecraft", chess: "Шахматы", tricky: "Tricky Towers", curiosity: "Любопытство" };
-const REL_RU = { requires: "требует", analogous: "аналогия", causes: "вызывает", contradicts: "противоречит", part_of: "часть", related: "связано" };
+const REL_RU = { requires: "требует", analogous: "аналогия", causes: "вызывает", contradicts: "противоречит", part_of: "часть", related: "связано", tests: "проверяет", interest: "интерес", affect: "эмоция", belief: "убеждение" };
 const HSTATUS = { open: "открыта", confirmed: "подтверждена", refuted: "опровергнута", expired: "истекла" };
 const TOM_MOOD = { neutral: "нейтрально", tired: "устал", stressed: "в стрессе", sad: "грустит", excited: "подъём", playful: "игривый", calm: "спокоен" };
 const SHARED_RU = { 0: "можно рассказать", 1: "рассказала", 2: "внутренняя" };
+const KG_KIND = {
+  concept: { label: "Понятия", singular: "понятие", color: "#5aa9e6", tagCls: "blue" },
+  belief: { label: "Убеждения", singular: "убеждение", color: "#4cc38a", tagCls: "ok" },
+  hypothesis: { label: "Гипотезы", singular: "гипотеза", color: "#f2b84b", tagCls: "warn" },
+  interest: { label: "Интересы", singular: "интерес", color: "#b48cf2", tagCls: "purple" },
+  affect: { label: "Эмоции", singular: "эмоция", color: "#2dd4bf", tagCls: "teal" },
+};
+const CR_KIND = { note: "Заметка", experiment: "Эксперимент", story: "История", idea: "Идея", mc_build: "Постройка", study_project: "Исследование" };
+const CR_STATUS = { active: "в работе", paused: "пауза", done: "готово", abandoned: "заброшен" };
+const EP_STATUS = { unverified: "непроверено", verified: "подтверждено", disputed: "спорно", refuted: "опровергнуто" };
+const EP_SOURCE = { sandbox_calc: "расчёт", verified_search: "поиск", own_inference: "вывод", user_claim: "со слов", guess: "догадка" };
+const AF_TYPE = { concept: "понятие", fact: "факт", event: "событие", person: "человек", place: "место", topic: "тема" };
+const SOC_REL = { friend: "дружно", banter: "подколы", tense: "напряжённо", acquaintance: "общаются" };
+const CALC_SAMPLES = [
+  ["Σ квадратов", "sum(x**2 for x in range(1, 11))"],
+  ["Статистика", "mean([4, 8, 15, 16, 23, 42])"],
+  ["Физика c/10⁶", "round(c / 1e6, 3)"],
+  ["Геометрия", "round(math.hypot(3, 4) * pi, 4)"],
+];
 function fmtSkillStep(step) {
   if (typeof step === "string") return step;
   if (step && typeof step === "object") {
@@ -319,10 +365,281 @@ function fmtSkillStep(step) {
   return String(step ?? "");
 }
 
+function kgNodeColor(n) {
+  if (n.kind === "affect") {
+    const v = Number(n.valence || 0);
+    if (v < -0.05) return "#ef6b5b";
+    if (v > 0.05) return "#2dd4bf";
+    return "#9aa0aa";
+  }
+  return (KG_KIND[n.kind] && KG_KIND[n.kind].color) || "#8b919b";
+}
+
+function buildKnowledgeGraphSvg(data) {
+  const W = 640, H = 380, CX = 320, CY = 190;
+  const allNodes = (data && data.nodes) || [];
+  const allEdges = (data && data.edges) || [];
+  const nodes = allNodes.filter(n => graphKinds[n.kind] !== false);
+  const visSet = new Set(nodes.map(n => n.id));
+  const edges = allEdges.filter(e => visSet.has(e.source) && visSet.has(e.target));
+  if (!nodes.length) {
+    return `<svg class="kg-svg" viewBox="0 0 640 380" role="img" aria-label="Граф знаний">
+      <circle cx="${CX}" cy="${CY}" r="66" fill="none" stroke="var(--line)" stroke-dasharray="4 4"/>
+      <text x="${CX}" y="${CY}" text-anchor="middle" fill="var(--hint)" font-size="13">Пока нет узлов для отображения</text>
+    </svg>`;
+  }
+
+  const pos = {};
+  const concepts = nodes.filter(n => n.kind === "concept");
+  const outerKinds = ["belief", "hypothesis", "interest", "affect"];
+  const byKind = {};
+  outerKinds.forEach(k => { byKind[k] = nodes.filter(n => n.kind === k); });
+
+  const cAngles = {};
+  if (concepts.length === 1) {
+    pos[concepts[0].id] = { x: CX, y: CY };
+    cAngles[concepts[0].id] = -Math.PI / 2;
+  } else if (concepts.length <= 10) {
+    concepts.forEach((n, i) => {
+      const a = -Math.PI / 2 + (2 * Math.PI * i) / concepts.length;
+      cAngles[n.id] = a;
+      pos[n.id] = { x: CX + Math.cos(a) * 102, y: CY + Math.sin(a) * 62 };
+    });
+  } else {
+    const innerN = Math.min(8, Math.floor(concepts.length / 2));
+    const outerN = concepts.length - innerN;
+    concepts.slice(0, innerN).forEach((n, i) => {
+      const a = -Math.PI / 2 + (2 * Math.PI * i) / innerN;
+      cAngles[n.id] = a;
+      pos[n.id] = { x: CX + Math.cos(a) * 68, y: CY + Math.sin(a) * 42 };
+    });
+    concepts.slice(innerN).forEach((n, i) => {
+      const a = -Math.PI / 2 + (2 * Math.PI * (i + 0.5)) / Math.max(1, outerN);
+      cAngles[n.id] = a;
+      pos[n.id] = { x: CX + Math.cos(a) * 136, y: CY + Math.sin(a) * 82 };
+    });
+  }
+
+  const adjConceptAngle = {};
+  edges.forEach(e => {
+    if (cAngles[e.target] != null && cAngles[e.source] == null) adjConceptAngle[e.source] = cAngles[e.target];
+    if (cAngles[e.source] != null && cAngles[e.target] == null) adjConceptAngle[e.target] = cAngles[e.source];
+  });
+
+  const activeOuter = outerKinds.filter(k => byKind[k].length > 0);
+  const totalOuter = activeOuter.reduce((s, k) => s + byKind[k].length, 0);
+  if (totalOuter > 0) {
+    const rx = concepts.length ? 250 : 210;
+    const ry = concepts.length ? 142 : 122;
+    const gap = activeOuter.length > 1 ? 0.16 : 0;
+    const avail = Math.max(0.5, 2 * Math.PI - gap * activeOuter.length);
+    let cursor = -Math.PI * 0.85;
+    activeOuter.forEach(k => {
+      const arr = byKind[k].slice().sort((a, b) => (adjConceptAngle[a.id] ?? 99) - (adjConceptAngle[b.id] ?? 99));
+      const span = avail * (arr.length / totalOuter);
+      arr.forEach((n, i) => {
+        const frac = arr.length === 1 ? 0.5 : (i + 0.5) / arr.length;
+        const a = cursor + frac * span;
+        const jitter = arr.length > 6 && i % 2 === 1 ? 0.90 : 1.0;
+        const x = Math.max(42, Math.min(W - 42, CX + Math.cos(a) * rx * jitter));
+        const y = Math.max(28, Math.min(H - 34, CY + Math.sin(a) * ry * jitter));
+        pos[n.id] = { x, y };
+      });
+      cursor += span + gap;
+    });
+  }
+
+  const showAllLabels = edges.length <= 14;
+  const edgeSvg = edges.map(e => {
+    const p1 = pos[e.source], p2 = pos[e.target];
+    if (!p1 || !p2) return "";
+    const hi = graphSelectedId && (e.source === graphSelectedId || e.target === graphSelectedId);
+    const dashed = e.relation === "contradicts" || e.relation === "tests" || e.relation === "affect" || e.relation === "interest";
+    const stroke = hi ? "var(--accent)" : (e.relation === "contradicts" ? "#ef6b5b" : "var(--hint)");
+    const sw = hi ? 2.2 : +(0.9 + (e.strength || 0.5) * 1.1).toFixed(1);
+    const op = hi ? 0.95 : 0.36;
+    const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2;
+    const lbl = REL_RU[e.relation] || e.relation;
+    return `<g>
+      <line x1="${p1.x.toFixed(1)}" y1="${p1.y.toFixed(1)}" x2="${p2.x.toFixed(1)}" y2="${p2.y.toFixed(1)}" stroke="${stroke}" stroke-width="${sw}" stroke-opacity="${op}"${dashed ? ' stroke-dasharray="4 3"' : ""}/>
+      ${(hi || showAllLabels) ? `<text x="${mx.toFixed(1)}" y="${(my - 3).toFixed(1)}" text-anchor="middle" font-size="9" fill="${hi ? "var(--text)" : "var(--hint)"}" style="paint-order:stroke;stroke:var(--bg2);stroke-width:3px">${esc(lbl)}</text>` : ""}
+    </g>`;
+  }).join("");
+
+  const nodeSvg = nodes.map(n => {
+    const p = pos[n.id];
+    if (!p) return "";
+    const col = kgNodeColor(n);
+    const sc = Math.max(0, Math.min(1, Number(n.score ?? 0.5)));
+    const r = Math.round((n.kind === "concept" ? 10 : 8) + sc * 7);
+    const isSel = n.id === graphSelectedId;
+    const shortLbl = String(n.label || "").length > 17 ? String(n.label).slice(0, 16) + "…" : String(n.label || "");
+    const hasGaps = n.kind === "concept" && Array.isArray(n.gaps) && n.gaps.length > 0;
+    const fullTitle = `${(KG_KIND[n.kind] && KG_KIND[n.kind].singular) || n.kind}: ${n.label} (${Math.round(sc * 100)}%)`;
+    return `<g class="kg-node" data-nid="${esc(n.id)}" style="cursor:pointer">
+      <title>${esc(fullTitle)}</title>
+      ${isSel ? `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r + 5}" fill="none" stroke="${col}" stroke-width="2" stroke-dasharray="3 2" opacity="0.95"/>` : ""}
+      <circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r}" fill="${col}33" stroke="${col}" stroke-width="${isSel ? 2.6 : 1.8}"/>
+      ${hasGaps ? `<circle cx="${(p.x + r * 0.72).toFixed(1)}" cy="${(p.y - r * 0.72).toFixed(1)}" r="3.4" fill="#ef6b5b" stroke="var(--bg2)" stroke-width="1"/>` : ""}
+      <text x="${p.x.toFixed(1)}" y="${(p.y + r + 12).toFixed(1)}" text-anchor="middle" font-size="${isSel ? "11" : "10"}" font-weight="${isSel ? "700" : "500"}" fill="var(--text)" style="paint-order:stroke;stroke:var(--bg2);stroke-width:3px;stroke-linejoin:round">${esc(shortLbl)}</text>
+    </g>`;
+  }).join("");
+
+  return `<svg class="kg-svg" viewBox="0 0 640 380" role="img" aria-label="Интерактивный граф знаний">
+    <ellipse cx="${CX}" cy="${CY}" rx="102" ry="62" fill="none" stroke="var(--line)" stroke-dasharray="3 4" opacity="0.5"/>
+    <ellipse cx="${CX}" cy="${CY}" rx="250" ry="142" fill="none" stroke="var(--line)" stroke-dasharray="3 4" opacity="0.4"/>
+    ${edgeSvg}
+    ${nodeSvg}
+  </svg>`;
+}
+
+function buildGraphInspector(data) {
+  const allNodes = (data && data.nodes) || [];
+  const allEdges = (data && data.edges) || [];
+  const node = graphSelectedId ? allNodes.find(n => n.id === graphSelectedId) : null;
+  if (!node) {
+    return `<div class="card"><div class="muted small" style="text-align:center">Нажми на любой узел графа, чтобы увидеть детали, пробелы, валентность и связанные узлы.</div></div>`;
+  }
+  const km = KG_KIND[node.kind] || { singular: node.kind, tagCls: "", color: "var(--hint)" };
+  const meta = node.meta || {};
+  const pct = Math.round(Math.max(0, Math.min(1, Number(node.score ?? 0.5))) * 100);
+  const byId = {};
+  allNodes.forEach(n => { byId[n.id] = n; });
+  const neighbors = allEdges.filter(e => e.source === node.id || e.target === node.id).map(e => {
+    const otherId = e.source === node.id ? e.target : e.source;
+    const dir = e.source === node.id ? "→" : "←";
+    return { other: byId[otherId], rel: REL_RU[e.relation] || e.relation, dir, note: e.note };
+  }).filter(x => x.other);
+
+  let extraHtml = "";
+  if (node.kind === "concept") {
+    const rev = meta.due ? '<span class="tag warn">пора повторить</span>' : (meta.review_in ? `<span class="tag ok">повтор через ${esc(meta.review_in)}</span>` : "");
+    extraHtml = `<div class="row wrap" style="gap:5px">
+      <span class="tag">SM-2: повт. ${meta.reps || 0}${meta.lapses ? " · сб. " + meta.lapses : ""}</span>
+      ${meta.ease ? `<span class="tag">ease ${meta.ease}</span>` : ""}
+      ${rev}
+    </div>
+    ${Array.isArray(node.gaps) && node.gaps.length ? `<div><div class="muted small">открытые пробелы:</div><ul class="list" style="margin-top:4px">${node.gaps.map(g => `<li style="padding:3px 0"><span class="tag bad">?</span><span class="grow small">${esc(g)}</span></li>`).join("")}</ul></div>` : ""}`;
+  } else if (node.kind === "affect") {
+    const v = Number(node.valence || 0);
+    const vCls = v > 0.05 ? "teal" : v < -0.05 ? "bad" : "";
+    extraHtml = `<div class="row wrap" style="gap:5px">
+      <span class="tag ${vCls}">валентность ${v > 0 ? "+" : ""}${v.toFixed(2)}</span>
+      <span class="tag">возбуждение ${Math.round((meta.arousal || 0) * 100)}%</span>
+      <span class="tag">упоминаний ${meta.hits || 1}</span>
+      ${meta.target_type ? `<span class="tag">${esc(AF_TYPE[meta.target_type] || meta.target_type)}</span>` : ""}
+    </div>`;
+  } else if (node.kind === "hypothesis") {
+    extraHtml = `<div class="row wrap" style="gap:5px">
+      <span class="tag ${meta.status === "confirmed" ? "ok" : meta.status === "refuted" ? "bad" : "warn"}">${esc(HSTATUS[meta.status] || meta.status || "открыта")}</span>
+      <span class="tag">за ${meta.evidence_for || 0} / против ${meta.evidence_against || 0}</span>
+    </div>${meta.prediction ? `<div class="muted small">прогноз: ${esc(meta.prediction)}</div>` : ""}`;
+  } else if (node.kind === "belief") {
+    extraHtml = `<div class="row wrap" style="gap:5px">
+      <span class="tag">подтв. ${meta.evidence || 1}</span>
+      ${meta.errors ? `<span class="tag bad">ош. ${meta.errors}</span>` : ""}
+      ${meta.about ? `<span class="tag">${esc(meta.about)}</span>` : ""}
+    </div>`;
+  } else if (node.kind === "interest") {
+    extraHtml = `<div class="row wrap" style="gap:5px">
+      <span class="tag">источник: ${esc(meta.origin || "chat")}</span>
+      ${meta.last_engaged_str ? `<span class="tag">${esc(meta.last_engaged_str)}</span>` : ""}
+    </div>`;
+  }
+
+  return `<div class="card stack" id="kgInspector">
+    <div class="row between" style="align-items:flex-start;gap:8px">
+      <div class="grow">
+        <div class="row wrap" style="gap:5px">
+          <span class="tag ${km.tagCls}">${esc(km.singular)}</span>
+          <span class="tag">${esc(CDOMAIN[node.domain] || BDOMAIN[node.domain] || AF_TYPE[node.domain] || node.domain)}</span>
+          <span class="tag">${pct}%</span>
+        </div>
+        <div style="font-weight:650;margin-top:6px">${esc(meta.full_label || node.label)}</div>
+      </div>
+      <button class="x" id="kgClose" aria-label="Скрыть">✕</button>
+    </div>
+    ${meter(node.score || 0, 1, kgNodeColor(node))}
+    ${node.detail ? `<p class="small" style="margin:0">${esc(node.detail)}</p>` : ""}
+    ${extraHtml}
+    ${neighbors.length ? `<div><div class="muted small" style="margin-bottom:5px">связанные узлы (${neighbors.length}):</div>
+      <div class="row wrap" style="gap:5px">${neighbors.map(nb => `<button class="kg-chip" data-kgjump="${esc(nb.other.id)}"><span class="dot" style="background:${kgNodeColor(nb.other)}"></span>${esc(nb.dir)} ${esc(nb.rel)}: ${esc(nb.other.label)}</button>`).join("")}</div>
+    </div>` : '<div class="muted small">прямых связей с другими узлами пока нет</div>'}
+  </div>`;
+}
+
+function renderSparklineSvg(timeline, opts) {
+  const W = 220, H = 64, PX = 8, PY = 8;
+  const arr = Array.isArray(timeline) ? timeline : [];
+  if (!arr.length) {
+    return `<svg class="spark-svg" viewBox="0 0 ${W} ${H}"><line x1="${PX}" y1="${H / 2}" x2="${W - PX}" y2="${H / 2}" stroke="var(--line)" stroke-dasharray="3 3"/><text x="${W / 2}" y="${H / 2 - 4}" text-anchor="middle" font-size="10" fill="var(--hint)">нет данных</text></svg>`;
+  }
+  const vals = arr.map(d => Number(d[opts.field] ?? 0));
+  let lo = opts.min != null ? opts.min : Math.min(...vals);
+  let hi = opts.max != null ? opts.max : Math.max(...vals);
+  if (hi - lo < 1e-6) { hi = lo + 1; }
+  const xAt = i => arr.length === 1 ? W / 2 : PX + ((W - 2 * PX) * i) / (arr.length - 1);
+  const yAt = v => PY + (H - 2 * PY) * (1 - Math.max(0, Math.min(1, (v - lo) / (hi - lo))));
+
+  let extra = "";
+  if (opts.zeroLine && lo < 0 && hi > 0) {
+    const zy = yAt(0);
+    extra += `<line x1="${PX}" y1="${zy.toFixed(1)}" x2="${W - PX}" y2="${zy.toFixed(1)}" stroke="var(--line)" stroke-dasharray="3 3"/>`;
+  }
+  if (opts.refLine != null && opts.refLine >= lo && opts.refLine <= hi) {
+    const ry = yAt(opts.refLine);
+    extra += `<line x1="${PX}" y1="${ry.toFixed(1)}" x2="${W - PX}" y2="${ry.toFixed(1)}" stroke="var(--line)" stroke-dasharray="2 3"/>`;
+  }
+
+  let secondary = "";
+  if (opts.failOverlay) {
+    const fPts = arr.map((d, i) => {
+      const fr = Math.max(0, Math.min(1, Number(d.llm_fail_rate || 0)));
+      const y = PY + (H - 2 * PY) * (1 - fr);
+      return `${xAt(i).toFixed(1)},${y.toFixed(1)}`;
+    }).join(" ");
+    if (arr.length > 1) {
+      secondary = `<polyline fill="none" stroke="#ef6b5b" stroke-width="1.5" stroke-dasharray="3 2" points="${fPts}"/>`;
+    }
+  }
+
+  const pts = vals.map((v, i) => [xAt(i), yAt(v), arr[i].day || "", v]);
+  const linePts = pts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+  const areaPts = pts.length > 1
+    ? `${pts[0][0].toFixed(1)},${(H - PY).toFixed(1)} ${linePts} ${pts[pts.length - 1][0].toFixed(1)},${(H - PY).toFixed(1)}`
+    : "";
+  const col = opts.color || "var(--accent)";
+
+  return `<svg class="spark-svg" viewBox="0 0 ${W} ${H}">
+    ${extra}
+    ${areaPts ? `<polygon points="${areaPts}" fill="${col}" fill-opacity="0.14"/>` : ""}
+    ${pts.length > 1 ? `<polyline fill="none" stroke="${col}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="${linePts}"/>` : ""}
+    ${secondary}
+    ${pts.map(p => `<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="${pts.length === 1 ? 4 : 2.8}" fill="${col}"><title>${esc(p[2])}: ${esc(opts.fmt ? opts.fmt(p[3]) : String(p[3]))}</title></circle>`).join("")}
+  </svg>`;
+}
+
+function renderCalcResultHtml(res) {
+  if (!res) return '<div class="muted small">Введи Python-выражение (math, statistics, физические константы c, g, pi, e) и нажми «Посчитать».</div>';
+  if (!res.ok) {
+    return `<div class="conflict-box"><b>Ошибка:</b> ${esc(res.error || "сбой вычисления")}${res.steps ? ` <span class="muted">(шагов: ${res.steps})</span>` : ""}</div>`;
+  }
+  return `<div class="artifact code-box">
+    <div><span class="muted">результат:</span> <b style="color:var(--ok)">${esc(res.result !== "" ? res.result : "—")}</b></div>
+    ${res.output && res.output !== res.result ? `<div style="margin-top:4px"><span class="muted">вывод:</span>\n${esc(res.output)}</div>` : ""}
+    <div class="muted small" style="margin-top:4px">шагов AST: ${res.steps || 0}</div>
+  </div>`;
+}
+
 async function renderMind() {
-  const m = await api("mind");
+  const [m, gFetched] = mindSeg === "graph"
+    ? await Promise.all([api("mind"), api("mind_graph")])
+    : [await api("mind"), null];
+  if (gFetched) graphData = gFetched;
   const segs = [
     ["workspace", "Рабочая память"],
+    ["graph", "Граф и Графики"],
+    ["studio", "Проекты и Инструменты"],
     ["learning", "Обучение"],
     ["skills", "Навыки и Люди"],
     ["goals", "Цели"],
@@ -334,12 +651,14 @@ async function renderMind() {
 
   if (mindSeg === "workspace") {
     const rb = m.recall ? recallModeBadge(m.recall.mode, m.recall.embed_model, m.recall.fts_enabled) : null;
+    const bScale = m.budget_scale != null ? Number(m.budget_scale) : 1.0;
     body = `
     <div class="card stack">
       <div class="row between wrap" style="gap:8px">
         <div class="row wrap" style="gap:6px">
           <span class="pill"><span class="dot ${m.enabled ? "ok" : "bad"}"></span>${m.enabled ? "разум активен" : "разум на паузе"}</span>
           ${rb ? `<span class="pill"><span class="dot ${rb[0]}"></span>${esc(rb[1])}</span>` : ""}
+          ${bScale < 0.999 ? `<span class="pill"><span class="dot ${bScale <= 0.4 ? "bad" : "warn"}"></span>бюджет ${Math.round(bScale * 100)}%</span>` : ""}
         </div>
         <button class="btn sm" id="thinkNow" ${m.available ? "" : "disabled"}>Подумать сейчас</button>
       </div>
@@ -396,6 +715,233 @@ async function renderMind() {
           <input type="number" data-cfg="${esc(k)}" min="${b[0]}" max="${b[1]}" value="${v}"></div>`;
       }).join("")}</div>
       <button class="btn sec" id="saveCfg" style="width:100%">Сохранить лимиты</button>
+    </div>`;
+  }
+
+  if (mindSeg === "graph") {
+    const gd = graphData || { nodes: [], edges: [], timeline: [], latest: null, budget_scale: m.budget_scale ?? 1.0, counts: {} };
+    const tl = gd.timeline || (m.diagnostics && m.diagnostics.timeline) || [];
+    const latest = gd.latest || (m.diagnostics && m.diagnostics.latest) || null;
+    const scale = gd.budget_scale != null ? Number(gd.budget_scale) : Number(m.budget_scale ?? 1.0);
+    const counts = gd.counts || {};
+    const lastPt = tl.length ? tl[tl.length - 1] : null;
+    const moodColor = lastPt && lastPt.avg_mood_v < -0.05 ? "#ef6b5b" : "#4cc38a";
+    const dayRange = tl.length > 1 ? `${tl[0].day.slice(5)} … ${tl[tl.length - 1].day.slice(5)}` : (tl.length === 1 ? tl[0].day : "");
+    body = `
+    <div class="card stack">
+      <div class="row between wrap" style="gap:6px">
+        <h2 style="margin:0">Граф знаний (${(gd.nodes || []).length} узл. · ${(gd.edges || []).length} св.)</h2>
+        <button class="btn sec sm" id="kgRefresh">Обновить граф</button>
+      </div>
+      <div class="row wrap" style="gap:5px" id="kgFilters">
+        ${Object.entries(KG_KIND).map(([k, info]) => {
+          const on = graphKinds[k] !== false;
+          return `<button class="kg-chip ${on ? "" : "off"}" data-kgkind="${k}"><span class="dot" style="background:${info.color}"></span>${esc(info.label)} (${counts[k] || 0})</button>`;
+        }).join("")}
+      </div>
+      <div class="kg-wrap" id="kgBox">${buildKnowledgeGraphSvg(gd)}</div>
+    </div>
+    <div id="kgInspWrap">${buildGraphInspector(gd)}</div>
+    <div class="card stack">
+      <div class="row between wrap" style="gap:8px">
+        <div>
+          <h2 style="margin:0">Самодиагностика (7 дней)</h2>
+          ${dayRange ? `<div class="muted small">${esc(dayRange)}</div>` : ""}
+        </div>
+        <button class="btn sm" id="diagRun">Запустить диагностику</button>
+      </div>
+      <div class="row wrap" style="gap:6px">
+        <span class="pill"><span class="dot ${scale <= 0.4 ? "bad" : scale < 0.9 ? "warn" : "ok"}"></span>бюджет ${Math.round(scale * 100)}%</span>
+        ${latest ? `<span class="pill">аудит: ${latest.audit_errors || 0} ош. / ${latest.audit_oddities || 0} стр.</span>` : ""}
+        ${latest && latest.skill_success_rate ? `<span class="pill">навыки: ${Math.round(latest.skill_success_rate * 100)}%</span>` : ""}
+        ${latest && latest.ts_str ? `<span class="muted small">${esc(latest.ts_str)}</span>` : ""}
+      </div>
+      ${latest && latest.summary ? `<div class="small muted">${esc(latest.summary)}</div>` : ""}
+      ${latest && Array.isArray(latest.problem_models) && latest.problem_models.length ? `<div class="row wrap" style="gap:5px"><span class="small err">Проблемные модели:</span>${latest.problem_models.map(pm => `<span class="tag bad">⚠ ${esc(pm)}</span>`).join("")}</div>` : ""}
+      <div class="spark-grid">
+        <div class="spark-card">
+          <div class="row between small"><span class="muted">Настроение (v)</span><b>${lastPt ? (lastPt.avg_mood_v > 0 ? "+" : "") + Number(lastPt.avg_mood_v).toFixed(2) : "—"}</b></div>
+          ${renderSparklineSvg(tl, { field: "avg_mood_v", min: -1, max: 1, zeroLine: true, color: moodColor, fmt: v => (v > 0 ? "+" : "") + Number(v).toFixed(2) })}
+        </div>
+        <div class="spark-card">
+          <div class="row between small"><span class="muted">Ошибки предск.</span><b>${lastPt ? lastPt.pred_errors : "—"}</b></div>
+          ${renderSparklineSvg(tl, { field: "pred_errors", min: 0, color: "#f2b84b", fmt: v => String(Math.round(v)) })}
+        </div>
+        <div class="spark-card">
+          <div class="row between small"><span class="muted">LLM / сбои</span><b>${lastPt ? `${lastPt.llm_calls} (${Math.round((lastPt.llm_fail_rate || 0) * 100)}%)` : "—"}</b></div>
+          ${renderSparklineSvg(tl, { field: "llm_calls", min: 0, color: "#5aa9e6", failOverlay: true, fmt: v => String(Math.round(v)) })}
+        </div>
+        <div class="spark-card">
+          <div class="row between small"><span class="muted">Бюджет (scale)</span><b>${Math.round(scale * 100)}%</b></div>
+          ${renderSparklineSvg(tl, { field: "budget_scale", min: 0.2, max: 1.0, refLine: 1.0, color: "#b48cf2", fmt: v => Math.round(v * 100) + "%" })}
+        </div>
+      </div>
+    </div>`;
+  }
+
+  if (mindSeg === "studio") {
+    const projects = m.creative_projects || [];
+    const chapters = m.chapters || [];
+    const interests = m.interests || [];
+    const affects = m.affective_tags || [];
+    const claims = m.epistemic_claims || [];
+    const sg = m.social_graph || { edges: [], profiles: [] };
+    const sbOn = !!(m.toggles && m.toggles["agi.sandbox"]);
+    body = `
+    <div class="card stack">
+      <div class="row between wrap" style="gap:6px">
+        <h2 style="margin:0">Творческие мини-проекты (${projects.length})</h2>
+        <button class="btn sec sm" id="crAutoStep">Шаг проекта</button>
+      </div>
+      <div class="row wrap" style="gap:6px">
+        <input id="crTitle" style="flex:2 1 160px" placeholder="Идея нового мини-проекта">
+        <select id="crKind" style="flex:1 1 110px">${Object.entries(CR_KIND).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("")}</select>
+        <button class="btn sm" id="crCreate">Создать</button>
+      </div>
+      <ul class="list">${projects.map(p => {
+        const steps = Array.isArray(p.steps) ? p.steps : [];
+        const doneN = steps.filter(s => s && s.done).length;
+        const stCls = p.status === "done" ? "ok" : p.status === "active" ? "warn" : "";
+        return `<li><div class="grow stack" style="gap:6px">
+          <div class="row between" style="align-items:flex-start;gap:6px">
+            <div>
+              <div style="font-weight:600">${esc(p.title)}</div>
+              <div class="row wrap" style="gap:5px;margin-top:4px">
+                <span class="tag ${stCls}">${esc(CR_STATUS[p.status] || p.status)}</span>
+                <span class="tag">${esc(CR_KIND[p.kind] || p.kind)}</span>
+                ${steps.length ? `<span class="tag">${doneN}/${steps.length} шагов</span>` : ""}
+                ${p.updated_str ? `<span class="muted small">${esc(p.updated_str)}</span>` : ""}
+              </div>
+            </div>
+            <button class="x" data-crdel="${p.id}" aria-label="Удалить">✕</button>
+          </div>
+          ${steps.length ? `${meter(doneN, steps.length, p.status === "done" ? "var(--ok)" : "var(--accent)")}
+            <div class="small">${steps.map(s => `<div class="${s.done ? "muted" : ""}">${s.done ? "✓" : "○"} ${esc(s.text || "")}</div>`).join("")}</div>` : ""}
+          ${p.artifact ? `<div class="artifact">${esc(p.artifact)}</div>` : ""}
+          ${p.status !== "done" && p.status !== "abandoned" ? `<div class="row"><button class="btn sec sm" data-crstep="${p.id}">Шаг проекта</button></div>` : ""}
+        </div></li>`;
+      }).join("") || '<li class="empty">творческих проектов пока нет</li>'}</ul>
+    </div>
+
+    <div class="card stack">
+      <div class="row between wrap" style="gap:6px">
+        <h2 style="margin:0">Главы жизни (${chapters.length})</h2>
+        <button class="btn sec sm" id="chapNow">Собрать главу</button>
+      </div>
+      <ul class="list">${chapters.map(ch => {
+        const mv = Number(ch.mood_avg || 0);
+        const mCls = mv >= 0.15 ? "ok" : mv <= -0.15 ? "bad" : "";
+        return `<li><div class="grow stack" style="gap:5px">
+          <div class="row between wrap" style="gap:5px">
+            <b>${esc(ch.title)}</b>
+            <span class="tag ${mCls}">настр. ${mv > 0 ? "+" : ""}${mv.toFixed(2)}</span>
+          </div>
+          ${ch.period_start_str || ch.period_end_str ? `<div class="muted small">${esc(ch.period_start_str || "")}${ch.period_end_str ? " — " + esc(ch.period_end_str) : ""}</div>` : ""}
+          <div class="small">${esc(ch.summary)}</div>
+          ${ch.themes && ch.themes.length ? `<div class="row wrap" style="gap:4px">${ch.themes.map(t => `<span class="tag purple">${esc(t)}</span>`).join("")}</div>` : ""}
+          ${ch.growth_notes ? `<div class="muted small">рост: ${esc(ch.growth_notes)}</div>` : ""}
+        </div></li>`;
+      }).join("") || '<li class="empty">автобиографических глав пока нет</li>'}</ul>
+    </div>
+
+    <div class="card stack">
+      <h2>Интересы (${interests.length})</h2>
+      <ul class="list">${interests.map(it => {
+        const w = it.effective_weight != null ? it.effective_weight : (it.weight || 0.5);
+        return `<li><div class="grow">
+          <div class="row between wrap" style="gap:6px">
+            <span><b>${esc(it.topic)}</b> <span class="tag">${esc(it.origin || "chat")}</span></span>
+            <span class="muted small">${Math.round(w * 100)}%</span>
+          </div>
+          ${meter(w, 1, "#b48cf2")}
+        </div></li>`;
+      }).join("") || '<li class="empty">устойчивых интересов пока нет</li>'}</ul>
+    </div>
+
+    <div class="card stack">
+      <h2>Эмоциональная память (${affects.length})</h2>
+      <ul class="list">${affects.map(af => {
+        const v = Number(af.valence || 0);
+        const s = af.effective_strength != null ? af.effective_strength : (af.strength || 0.5);
+        const vCls = v > 0.05 ? "teal" : v < -0.05 ? "bad" : "";
+        return `<li><div class="grow">
+          <div class="row wrap" style="gap:5px">
+            <b>${esc(af.label || af.target_key)}</b>
+            <span class="tag ${vCls}">${v > 0 ? "+" : ""}${v.toFixed(2)}</span>
+            <span class="tag">${esc(AF_TYPE[af.target_type] || af.target_type)}</span>
+            <span class="muted small">сила ${Math.round(s * 100)}% · x${af.hits || 1}</span>
+          </div>
+          ${af.note ? `<div class="muted small" style="margin-top:3px">${esc(af.note)}</div>` : ""}
+        </div><button class="x" data-afdel="${af.id}" aria-label="Удалить">✕</button></li>`;
+      }).join("") || '<li class="empty">эмоциональных маркеров пока нет</li>'}</ul>
+    </div>
+
+    <div class="card stack">
+      <h2>Критические утверждения (${claims.length})</h2>
+      <div class="row" style="gap:6px">
+        <input id="fcClaim" placeholder="Утверждение для проверки (фактчекинг)">
+        <button class="btn sec sm" id="fcAddBtn" style="flex:none">Проверить поиском</button>
+      </div>
+      <ul class="list">${claims.map(cl => {
+        const relPct = Math.round((cl.reliability || 0.5) * 100);
+        const stCls = cl.status === "verified" ? "ok" : cl.status === "refuted" ? "bad" : cl.status === "disputed" ? "warn" : "";
+        const barCol = cl.status === "verified" ? "var(--ok)" : cl.status === "refuted" ? "var(--danger)" : "var(--accent)";
+        return `<li><div class="grow">
+          <div class="row wrap" style="gap:5px">
+            <span class="tag ${stCls}">${esc(EP_STATUS[cl.status] || cl.status)}</span>
+            <span class="tag">${esc(EP_SOURCE[cl.source_kind] || cl.source_kind)}</span>
+            <span class="muted small">надёжность ${relPct}%</span>
+          </div>
+          <div style="margin-top:4px;font-weight:500">${esc(cl.claim)}</div>
+          ${meter(cl.reliability || 0.5, 1, barCol)}
+          ${cl.conflict_with ? `<div class="conflict-box">⚠ Противоречие: ${esc(cl.conflict_with)}</div>` : ""}
+          ${cl.evidence ? `<div class="muted small" style="margin-top:4px">${esc(cl.evidence)}</div>` : ""}
+          <div class="row wrap" style="gap:6px;margin-top:6px">
+            <button class="btn sec sm" data-fcid="${cl.id}">Проверить поиском</button>
+            <button class="btn danger sm" data-cldel="${cl.id}">Удалить</button>
+          </div>
+        </div></li>`;
+      }).join("") || '<li class="empty">проверяемых утверждений пока нет</li>'}</ul>
+    </div>
+
+    <div class="card stack">
+      <div class="row between wrap" style="gap:6px">
+        <h2 style="margin:0">Вычислительная песочница</h2>
+        <span class="pill"><span class="dot ${sbOn ? "ok" : "bad"}"></span>${sbOn ? "активна" : "выключена"}</span>
+      </div>
+      <div class="row wrap" style="gap:5px">
+        ${CALC_SAMPLES.map(([lbl, expr]) => `<button class="kg-chip" data-calcex="${esc(expr)}">${esc(lbl)}</button>`).join("")}
+      </div>
+      <textarea id="calcCode" class="code-box" rows="3" placeholder="Например: sum(x**2 for x in range(1, 11))">${esc(calcCode)}</textarea>
+      <button class="btn" id="calcRun" style="width:100%">Посчитать</button>
+      <div id="calcOut">${renderCalcResultHtml(calcResult)}</div>
+    </div>
+
+    <div class="card stack">
+      <h2>Социальный граф групп (${(sg.profiles || []).length} гр. · ${(sg.edges || []).length} связ.)</h2>
+      ${(sg.profiles || []).length ? `<ul class="list">${sg.profiles.map(pr => {
+        const exEntries = Object.entries(pr.experts || {});
+        const memes = Array.isArray(pr.memes) ? pr.memes : [];
+        return `<li><div class="grow stack" style="gap:4px">
+          <div class="row between wrap" style="gap:5px">
+            <b>${esc(pr.conv_title || ("Чат #" + pr.conv_id))}</b>
+            ${pr.vibe ? `<span class="tag warn">${esc(pr.vibe)}</span>` : ""}
+          </div>
+          ${exEntries.length ? `<div class="row wrap" style="gap:4px"><span class="muted small">знатоки:</span>${exEntries.map(([dom, info]) => `<span class="tag blue">${esc(dom)}: ${esc((info && info.name) || info)}</span>`).join("")}</div>` : ""}
+          ${memes.length ? `<div class="row wrap" style="gap:4px"><span class="muted small">мемы:</span>${memes.map(mm => `<span class="tag purple">${esc(mm)}</span>`).join("")}</div>` : ""}
+        </div></li>`;
+      }).join("")}</ul>` : ""}
+      ${(sg.edges || []).length ? `<ul class="list">${sg.edges.slice(0, 20).map(e => {
+        const rCls = e.relation === "friend" ? "ok" : e.relation === "tense" ? "bad" : e.relation === "banter" ? "warn" : "";
+        return `<li><div class="grow">
+          <div class="row between wrap" style="gap:5px">
+            <span><b>${esc(e.user_a_name || ("#" + e.user_a))}</b> ↔ <b>${esc(e.user_b_name || ("#" + e.user_b))}</b></span>
+            <span class="tag ${rCls}">${esc(SOC_REL[e.relation] || e.relation)} · ${Math.round((e.affinity || 0.5) * 100)}%</span>
+          </div>
+          ${meter(e.affinity || 0.5, 1, e.relation === "tense" ? "var(--danger)" : e.relation === "friend" ? "var(--ok)" : "var(--accent)")}
+          <div class="muted small">взаимодействий: ${e.interactions || 1}${e.conv_title ? " · " + esc(e.conv_title) : ""}${e.notes ? " · " + esc(e.notes) : ""}</div>
+        </div></li>`;
+      }).join("")}</ul>` : ((sg.profiles || []).length ? "" : '<div class="empty">групповых связей и профилей пока нет</div>')}
     </div>`;
   }
 
@@ -787,6 +1333,183 @@ async function renderMind() {
     await act("belief_delete", { id: +b.dataset.bdel }, "Убеждение удалено");
     renderMind();
   });
+
+  // ---------- обработчики «Граф и Графики» ----------
+  const bindGraphInteractive = () => {
+    const kgBox = $("#kgBox"), inspWrap = $("#kgInspWrap");
+    if (!kgBox || !graphData) return;
+    kgBox.querySelectorAll(".kg-node").forEach(el => {
+      el.onclick = () => {
+        haptic("soft");
+        graphSelectedId = el.dataset.nid === graphSelectedId ? null : el.dataset.nid;
+        kgBox.innerHTML = buildKnowledgeGraphSvg(graphData);
+        if (inspWrap) inspWrap.innerHTML = buildGraphInspector(graphData);
+        bindGraphInteractive();
+      };
+    });
+    const cl = $("#kgClose");
+    if (cl) cl.onclick = () => {
+      graphSelectedId = null;
+      kgBox.innerHTML = buildKnowledgeGraphSvg(graphData);
+      if (inspWrap) inspWrap.innerHTML = buildGraphInspector(graphData);
+      bindGraphInteractive();
+    };
+    if (inspWrap) inspWrap.querySelectorAll("[data-kgjump]").forEach(btn => {
+      btn.onclick = () => {
+        haptic("soft");
+        graphSelectedId = btn.dataset.kgjump;
+        const targetNode = (graphData.nodes || []).find(n => n.id === graphSelectedId);
+        if (targetNode && graphKinds[targetNode.kind] === false) {
+          graphKinds[targetNode.kind] = true;
+          const chip = view.querySelector(`[data-kgkind="${targetNode.kind}"]`);
+          if (chip) chip.classList.remove("off");
+        }
+        kgBox.innerHTML = buildKnowledgeGraphSvg(graphData);
+        inspWrap.innerHTML = buildGraphInspector(graphData);
+        bindGraphInteractive();
+      };
+    });
+  };
+  bindGraphInteractive();
+
+  view.querySelectorAll("[data-kgkind]").forEach(btn => btn.onclick = () => {
+    const k = btn.dataset.kgkind;
+    graphKinds[k] = graphKinds[k] === false;
+    btn.classList.toggle("off", graphKinds[k] === false);
+    const kgBox = $("#kgBox");
+    if (kgBox && graphData) {
+      kgBox.innerHTML = buildKnowledgeGraphSvg(graphData);
+      bindGraphInteractive();
+    }
+  });
+
+  const kgRef = $("#kgRefresh");
+  if (kgRef) kgRef.onclick = async () => {
+    kgRef.disabled = true; kgRef.textContent = "Обновляю…";
+    try { await renderMind(); } finally { const b = $("#kgRefresh"); if (b) { b.disabled = false; b.textContent = "Обновить граф"; } }
+  };
+
+  const diagBtn = $("#diagRun");
+  if (diagBtn) diagBtn.onclick = async () => {
+    diagBtn.disabled = true; diagBtn.textContent = "Диагностика…";
+    try {
+      const r = await act("diag_run", {});
+      toast("Диагностика готова · бюджет " + Math.round((r.budget_scale ?? 1) * 100) + "%");
+    } catch (e) {}
+    finally { renderMind(); }
+  };
+
+  // ---------- обработчики «Проекты и Инструменты» ----------
+  const crCreate = $("#crCreate");
+  if (crCreate) crCreate.onclick = async () => {
+    const title = ($("#crTitle") && $("#crTitle").value || "").trim();
+    if (!title) return toast("Введи название проекта");
+    crCreate.disabled = true; crCreate.textContent = "Создаю…";
+    try {
+      const r = await act("creative_step", { title, kind: $("#crKind") ? $("#crKind").value : "note" });
+      toast(r.advanced ? "Проект создан и продвинут" : "Проект создан");
+    } catch (e) {}
+    finally { renderMind(); }
+  };
+
+  const crAuto = $("#crAutoStep");
+  if (crAuto) crAuto.onclick = async () => {
+    crAuto.disabled = true; crAuto.textContent = "Работает…";
+    try {
+      const r = await act("creative_step", {});
+      toast("Шаг выполнен: " + ((r.project && r.project.title) || "проект"));
+    } catch (e) {}
+    finally { renderMind(); }
+  };
+
+  view.querySelectorAll("[data-crstep]").forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = "Работает…";
+    try {
+      const r = await act("creative_step", { id: +b.dataset.crstep });
+      toast(r.project && r.project.status === "done" ? "Проект завершён!" : "Шаг проекта выполнен");
+    } catch (e) {}
+    finally { renderMind(); }
+  });
+
+  view.querySelectorAll("[data-crdel]").forEach(b => b.onclick = async () => {
+    if (!(await confirmSheet("Удалить этот творческий проект?", "Удалить"))) return;
+    await act("creative_delete", { id: +b.dataset.crdel }, "Проект удалён");
+    renderMind();
+  });
+
+  const chapNow = $("#chapNow");
+  if (chapNow) chapNow.onclick = async () => {
+    chapNow.disabled = true; chapNow.textContent = "Собирает…";
+    try {
+      const r = await act("chapter_now", {});
+      toast("Глава: " + ((r.chapter && r.chapter.title) || "готово"));
+    } catch (e) {}
+    finally { renderMind(); }
+  };
+
+  view.querySelectorAll("[data-afdel]").forEach(b => b.onclick = async () => {
+    if (!(await confirmSheet("Удалить этот эмоциональный маркер?", "Удалить"))) return;
+    await act("affect_delete", { id: +b.dataset.afdel }, "Маркер удалён");
+    renderMind();
+  });
+
+  const fcAddBtn = $("#fcAddBtn");
+  if (fcAddBtn) fcAddBtn.onclick = async () => {
+    const claim = ($("#fcClaim") && $("#fcClaim").value || "").trim();
+    if (!claim) return toast("Введи утверждение для проверки");
+    fcAddBtn.disabled = true; fcAddBtn.textContent = "Проверяю…";
+    try {
+      const r = await act("fact_check", { claim });
+      toast("Вердикт: " + (EP_STATUS[r.claim && r.claim.status] || (r.claim && r.claim.status) || "готово"));
+    } catch (e) {}
+    finally { renderMind(); }
+  };
+
+  view.querySelectorAll("[data-fcid]").forEach(b => b.onclick = async () => {
+    b.disabled = true; b.textContent = "Проверяю…";
+    try {
+      const r = await act("fact_check", { id: +b.dataset.fcid });
+      toast("Вердикт: " + (EP_STATUS[r.claim && r.claim.status] || (r.claim && r.claim.status) || "готово"));
+    } catch (e) {}
+    finally { renderMind(); }
+  });
+
+  view.querySelectorAll("[data-cldel]").forEach(b => b.onclick = async () => {
+    if (!(await confirmSheet("Удалить это утверждение?", "Удалить"))) return;
+    await act("claim_delete", { id: +b.dataset.cldel }, "Утверждение удалено");
+    renderMind();
+  });
+
+  const calcInp = $("#calcCode");
+  if (calcInp) calcInp.oninput = () => { calcCode = calcInp.value; };
+  view.querySelectorAll("[data-calcex]").forEach(b => b.onclick = () => {
+    calcCode = b.dataset.calcex;
+    if (calcInp) calcInp.value = calcCode;
+  });
+  const calcBtn = $("#calcRun");
+  if (calcBtn) calcBtn.onclick = async () => {
+    const code = (calcInp ? calcInp.value : calcCode).trim();
+    calcCode = code;
+    if (!code) return toast("Введи выражение для расчёта");
+    calcBtn.disabled = true; calcBtn.textContent = "Считаю…";
+    try {
+      haptic();
+      const resp = await fetch("api/calc", {
+        method: "POST",
+        headers: { "X-Init-Data": tg ? tg.initData : "", "X-Pur-Panel": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({ code }),
+      });
+      calcResult = await resp.json().catch(() => ({ ok: false, error: "HTTP " + resp.status, steps: 0 }));
+      const out = $("#calcOut");
+      if (out) out.innerHTML = renderCalcResultHtml(calcResult);
+    } catch (e) {
+      calcResult = { ok: false, error: e.message, steps: 0 };
+      const out = $("#calcOut");
+      if (out) out.innerHTML = renderCalcResultHtml(calcResult);
+    } finally {
+      calcBtn.disabled = false; calcBtn.textContent = "Посчитать";
+    }
+  };
 }
 
 // ---------- Чаты ----------

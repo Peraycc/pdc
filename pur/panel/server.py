@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl, urlparse
 from aiohttp import web
 
 from .. import config
+from ..cognition.affect import AffectiveMemory
 from ..cognition.beliefs import BeliefStore, VALID_STATUSES as BELIEF_STATUSES, clamp_confidence
 from ..cognition.contracts import (
     AGI_TOGGLES,
@@ -25,13 +26,20 @@ from ..cognition.contracts import (
     get_mind_config,
     is_agi_enabled,
 )
+from ..cognition.creativity import CreativeStudio
+from ..cognition.diagnostics import SelfDiagnostics
+from ..cognition.epistemic import EpistemicVigilance
 from ..cognition.goals import VALID_DOMAINS as GOAL_DOMAINS, VALID_STATUSES as GOAL_STATUSES
 from ..cognition.learning import LearningEngine, effective_mastery
 from ..cognition.metacog import Metacognition
+from ..cognition.narrative import NarrativeIdentity
 from ..cognition.reasoning import ReasoningEngine
+from ..cognition.sandbox import SafeSandbox
 from ..cognition.skills_lib import SkillLibrary
+from ..cognition.social_graph import SocialGraph
 from ..cognition.tom import TheoryOfMind
 from ..llm import ROLES
+from ..repeats import content as content_stems, norm as norm_text
 from ..textutil import human_gap
 
 try:
@@ -182,6 +190,51 @@ class Panel:
         metacog = getattr(cog, "metacog", None) if cog is not None else None
         return ReasoningEngine(self.store, self.clock, beliefs=beliefs, metacog=metacog)
 
+    def _affect(self):
+        cog = self._cognition()
+        eng = getattr(cog, "affect", None) if cog is not None else None
+        return eng if eng is not None else AffectiveMemory(self.store, self.clock)
+
+    def _narrative(self):
+        cog = self._cognition()
+        eng = getattr(cog, "narrative", None) if cog is not None else None
+        return eng if eng is not None else NarrativeIdentity(self.store, self.clock)
+
+    def _epistemic(self):
+        cog = self._cognition()
+        eng = getattr(cog, "epistemic", None) if cog is not None else None
+        return eng if eng is not None else EpistemicVigilance(self.store, self.clock)
+
+    def _creative(self):
+        cog = self._cognition()
+        if cog is not None:
+            eng = getattr(cog, "creative", None) or getattr(cog, "creativity", None)
+            if eng is not None:
+                return eng
+        ws = getattr(cog, "workspace", None) if cog is not None else None
+        return CreativeStudio(self.store, self.clock, workspace=ws)
+
+    def _sandbox(self):
+        cog = self._cognition()
+        eng = getattr(cog, "sandbox", None) if cog is not None else None
+        return eng if eng is not None else SafeSandbox()
+
+    def _social(self):
+        cog = self._cognition()
+        if cog is not None:
+            eng = getattr(cog, "social_graph", None) or getattr(cog, "social", None)
+            if eng is not None:
+                return eng
+        return SocialGraph(self.store, self.clock, ident=self.ident)
+
+    def _diagnostics(self):
+        cog = self._cognition()
+        if cog is not None:
+            eng = getattr(cog, "diagnostics", None) or getattr(cog, "diag", None)
+            if eng is not None:
+                return eng
+        return SelfDiagnostics(self.store, self.clock)
+
     def _toggles(self):
         toggles = {"agi.enabled": is_agi_enabled(self.store)}
         for k in AGI_TOGGLES:
@@ -308,6 +361,177 @@ class Panel:
         row["created_str"] = self.ts(row.get("created"))
         row["updated_str"] = self.ts(row.get("updated"))
         return row
+
+    def _format_affect(self, tag, now=None):
+        t = float(now) if now is not None else float(self.clock.time())
+        row = dict(tag)
+        row["valence"] = round(max(-1.0, min(1.0, float(row.get("valence") or 0.0))), 4)
+        row["arousal"] = round(max(0.0, min(1.0, float(row.get("arousal") or 0.2))), 4)
+        row["strength"] = round(max(0.0, min(1.0, float(row.get("strength") or 0.5))), 4)
+        if row.get("effective_strength") is None:
+            row["effective_strength"] = self._affect()._effective_strength(row, t)
+        else:
+            row["effective_strength"] = round(max(0.0, min(1.0, float(row["effective_strength"]))), 4)
+        row["hits"] = int(row.get("hits") or 1)
+        row["updated_str"] = self.ts(row.get("updated"))
+        return row
+
+    def _format_chapter(self, ch):
+        row = dict(ch)
+        themes = row.get("themes")
+        if isinstance(themes, str):
+            try:
+                parsed = json.loads(themes) if themes.strip() else []
+                row["themes"] = parsed if isinstance(parsed, list) else []
+            except ValueError:
+                row["themes"] = []
+        elif not isinstance(themes, list):
+            row["themes"] = []
+        row["mood_avg"] = round(max(-1.0, min(1.0, float(row.get("mood_avg") or 0.0))), 4)
+        row["period_start_str"] = self.ts(row.get("period_start"))
+        row["period_end_str"] = self.ts(row.get("period_end"))
+        row["created_str"] = self.ts(row.get("created"))
+        return row
+
+    def _format_interest(self, it, now=None):
+        t = float(now) if now is not None else float(self.clock.time())
+        row = dict(it)
+        row["weight"] = round(max(0.0, min(1.0, float(row.get("weight") or 0.5))), 4)
+        if row.get("effective_weight") is None:
+            row["effective_weight"] = self._narrative()._effective_interest_weight(row, t)
+        else:
+            row["effective_weight"] = round(max(0.0, min(1.0, float(row["effective_weight"]))), 4)
+        row["last_engaged_str"] = self.ts(row.get("last_engaged"))
+        row["created_str"] = self.ts(row.get("created"))
+        return row
+
+    def _format_claim(self, cl):
+        row = dict(cl)
+        row["reliability"] = round(max(0.0, min(1.0, float(row.get("reliability") or 0.5))), 4)
+        row["created_str"] = self.ts(row.get("created"))
+        row["updated_str"] = self.ts(row.get("updated"))
+        return row
+
+    def _format_creative(self, p):
+        row = dict(p)
+        steps = row.get("steps")
+        if isinstance(steps, str):
+            try:
+                parsed = json.loads(steps) if steps.strip() else []
+                row["steps"] = parsed if isinstance(parsed, list) else []
+            except ValueError:
+                row["steps"] = []
+        elif not isinstance(steps, list):
+            row["steps"] = []
+        row["created_str"] = self.ts(row.get("created"))
+        row["updated_str"] = self.ts(row.get("updated"))
+        row["completed_str"] = self.ts(row.get("completed"))
+        return row
+
+    def _format_diag(self, d):
+        if not isinstance(d, dict):
+            return None
+        row = dict(d)
+        pm = row.get("problem_models")
+        if isinstance(pm, str):
+            try:
+                parsed = json.loads(pm) if pm.strip() else []
+                row["problem_models"] = parsed if isinstance(parsed, list) else []
+            except ValueError:
+                row["problem_models"] = []
+        elif not isinstance(pm, list):
+            row["problem_models"] = []
+        row["ts_str"] = self.ts(row.get("ts"))
+        return row
+
+    def _format_social_graph(self, sg):
+        if not isinstance(sg, dict):
+            return {"edges": [], "profiles": []}
+        raw_edges = list(sg.get("edges") or [])
+        raw_profiles = list(sg.get("profiles") or [])
+        cids = {int(x["conv_id"]) for x in raw_edges + raw_profiles if x.get("conv_id") is not None}
+        titles = {}
+        if cids:
+            marks = ",".join("?" * len(cids))
+            for r in self.store.all(f"SELECT id, title FROM convs WHERE id IN ({marks})", *sorted(cids)):
+                titles[int(r["id"])] = r["title"] or f"Чат #{r['id']}"
+        edges = []
+        for e in raw_edges:
+            row = dict(e)
+            cid = int(row.get("conv_id") or 0)
+            row["conv_title"] = titles.get(cid, f"Чат #{cid}" if cid else "")
+            row["updated_str"] = self.ts(row.get("updated"))
+            edges.append(row)
+        profiles = []
+        for p in raw_profiles:
+            row = dict(p)
+            cid = int(row.get("conv_id") or 0)
+            row["conv_title"] = titles.get(cid, f"Чат #{cid}" if cid else "")
+            row["updated_str"] = self.ts(row.get("updated"))
+            profiles.append(row)
+        return {"edges": edges, "profiles": profiles}
+
+    def _attach_advanced_snapshot(self, snap, iid, now):
+        if not iid:
+            snap["affective_tags"] = []
+            snap["chapters"] = []
+            snap["interests"] = []
+            snap["epistemic_claims"] = []
+            snap["creative_projects"] = []
+            snap["social_graph"] = {"edges": [], "profiles": []}
+            snap["diagnostics"] = {"latest": None, "timeline": []}
+            snap["budget_scale"] = 1.0
+            return snap
+
+        raw_affect = snap.get("affective_tags")
+        if raw_affect is None:
+            raw_affect = self._affect().list_all(iid, limit=30)
+        snap["affective_tags"] = [self._format_affect(a, now=now) for a in raw_affect]
+
+        raw_chapters = snap.get("chapters")
+        if raw_chapters is None:
+            raw_chapters = self._narrative().list_chapters(iid, limit=12)
+        snap["chapters"] = [self._format_chapter(ch) for ch in raw_chapters]
+
+        raw_interests = snap.get("interests")
+        if raw_interests is None:
+            raw_interests = self._narrative().top_interests(iid, limit=15, now=now)
+        snap["interests"] = [self._format_interest(it, now=now) for it in raw_interests]
+
+        raw_claims = snap.get("epistemic_claims")
+        if raw_claims is None:
+            raw_claims = self._epistemic().list_all(iid, limit=30)
+        snap["epistemic_claims"] = [self._format_claim(cl) for cl in raw_claims]
+
+        raw_creative = snap.get("creative_projects")
+        if raw_creative is None:
+            raw_creative = self._creative().list_all(iid, limit=20)
+        snap["creative_projects"] = [self._format_creative(p) for p in raw_creative]
+
+        raw_social = snap.get("social_graph")
+        if not isinstance(raw_social, dict) or "edges" not in raw_social:
+            raw_social = self._social().snapshot(iid)
+        snap["social_graph"] = self._format_social_graph(raw_social)
+
+        diag_eng = self._diagnostics()
+        raw_diag = snap.get("diagnostics")
+        if isinstance(raw_diag, dict) and "timeline" in raw_diag:
+            latest_d = raw_diag.get("latest")
+            tl_d = raw_diag.get("timeline") or []
+        else:
+            latest_d = diag_eng.latest(iid)
+            tl_d = diag_eng.timeline(iid, days=7)
+        snap["diagnostics"] = {
+            "latest": self._format_diag(latest_d) if latest_d else None,
+            "timeline": [self._format_diag(x) for x in tl_d if isinstance(x, dict)],
+        }
+
+        raw_scale = snap.get("budget_scale")
+        if isinstance(raw_scale, (int, float)) and not isinstance(raw_scale, bool):
+            snap["budget_scale"] = round(max(0.25, min(1.0, float(raw_scale))), 4)
+        else:
+            snap["budget_scale"] = diag_eng.current_budget_scale(iid)
+        return snap
 
     def _attach_skill_snapshot(self, snap, iid, now):
         empty_stats = {
@@ -804,10 +1028,13 @@ class Panel:
             snap["beliefs"] = [self._format_belief(b) for b in (snap.get("beliefs") or [])]
             snap["prediction_errors"] = [self._format_error(pe) for pe in (snap.get("prediction_errors") or [])]
             self._attach_skill_snapshot(snap, iid, now_ts)
+            self._attach_advanced_snapshot(snap, iid, now_ts)
             counters = dict(snap.get("counters") or {})
             cfg_now = snap.get("config") or get_mind_config(self.store)
             counters.setdefault("studied_today", snap["learning_stats"].get("studied_today", 0))
             counters.setdefault("max_study_day", cfg_now.get("agi.max_study_day", 3))
+            counters.setdefault("creative_today", self._creative().creative_count_today(iid, now_ts))
+            counters.setdefault("max_creative_day", cfg_now.get("agi.max_creative_day", 2))
             counters.update({
                 "llm_today": llm_today,
                 "llm_smart_today": llm_smart_today,
@@ -848,6 +1075,8 @@ class Panel:
                 "workspace_items": 0,
                 "studied_today": 0,
                 "max_study_day": cfg["agi.max_study_day"],
+                "creative_today": self._creative().creative_count_today(iid, now_ts) if iid else 0,
+                "max_creative_day": cfg["agi.max_creative_day"],
                 "llm_today": llm_today,
                 "llm_smart_today": llm_smart_today,
                 "llm_embed_today": llm_embed_today,
@@ -856,8 +1085,319 @@ class Panel:
             "recall": diag,
         }
         self._attach_skill_snapshot(base, iid, now_ts)
+        self._attach_advanced_snapshot(base, iid, now_ts)
         base["counters"]["studied_today"] = base["learning_stats"].get("studied_today", 0)
         return base
+
+    async def get_mind_graph(self, q):
+        """Граф знаний (понятия, убеждения, гипотезы, интересы, аффект) и 7-дневный ряд диагностики."""
+        iid = self.owner_instance()
+        empty_counts = {"concept": 0, "belief": 0, "hypothesis": 0, "interest": 0, "affect": 0}
+        if not iid:
+            return {
+                "nodes": [],
+                "edges": [],
+                "timeline": [],
+                "latest": None,
+                "budget_scale": 1.0,
+                "counts": empty_counts,
+            }
+
+        now_ts = float(self.clock.time())
+        nodes = []
+        node_ids = set()
+        counts = dict(empty_counts)
+
+        def _trunc(txt, lim=44):
+            s = " ".join(str(txt or "").split()).strip()
+            return (s[: lim - 1].rstrip() + "…") if len(s) > lim else s
+
+        def _unit(v, default=0.5):
+            try:
+                return round(max(0.0, min(1.0, float(v))), 4)
+            except (TypeError, ValueError):
+                return default
+
+        # 1. Понятия (до 22 узлов)
+        concept_rows = self._learning().list_all(iid, limit=22, now=now_ts)
+        concept_index = []  # (node_id, raw_id, norm_name, name_stems, all_stems)
+        for raw_c in concept_rows:
+            c = self._format_concept(raw_c, now=now_ts)
+            nid = f"concept:{c['id']}"
+            eff = _unit(c.get("effective_mastery", c.get("mastery", 0.2)), 0.2)
+            nodes.append({
+                "id": nid,
+                "kind": "concept",
+                "label": _trunc(c["name"], 36),
+                "domain": c.get("domain") or "general",
+                "score": eff,
+                "detail": c.get("summary") or "",
+                "gaps": list(c.get("gaps") or []),
+                "meta": {
+                    "raw_id": int(c["id"]),
+                    "full_label": c["name"],
+                    "mastery": _unit(c.get("mastery", eff), eff),
+                    "reps": int(c.get("reps") or 0),
+                    "lapses": int(c.get("lapses") or 0),
+                    "ease": round(float(c.get("ease") or 2.5), 2),
+                    "due": bool(c.get("due")),
+                    "review_in": c.get("review_in") or "",
+                    "last_studied_str": c.get("last_studied_str") or "",
+                },
+            })
+            node_ids.add(nid)
+            counts["concept"] += 1
+            cnorm = norm_text(c["name"]) or str(c.get("norm_name") or "").strip().lower()
+            nstems = set(content_stems(c["name"]))
+            astems = set(content_stems(f"{c['name']} {c.get('summary') or ''}"[:260]))
+            concept_index.append((nid, int(c["id"]), cnorm, nstems, astems))
+
+        # 2. Активные убеждения (до 12 узлов)
+        belief_rows = self.store.all(
+            "SELECT * FROM beliefs WHERE instance_id=? AND status='active' AND replaced_by IS NULL "
+            "ORDER BY confidence DESC, updated DESC, id DESC LIMIT 12",
+            iid,
+        )
+        belief_nodes_meta = []
+        for raw_b in belief_rows:
+            b = self._format_belief(raw_b)
+            nid = f"belief:{b['id']}"
+            nodes.append({
+                "id": nid,
+                "kind": "belief",
+                "label": _trunc(b["rule"], 40),
+                "domain": b.get("domain") or "general",
+                "score": _unit(b.get("confidence", 0.6), 0.6),
+                "detail": b["rule"],
+                "meta": {
+                    "raw_id": int(b["id"]),
+                    "status": b.get("status") or "active",
+                    "evidence": int(b.get("evidence") or 1),
+                    "errors": int(b.get("errors") or 0),
+                    "about": b.get("about") or "",
+                    "updated_str": b.get("updated_str") or "",
+                },
+            })
+            node_ids.add(nid)
+            counts["belief"] += 1
+            belief_nodes_meta.append((nid, norm_text(b["rule"]), _unit(b.get("confidence", 0.6), 0.6)))
+
+        # 3. Гипотезы (до 10 узлов)
+        hyp_rows = self.store.all(
+            "SELECT * FROM hypotheses WHERE instance_id=? "
+            "ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'confirmed' THEN 1 WHEN 'refuted' THEN 2 ELSE 3 END, "
+            "confidence DESC, updated DESC, id DESC LIMIT 10",
+            iid,
+        )
+        hyp_links = []
+        for raw_h in hyp_rows:
+            h = self._format_hypothesis(raw_h)
+            nid = f"hypothesis:{h['id']}"
+            sc = _unit(h.get("confidence", 0.5), 0.5)
+            nodes.append({
+                "id": nid,
+                "kind": "hypothesis",
+                "label": _trunc(h["statement"], 40),
+                "domain": h.get("domain") or "general",
+                "score": sc,
+                "detail": h["statement"],
+                "meta": {
+                    "raw_id": int(h["id"]),
+                    "status": h.get("status") or "open",
+                    "prediction": h.get("prediction") or "",
+                    "evidence_for": int(h.get("evidence_for") or 0),
+                    "evidence_against": int(h.get("evidence_against") or 0),
+                    "concept_id": h.get("concept_id"),
+                    "updated_str": h.get("updated_str") or "",
+                },
+            })
+            node_ids.add(nid)
+            counts["hypothesis"] += 1
+            if h.get("concept_id") is not None:
+                hyp_links.append((nid, f"concept:{int(h['concept_id'])}", h.get("status") or "open", sc))
+
+        # 4. Интересы (до 8 узлов)
+        interest_rows = [self._format_interest(it, now=now_ts) for it in self._narrative().top_interests(iid, limit=8, now=now_ts)]
+        interest_match_meta = []
+        for it in interest_rows:
+            nid = f"interest:{it['id']}"
+            sc = _unit(it.get("effective_weight", it.get("weight", 0.5)), 0.5)
+            nodes.append({
+                "id": nid,
+                "kind": "interest",
+                "label": _trunc(it["topic"], 34),
+                "domain": it.get("origin") or "chat",
+                "score": sc,
+                "detail": f"Интерес «{it['topic']}» (источник: {it.get('origin') or 'chat'})",
+                "meta": {
+                    "raw_id": int(it["id"]),
+                    "full_label": it["topic"],
+                    "origin": it.get("origin") or "chat",
+                    "weight": _unit(it.get("weight", sc), sc),
+                    "last_engaged_str": it.get("last_engaged_str") or "",
+                },
+            })
+            node_ids.add(nid)
+            counts["interest"] += 1
+            inorm = norm_text(it["topic"]) or str(it.get("norm_topic") or "").strip().lower()
+            istems = set(content_stems(it["topic"]))
+            interest_match_meta.append((nid, it["topic"], inorm, istems, sc))
+
+        # 5. Аффективные маркеры (до 8 узлов; итого жёсткий кап <= 60)
+        affect_rows = [self._format_affect(a, now=now_ts) for a in self._affect().list_all(iid, limit=8)]
+        affect_match_meta = []
+        for af in affect_rows:
+            nid = f"affect:{af['id']}"
+            lbl = af.get("label") or af.get("target_key") or ""
+            sc = _unit(af.get("effective_strength", af.get("strength", 0.5)), 0.5)
+            val = round(max(-1.0, min(1.0, float(af.get("valence") or 0.0))), 4)
+            nodes.append({
+                "id": nid,
+                "kind": "affect",
+                "label": _trunc(lbl, 34),
+                "domain": af.get("target_type") or "topic",
+                "score": sc,
+                "valence": val,
+                "detail": af.get("note") or f"Эмоциональный маркер ({af.get('target_type') or 'topic'}: {af.get('target_key') or ''})",
+                "meta": {
+                    "raw_id": int(af["id"]),
+                    "full_label": lbl,
+                    "target_type": af.get("target_type") or "topic",
+                    "target_key": af.get("target_key") or "",
+                    "arousal": _unit(af.get("arousal", 0.2), 0.2),
+                    "hits": int(af.get("hits") or 1),
+                    "updated_str": af.get("updated_str") or "",
+                },
+            })
+            node_ids.add(nid)
+            counts["affect"] += 1
+            ak = norm_text(af.get("target_key") or "")
+            al = norm_text(lbl)
+            astems = set(content_stems(f"{af.get('target_key') or ''} {lbl}"))
+            affect_match_meta.append((nid, af.get("target_type") or "", str(af.get("target_key") or ""), ak, al, astems, af.get("note") or "", sc))
+
+        # 6. Рёбра графа
+        edges = []
+        seen_edges = set()
+
+        def _add_edge(src, dst, relation, note="", strength=0.6):
+            if src == dst or src not in node_ids or dst not in node_ids:
+                return
+            key = (src, dst, relation)
+            if key in seen_edges:
+                return
+            seen_edges.add(key)
+            edges.append({
+                "source": src,
+                "target": dst,
+                "relation": relation,
+                "note": str(note or "")[:120],
+                "strength": round(max(0.1, min(1.0, float(strength or 0.6))), 3),
+            })
+
+        # 6a. concept_links
+        link_rows = self.store.all(
+            "SELECT src_id, dst_id, relation, note, strength FROM concept_links "
+            "WHERE instance_id=? ORDER BY strength DESC, id DESC LIMIT 120",
+            iid,
+        )
+        for lk in link_rows:
+            _add_edge(
+                f"concept:{int(lk['src_id'])}",
+                f"concept:{int(lk['dst_id'])}",
+                str(lk.get("relation") or "related"),
+                lk.get("note") or "",
+                lk.get("strength") or 0.6,
+            )
+
+        # 6b. hypotheses.concept_id -> concept
+        for h_nid, c_nid, h_st, h_sc in hyp_links:
+            _add_edge(h_nid, c_nid, "tests", h_st, h_sc)
+
+        def _concept_match_score(key_norms, item_stems, cnorm, nstems, astems):
+            best = 0.0
+            for kn in key_norms:
+                if not kn or not cnorm or len(kn) < 3 or len(cnorm) < 3:
+                    continue
+                if kn == cnorm:
+                    best = max(best, 1.0)
+                elif len(kn) >= 4 and len(cnorm) >= 4 and (kn in cnorm or cnorm in kn):
+                    best = max(best, 0.85)
+            if item_stems and nstems:
+                ov_n = len(item_stems & nstems)
+                if ov_n > 0:
+                    best = max(best, 0.72 + 0.2 * (ov_n / max(1, len(nstems))))
+            if best == 0.0 and item_stems and astems:
+                ov_a = len(item_stems & astems)
+                if ov_a >= 2 or (ov_a == 1 and len(item_stems) == 1 and len(nstems) <= 2):
+                    best = max(best, 0.55)
+            return best
+
+        # 6c. interests -> concepts
+        for i_nid, topic, inorm, istems, isc in interest_match_meta:
+            hits = []
+            for c_nid, _cid, cnorm, nstems, astems in concept_index:
+                ms = _concept_match_score((inorm,), istems, cnorm, nstems, astems)
+                if ms > 0.0:
+                    hits.append((ms, c_nid))
+            hits.sort(key=lambda x: -x[0])
+            for ms, c_nid in hits[:2]:
+                _add_edge(i_nid, c_nid, "interest", topic, max(isc, ms * 0.8))
+
+        # 6d. affective_tags -> concepts
+        for a_nid, ttype, raw_tkey, ak, al, astems_tag, anote, asc in affect_match_meta:
+            if ttype == "concept" and raw_tkey.strip().isdigit():
+                direct_cid = f"concept:{int(raw_tkey.strip())}"
+                if direct_cid in node_ids:
+                    _add_edge(a_nid, direct_cid, "affect", anote, max(asc, 0.8))
+                    continue
+            hits = []
+            for c_nid, _cid, cnorm, nstems, astems in concept_index:
+                ms = _concept_match_score((ak, al), astems_tag, cnorm, nstems, astems)
+                if ms > 0.0:
+                    hits.append((ms, c_nid))
+            hits.sort(key=lambda x: -x[0])
+            for ms, c_nid in hits[:2]:
+                _add_edge(a_nid, c_nid, "affect", anote, max(asc, ms * 0.8))
+
+        # 6e. beliefs -> concepts (высокоточное совпадение полного названия понятия в правиле убеждения)
+        for b_nid, bnorm, bsc in belief_nodes_meta:
+            if not bnorm:
+                continue
+            for c_nid, _cid, cnorm, _nstems, _astems in concept_index:
+                if len(cnorm) >= 4 and cnorm in bnorm:
+                    _add_edge(b_nid, c_nid, "belief", "", bsc)
+                    break
+
+        # 7. 7-дневный ряд самодиагностики
+        diag_eng = self._diagnostics()
+        raw_tl = diag_eng.timeline(iid, days=7)
+        timeline = [
+            {
+                "day": d.get("day") or "",
+                "avg_mood_v": d.get("avg_mood_v", 0.0),
+                "avg_mood_a": d.get("avg_mood_a", 0.3),
+                "pred_errors": d.get("pred_errors", 0),
+                "llm_calls": d.get("llm_calls", 0),
+                "llm_fail_rate": d.get("llm_fail_rate", 0.0),
+                "budget_scale": d.get("budget_scale", 1.0),
+                "audit_errors": d.get("audit_errors", 0),
+                "audit_oddities": d.get("audit_oddities", 0),
+                "skill_success_rate": d.get("skill_success_rate", 0.0),
+                "problem_models": list(d.get("problem_models") or []),
+                "summary": d.get("summary") or "",
+            }
+            for d in raw_tl
+        ]
+        latest_diag = diag_eng.latest(iid)
+        return {
+            "nodes": nodes[:60],
+            "edges": edges,
+            "timeline": timeline,
+            "latest": self._format_diag(latest_diag) if latest_diag else None,
+            "budget_scale": diag_eng.current_budget_scale(iid),
+            "counts": counts,
+        }
 
     async def do_mind_toggle(self, b):
         key = str(b.get("key") or "").strip()
@@ -1218,6 +1758,180 @@ class Panel:
             return self._json({"ok": False, "error": "гипотеза не найдена"}, status=404)
         self._reasoning().delete(iid, hid)
         return {"ok": True, "id": hid}
+
+    # ---------- расширенные когнитивные навыки (Wave 3) ----------
+    async def do_calc(self, b):
+        if not is_agi_enabled(self.store, "agi.sandbox"):
+            return {
+                "ok": False,
+                "result": "",
+                "output": "",
+                "error": "песочница расчётов выключена (agi.sandbox)",
+                "steps": 0,
+            }
+        raw_code = b.get("code")
+        if not isinstance(raw_code, str) or not raw_code.strip():
+            return self._json(
+                {"ok": False, "result": "", "output": "", "error": "нужен код для вычисления", "steps": 0},
+                status=400,
+            )
+        try:
+            timeout = max(0.05, min(2.0, float(b.get("timeout", 0.5))))
+        except (TypeError, ValueError):
+            timeout = 0.5
+        res = await asyncio.to_thread(self._sandbox().run, raw_code, timeout)
+        return {
+            "ok": bool(res.get("ok")),
+            "result": str(res.get("result") or ""),
+            "output": str(res.get("output") or ""),
+            "error": str(res.get("error") or ""),
+            "steps": int(res.get("steps") or 0),
+        }
+
+    async def do_chapter_now(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса", "chapter": None}
+        ch = await self._narrative().consolidate_chapter(iid, self.mind, force=True)
+        if not ch:
+            return {
+                "ok": False,
+                "error": "не удалось собрать главу (нет модели или недостаточно материала)",
+                "chapter": None,
+            }
+        return {"ok": True, "chapter": self._format_chapter(ch)}
+
+    async def do_creative_step(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса", "project": None}
+        creative = self._creative()
+        pid = None
+        created_new = False
+
+        if b.get("id") not in (None, ""):
+            pid = self.num(b.get("id"))
+            if pid <= 0:
+                return self._json({"ok": False, "error": "некорректный id проекта"}, status=400)
+            row = self.store.one(
+                "SELECT id, status FROM creative_projects WHERE id=? AND instance_id=?",
+                pid, iid,
+            )
+            if not row:
+                return self._json({"ok": False, "error": "проект не найден"}, status=404)
+            if row["status"] in ("done", "abandoned"):
+                return self._json({"ok": False, "error": "проект уже завершён"}, status=400)
+        elif str(b.get("title") or "").strip():
+            title = " ".join(str(b.get("title") or "").split()).strip()[:160]
+            kind = str(b.get("kind") or "note").strip().lower()
+            inspiration = str(b.get("inspiration") or "").strip()[:300]
+            steps = b.get("steps") if isinstance(b.get("steps"), list) else None
+            pid = creative.create(iid, title, kind=kind, inspiration=inspiration, steps=steps)
+            if not pid:
+                return self._json({"ok": False, "error": "некорректное название проекта"}, status=400)
+            created_new = True
+
+        res = await creative.advance_project(iid, self.mind, project_id=pid, force=True)
+        if res is not None:
+            return {
+                "ok": True,
+                "id": int(res["id"]),
+                "project": self._format_creative(res),
+                "advanced": True,
+            }
+        if created_new and pid:
+            proj = creative.get(iid, pid)
+            return {
+                "ok": True,
+                "id": int(pid),
+                "project": self._format_creative(proj) if proj else None,
+                "advanced": False,
+            }
+        return {
+            "ok": False,
+            "error": "не удалось выполнить творческий шаг (сбой модели или нет активной модели)",
+            "project": None,
+        }
+
+    async def do_creative_delete(self, b):
+        iid = self.owner_instance()
+        pid = self.num(b.get("id"))
+        if not (iid and pid):
+            return self._json({"ok": False, "error": "нужен id проекта"}, status=400)
+        if not self.store.val("SELECT id FROM creative_projects WHERE id=? AND instance_id=?", pid, iid):
+            return self._json({"ok": False, "error": "проект не найден"}, status=404)
+        self.store.run(
+            "DELETE FROM workspace_items WHERE instance_id=? AND slot='creative' AND key=?",
+            iid, f"proj:{pid}",
+        )
+        self._creative().delete(iid, pid)
+        return {"ok": True, "id": pid}
+
+    async def do_fact_check(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {"ok": False, "error": "нет активного инстанса", "claim": None}
+        if b.get("id") not in (None, ""):
+            cid = self.num(b.get("id"))
+            if cid <= 0:
+                return self._json({"ok": False, "error": "нужен id или текст утверждения"}, status=400)
+            if not self.store.val("SELECT id FROM epistemic_claims WHERE id=? AND instance_id=?", cid, iid):
+                return self._json({"ok": False, "error": "утверждение не найдено"}, status=404)
+            target = cid
+        else:
+            claim_text = " ".join(str(b.get("claim") or b.get("text") or "").split()).strip()[:360]
+            if not claim_text:
+                return self._json({"ok": False, "error": "нужен id или текст утверждения"}, status=400)
+            target = claim_text
+        search = getattr(self.mind, "search", None)
+        llm = getattr(self.mind, "llm", self.llm)
+        res = await self._epistemic().fact_check(iid, target, search=search, llm=llm)
+        if not res or not res.get("id") or res.get("error"):
+            err = (res or {}).get("error") or "не удалось проверить утверждение"
+            status = 404 if err == "claim_not_found" else 400
+            return self._json({"ok": False, "error": err, "claim": None}, status=status)
+        return {"ok": True, "claim": self._format_claim(res)}
+
+    async def do_claim_delete(self, b):
+        iid = self.owner_instance()
+        cid = self.num(b.get("id"))
+        if not (iid and cid):
+            return self._json({"ok": False, "error": "нужен id утверждения"}, status=400)
+        if not self.store.val("SELECT id FROM epistemic_claims WHERE id=? AND instance_id=?", cid, iid):
+            return self._json({"ok": False, "error": "утверждение не найдено"}, status=404)
+        self._epistemic().delete(iid, cid)
+        return {"ok": True, "id": cid}
+
+    async def do_affect_delete(self, b):
+        iid = self.owner_instance()
+        aid = self.num(b.get("id"))
+        if not (iid and aid):
+            return self._json({"ok": False, "error": "нужен id маркера"}, status=400)
+        if not self.store.val("SELECT id FROM affective_tags WHERE id=? AND instance_id=?", aid, iid):
+            return self._json({"ok": False, "error": "маркер не найден"}, status=404)
+        self._affect().delete(iid, aid)
+        return {"ok": True, "id": aid}
+
+    async def do_diag_run(self, b):
+        iid = self.owner_instance()
+        if not iid:
+            return {
+                "ok": False,
+                "error": "нет активного инстанса",
+                "latest": None,
+                "timeline": [],
+                "budget_scale": 1.0,
+            }
+        diag = self._diagnostics()
+        latest = diag.run_daily(iid, self.mind)
+        timeline = [self._format_diag(x) for x in diag.timeline(iid, days=7)]
+        scale = diag.current_budget_scale(iid)
+        return {
+            "ok": True,
+            "latest": self._format_diag(latest),
+            "timeline": timeline,
+            "budget_scale": scale,
+        }
 
     async def do_mc_action(self, b):
         mc = self.mind.platforms.get("minecraft")
