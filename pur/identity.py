@@ -170,10 +170,51 @@ class Identity:
                 "DELETE FROM mental_models WHERE instance_id=? AND user_id=?",
                 mm["instance_id"], user_id,
             )
+        for se in self.store.all(
+            "SELECT * FROM social_edges WHERE user_a=? OR user_b=?", user_id, user_id
+        ):
+            if old_inst and se["instance_id"] == old_inst:
+                continue
+            na = target if se["user_a"] == user_id else se["user_a"]
+            nb = target if se["user_b"] == user_id else se["user_b"]
+            if na == nb:
+                self.store.run("DELETE FROM social_edges WHERE id=?", se["id"])
+                continue
+            if na > nb:
+                na, nb = nb, na
+            existing = self.store.one(
+                "SELECT * FROM social_edges WHERE instance_id=? AND conv_id=? "
+                "AND ((user_a=? AND user_b=?) OR (user_a=? AND user_b=?)) AND id!=?",
+                se["instance_id"], se["conv_id"], na, nb, nb, na, se["id"],
+            )
+            if existing is not None:
+                ia = max(1, int(existing["interactions"] or 1))
+                ib = max(1, int(se["interactions"] or 1))
+                total_i = int(existing["interactions"] or 0) + int(se["interactions"] or 0)
+                merged_aff = round(
+                    (float(existing["affinity"] or 0.5) * ia + float(se["affinity"] or 0.5) * ib)
+                    / (ia + ib),
+                    4,
+                )
+                merged_upd = max(float(existing["updated"] or 0), float(se["updated"] or 0))
+                merged_notes = existing["notes"] or se["notes"] or ""
+                self.store.run(
+                    "UPDATE social_edges SET affinity=?, interactions=?, notes=?, updated=? WHERE id=?",
+                    merged_aff, total_i, merged_notes, merged_upd, existing["id"],
+                )
+                self.store.run("DELETE FROM social_edges WHERE id=?", se["id"])
+            else:
+                self.store.run(
+                    "UPDATE social_edges SET user_a=?, user_b=? WHERE id=?",
+                    na, nb, se["id"],
+                )
         if old_inst:
             for table in ("relations", "facts", "people", "diary", "events", "tasks", "loops",
-                          "prediction_errors", "thoughts", "workspace_items", "goals", "beliefs", "embeddings",
-                          "hypotheses", "concept_links", "concepts", "skills", "mental_models"):
+                          "prediction_errors", "thoughts", "workspace_items",
+                          "creative_projects", "goals", "beliefs", "embeddings",
+                          "hypotheses", "concept_links", "concepts", "skills", "mental_models",
+                          "social_edges", "group_profiles", "affective_tags", "life_chapters",
+                          "interests", "epistemic_claims", "diagnostics_log"):
                 self.store.run(f"DELETE FROM {table} WHERE instance_id=?", old_inst)
             self.store.run("DELETE FROM instances WHERE id=?", old_inst)
         self.store.run("DELETE FROM users WHERE id=?", user_id)

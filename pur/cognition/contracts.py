@@ -21,6 +21,14 @@ AGI_TOGGLES: tuple[str, ...] = (
     "agi.skills",
     "agi.tom",
     "agi.reasoning",
+    "agi.counterfactual",
+    "agi.affect",
+    "agi.narrative",
+    "agi.epistemic",
+    "agi.creative",
+    "agi.sandbox",
+    "agi.social_graph",
+    "agi.auto_budget",
 )
 
 MIND_CONFIG_BOUNDS: dict[str, tuple[int, int]] = {
@@ -31,6 +39,8 @@ MIND_CONFIG_BOUNDS: dict[str, tuple[int, int]] = {
     "agi.mc_max_steps": (1, 15),
     "agi.study_min": (15, 720),
     "agi.max_study_day": (0, 12),
+    "agi.creative_min": (30, 1440),
+    "agi.max_creative_day": (0, 6),
 }
 
 _MIND_CONFIG_ATTRS: dict[str, str] = {
@@ -41,6 +51,13 @@ _MIND_CONFIG_ATTRS: dict[str, str] = {
     "agi.mc_max_steps": "AGI_MC_MAX_STEPS",
     "agi.study_min": "AGI_STUDY_MIN",
     "agi.max_study_day": "AGI_MAX_STUDY_DAY",
+    "agi.creative_min": "AGI_CREATIVE_MIN",
+    "agi.max_creative_day": "AGI_MAX_CREATIVE_DAY",
+}
+
+_TOGGLE_CONFIG_ATTRS: dict[str, str] = {
+    "agi.sandbox": "AGI_SANDBOX_ENABLED",
+    "agi.auto_budget": "AGI_AUTO_BUDGET",
 }
 
 COGNITION_BIAS_KEY: str = "cognition_bias"
@@ -106,6 +123,12 @@ def is_agi_enabled(store: Any = None, toggle: str | None = None) -> bool:
             raw = store.setting(key)
             if raw is not None:
                 return str(raw).strip().lower() not in _FALSY_STRINGS
+        cfg_attr = _TOGGLE_CONFIG_ATTRS.get(key)
+        if cfg_attr is not None:
+            val = getattr(config, cfg_attr, True)
+            if isinstance(val, str):
+                return val.strip().lower() not in _FALSY_STRINGS
+            return bool(val)
     return True
 
 
@@ -439,3 +462,254 @@ class ReasoningEngineProto(Protocol):
         query: str,
         max_chars: int = 260,
     ) -> str: ...
+
+
+@runtime_checkable
+class CounterfactualProto(Protocol):
+    def should_simulate(
+        self,
+        iid: int,
+        situation: str,
+        tom: dict[str, Any] | None = None,
+        mood_v: float = 0.0,
+    ) -> bool: ...
+
+    async def simulate(
+        self,
+        iid: int,
+        mind: Any,
+        situation: str,
+        options: Sequence[str] | None = None,
+        tom: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    def render_prompt(
+        self,
+        result: dict[str, Any] | None,
+        max_chars: int = 240,
+    ) -> str: ...
+
+
+@runtime_checkable
+class AffectiveMemoryProto(Protocol):
+    def tag(
+        self,
+        iid: int,
+        target_type: str,
+        target_key: str,
+        label: str = "",
+        valence: float = 0.0,
+        arousal: float = 0.2,
+        note: str = "",
+        now: float | None = None,
+    ) -> int: ...
+
+    def somatic_bias(
+        self,
+        iid: int,
+        query: str,
+        now: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def top(
+        self,
+        iid: int,
+        target_type: str | None = None,
+        limit: int = 8,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def render_prompt(
+        self,
+        iid: int,
+        query: str = "",
+        now: float | None = None,
+        max_chars: int = 260,
+    ) -> str: ...
+
+
+@runtime_checkable
+class NarrativeIdentityProto(Protocol):
+    def touch_interest(
+        self,
+        iid: int,
+        topic: str,
+        delta: float = 0.12,
+        origin: str = "chat",
+        now: float | None = None,
+    ) -> int: ...
+
+    def top_interests(
+        self,
+        iid: int,
+        limit: int = 6,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def chapters(self, iid: int, limit: int = 5) -> list[dict[str, Any]]: ...
+
+    async def maybe_consolidate_chapter(
+        self,
+        iid: int,
+        mind: Any,
+        now: float | None = None,
+        force: bool = False,
+    ) -> dict[str, Any] | None: ...
+
+    def render_prompt(
+        self,
+        iid: int,
+        now: float | None = None,
+        max_chars: int = 320,
+    ) -> str: ...
+
+
+@runtime_checkable
+class EpistemicVigilanceProto(Protocol):
+    def record_claim(
+        self,
+        iid: int,
+        claim: str,
+        source_kind: str = "user_claim",
+        reliability: float | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def detect_conflicts(
+        self,
+        iid: int,
+        claim: str,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]: ...
+
+    async def verify_claim(
+        self,
+        iid: int,
+        mind: Any,
+        claim_id_or_text: int | str,
+        now: float | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    def list_claims(
+        self,
+        iid: int,
+        status: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]: ...
+
+    def render_prompt(
+        self,
+        iid: int,
+        query: str = "",
+        max_chars: int = 260,
+    ) -> str: ...
+
+
+@runtime_checkable
+class CreativeStudioProto(Protocol):
+    def start_project(
+        self,
+        iid: int,
+        title: str,
+        kind: str = "note",
+        inspiration: str = "",
+        steps: Sequence[Any] | None = None,
+        goal_id: int | None = None,
+        now: float | None = None,
+    ) -> int: ...
+
+    def list_projects(
+        self,
+        iid: int,
+        status: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]: ...
+
+    async def step(
+        self,
+        iid: int,
+        mind: Any,
+        project_id: int | None = None,
+        now: float | None = None,
+        force: bool = False,
+    ) -> dict[str, Any] | None: ...
+
+    def render_prompt(self, iid: int, max_chars: int = 260) -> str: ...
+
+
+@runtime_checkable
+class SafeSandboxProto(Protocol):
+    def validate_ast(self, code: str) -> tuple[bool, str]: ...
+
+    def evaluate(self, code: str, timeout_sec: float = 1.5) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class SocialGraphProto(Protocol):
+    def observe_group_messages(
+        self,
+        iid: int,
+        conv_id: int,
+        messages: Sequence[dict[str, Any]],
+        now: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def edges_for(
+        self,
+        iid: int,
+        conv_id: int,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]: ...
+
+    def group_profile(self, iid: int, conv_id: int) -> dict[str, Any]: ...
+
+    def render_prompt(
+        self,
+        iid: int,
+        conv_id: int,
+        active_user_ids: Sequence[int] | None = None,
+        max_chars: int = 280,
+    ) -> str: ...
+
+
+@runtime_checkable
+class ContextRouterProto(Protocol):
+    def classify_intent(
+        self,
+        text: str,
+        conv_kind: str = "dm",
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, float]: ...
+
+    def select_blocks(
+        self,
+        candidates: dict[str, str],
+        intent: dict[str, float],
+        total_budget: int = 1800,
+    ) -> list[tuple[str, str]]: ...
+
+    def render(
+        self,
+        candidates: dict[str, str],
+        text: str,
+        conv_kind: str = "dm",
+        total_budget: int = 1800,
+        extra: dict[str, Any] | None = None,
+    ) -> str: ...
+
+
+@runtime_checkable
+class SelfDiagnosticsProto(Protocol):
+    def collect_daily(
+        self,
+        iid: int,
+        mind: Any,
+        now: float | None = None,
+    ) -> dict[str, Any]: ...
+
+    def budget_scale(self, iid: int, now: float | None = None) -> float: ...
+
+    def history(self, iid: int, days: int = 14) -> list[dict[str, Any]]: ...
+
+    def latest(self, iid: int) -> dict[str, Any] | None: ...
