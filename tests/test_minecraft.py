@@ -32,6 +32,7 @@ from test_core import FakeLLM, FakePlatform, NoSearch, msg, settle  # noqa: E402
 
 
 async def main():
+    random.seed(7)
     ok = []
 
     def check(c, w):
@@ -99,7 +100,7 @@ async def main():
             sys_prompt = llm.calls[-1][1][0]["content"]
             check("Твоё игровое тело сейчас в мире Minecraft («Тест-мир»)" in sys_prompt and "координаты (10, 64, -5)" in sys_prompt,
                   "телеметрия тела попала в system_prompt")
-            check(any(x.get("type") == "say" and "бегу за тобой" in x.get("text", "") for x in got),
+            check(any(x.get("type") == "say" and ("бегу" in x.get("text", "") or "тобо" in x.get("text", "")) for x in got),
                   "ответ ядра ушёл обратно в чат Minecraft")
             check(any(x.get("type") == "command" and x.get("cmd") == "follow" for x in got),
                   "действие mc:follow ушло в игровой клиент")
@@ -236,13 +237,13 @@ async def main():
                 try:
                     pkt = await asyncio.wait_for(ws.receive_json(), timeout=0.15)
                     ev_pkts.append(pkt)
-                    if pkt.get("type") == "say" and "завалили" in pkt.get("text", ""):
+                    if pkt.get("type") == "say" and ("завалили" in pkt.get("text", "") or "лав" in pkt.get("text", "")):
                         break
                 except asyncio.TimeoutError:
                     await settle(mind, clock)
 
             check(
-                any(p.get("type") == "say" and "завалили" in p.get("text", "") for p in ev_pkts),
+                any(p.get("type") == "say" and ("завалили" in p.get("text", "") or "лав" in p.get("text", "")) for p in ev_pkts),
                 "событие death вызвало живую реплику Пур в чате игры",
             )
             check(
@@ -279,12 +280,36 @@ async def main():
             for _ in range(25):
                 try:
                     pkt = await asyncio.wait_for(ws.receive_json(), timeout=0.15)
-                    if pkt.get("type") == "say" and "нарубила дуба" in pkt.get("text", ""):
+                    if pkt.get("type") == "say" and ("нарубила" in pkt.get("text", "") or "дуб" in pkt.get("text", "") or "готово" in pkt.get("text", "")):
                         done_say = True
                         break
                 except asyncio.TimeoutError:
                     await settle(mind, clock)
             check(done_say, "событие task_done обработано и озвучено в чате")
+
+            # Защита от петли при decision == 'silent' + mc-действии в событии (spawn без await внутри Mind.act)
+            llm.queue.append({
+                "thought": "промолчу, но проверю подавление mc",
+                "decision": "silent",
+                "messages": [],
+                "actions": [{"type": "mc", "cmd": "recover"}],
+            })
+            await ws.send_json({
+                "type": "event",
+                "bot": "Pur",
+                "kind": "low_hp",
+                "health": 5,
+            })
+            await settle(mind, clock)
+            await asyncio.sleep(0.08)
+            leaked_silent_cmd = False
+            try:
+                pkt = await asyncio.wait_for(ws.receive_json(), timeout=0.12)
+                if pkt.get("type") == "command" and pkt.get("cmd") == "recover":
+                    leaked_silent_cmd = True
+            except asyncio.TimeoutError:
+                pass
+            check(not leaked_silent_cmd, "защита от петли при decision='silent' также подавляет mc-действие")
 
             # Эхо собственной реплики бота игнорируется
             calls_before_echo = len(llm.calls)

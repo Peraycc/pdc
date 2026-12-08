@@ -683,7 +683,7 @@ class Nav extends EventEmitter {
       const dx = aim.x - pos.x; const dz = aim.z - pos.z
       const yaw = yawTo(dx, dz)
       this.head.aim(yaw, pitch, precise ? 'fast' : headSpeed)
-      if (!precise && !this.head.busyGlancing() && t.move === 'walk' && Math.random() < 0.009) this.maybeGlance()
+      if (!precise && !this.hurry && !this.head.busyGlancing() && t.move === 'walk' && Math.random() < 0.009) this.maybeGlance()
       const keys = keysFor(dx, dz, this.head.yaw)
       if (precise) {
         // точные ходы — только «вперёд» и только когда смотрим куда надо

@@ -1,4 +1,5 @@
 // Цели навигации: h(x,y,z) — оценка оставшегося пути, isEnd(x,y,z) — пришли ли.
+const { Vec3 } = require('vec3')
 const dist = (ax, ay, az, bx, by, bz) => Math.hypot(ax - bx, (ay - by) * 1.2, az - bz)
 
 class GoalBlock {
@@ -52,4 +53,33 @@ class GoalFollow extends GoalNear {
   toString () { return `за ${this.entity.username || this.entity.name || 'сущностью'} (r=${this.r})` }
 }
 
-module.exports = { GoalBlock, GoalNear, GoalFollow }
+// Подойти к блоку для взаимодействия с прямой видимостью (не через стену)
+class GoalInteract {
+  constructor (bot, x, y, z, r = 3.2, losFn = null, opts = {}) {
+    this.bot = bot
+    this.x = Math.floor(x)
+    this.y = Math.floor(y)
+    this.z = Math.floor(z)
+    this.r = r
+    this.losFn = losFn
+    this.vantageSet = opts.vantageSet || null
+    this.avoidTop = Boolean(opts.avoidTop)
+  }
+
+  h (x, y, z) { return Math.max(0, dist(x, y, z, this.x, this.y, this.z) - this.r) }
+
+  isEnd (x, y, z) {
+    if (x === this.x && z === this.z && (y === this.y || y + 1 === this.y)) return false
+    if (this.avoidTop && x === this.x && z === this.z && y === this.y + 1) return false
+    if (this.vantageSet) return this.vantageSet.has(`${x},${y},${z}`)
+    if (this.losFn && this.bot) {
+      return this.losFn(this.bot, new Vec3(this.x, this.y, this.z), new Vec3(x + 0.5, y + 1.62, z + 0.5), this.r) === true
+    }
+    const eyeDist = Math.hypot((x + 0.5) - (this.x + 0.5), (y + 1.62) - (this.y + 0.5), (z + 0.5) - (this.z + 0.5))
+    return eyeDist <= this.r + 0.25
+  }
+
+  toString () { return `взаимодействие с ${this.x} ${this.y} ${this.z} (r=${this.r})` }
+}
+
+module.exports = { GoalBlock, GoalNear, GoalFollow, GoalInteract }

@@ -62,7 +62,7 @@ module.exports = {
       return out
     }
 
-    const eyePoint = (poi) => poi.entity.position.offset(0, poi.kind === 'drop' ? 0.3 : 1.6, 0)
+    const eyePoint = (poi) => poi.entity.position.offset(0, poi.kind === 'drop' ? 0.3 : (poi.entity.name === 'enderman' ? 0.8 : 1.6), 0)
 
     function pick () {
       const poi = collect()

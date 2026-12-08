@@ -50,17 +50,8 @@ bridge.start()
 let activeBot = null
 let activeMods = new Map()
 
-const flushMemory = (bot, mods) => {
-  try {
-    const ag = mods && mods.get && mods.get('agency')
-    const mem = (ag && ag.memory) || (bot && bot.pur && bot.pur.memory) || (bot && bot.memory)
-    if (mem && typeof mem.flush === 'function') mem.flush()
-  } catch (e) {}
-}
-
 const shutdown = () => {
   for (const m of activeMods.values()) { try { if (m.stop) m.stop() } catch (e) {} }
-  flushMemory(activeBot, activeMods)
   bridge.stop()
   removePid()
   process.exit(0)
@@ -123,7 +114,6 @@ async function start () {
     log('пур', 'отключилась:', r)
     bridge.detachBot()
     for (const m of mods.values()) { try { if (m.stop) m.stop() } catch (e) { /* модуль уже мёртв */ } }
-    flushMemory(bot, mods)
     retry()
   })
 }

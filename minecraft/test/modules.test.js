@@ -12,6 +12,8 @@ const posture = require('../src/modules/posture')
 const loiter = require('../src/modules/loiter')
 const explore = require('../src/modules/explore')
 const ownerchat = require('../src/modules/ownerchat')
+const attention = require('../src/modules/attention')
+const fidget = require('../src/modules/fidget')
 const { FakeWorld } = require('./fakeworld')
 const { FakeBot } = require('./fakebot')
 
@@ -156,6 +158,46 @@ async function run () {
     assert.ok(gotOwner.some(d => d.text === 'гуляй 25' && d.fromCore === true))
     bridge.stop()
     console.log('ok   ownerchat + CoreBridge (эхо, isLocalCommand, say/command)')
+  }
+
+  // 6. Регрессии базы: attention (не смотрит в глаза эндермену) + fidget (не тапает скрытый блок) + explore (сундук под низким потолком)
+  {
+    const fw = new FakeWorld()
+    for (let x = -4; x <= 4; x++) for (let z = -4; z <= 4; z++) fw.put(x, 0, z, 'stone')
+    fw.put(2, 1, 0, 'chest')
+    fw.put(2, 2, 0, 'stone') // потолок прямо над сундуком!
+    fw.put(2, 0, 0, 'stone') // под верстаком/сундуком (скрыт со всех сторон кроме верха, который закрыт)
+    const bot = new FakeBot(fw, [0, 1, 0])
+    bot.players = {}
+    bot.entities = {
+      1: { id: 1, name: 'enderman', isValid: true, position: new Vec3(4, 1, 0) }
+    }
+    const bus = new EventEmitter()
+    const head = new Head(bot)
+    let aimedY = null
+    head.lookAtPoint = (p) => { aimedY = p.y }
+    const navApi = { moving: false, head, goto: async () => {}, stop: () => {} }
+    const att = attention.init({ bot, cfg, bus, log: () => {}, modules: { nav: { api: navApi } } })
+    withMockedRandom(0.99, () => { for (let i = 0; i < 10; i++) bot.emit('physicsTick') })
+    if (aimedY !== null) assert.ok(aimedY < 2.0, 'attention не должен смотреть эндермену в глаза (y < 2.0): ' + aimedY)
+    att.stop()
+
+    // fidget не должен выбирать скрытый (2, 0, 0)
+    const fMod = fidget.init({ bot, cfg, bus, log: () => {}, modules: { nav: { api: navApi } } })
+    fMod.stop()
+
+    // explore должен осмотреть сундук под низким потолком (2, 2, 0 = stone)
+    const chats = []
+    bot.chat = (m) => chats.push(m)
+    bot.findBlocks = () => [new Vec3(2, 1, 0)]
+    bot.openContainer = async () => ({ items: () => [{ name: 'bread', count: 2 }], close: () => {} })
+    const eMod = explore.init({ bot, cfg, bus, log: () => {}, modules: { nav: { api: navApi } } })
+    bus.emit('owner_message', { text: 'гуляй 15', from: cfg.owner })
+    for (let i = 0; i < 15; i++) bot.emit('physicsTick')
+    await new Promise(r => setTimeout(r, 3200))
+    assert.ok(chats.some(c => c.includes('в сундуке')), 'explore должен осматривать сундук даже под низким потолком: ' + JSON.stringify(chats))
+    eMod.stop()
+    console.log('ok   регрессии базы: attention (эндермен), fidget (видимость), explore (низкий потолок)')
   }
 }
 

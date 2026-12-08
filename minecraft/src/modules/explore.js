@@ -4,7 +4,8 @@
 // кружит вокруг, иногда вприседе). Команды движения хозяина прерывают режим.
 // Логи: [изучение] - старт/финиши станции/мобов, [nav] - планы/приходы.
 const { Vec3 } = require('vec3')
-const { GoalNear } = require('../nav/goals')
+const { GoalNear, GoalInteract } = require('../nav/goals')
+const { hasLineOfSightToBlock } = require('../interact/sight')
 
 const rand = (a, b) => a + Math.random() * (b - a)
 
@@ -46,16 +47,6 @@ module.exports = {
     const nav = modules.nav.api
     const head = nav.head
     const { HOSTILE, PASSIVE } = require('./attention')
-
-    const getAgency = () => ctx.agency || (modules && modules.agency && modules.agency.api) || (bot && bot.pur && bot.pur.agency) || (bot && bot.agency) || null
-    const getMemory = () => {
-      const ag = getAgency()
-      return ctx.memory || (modules && modules.agency && modules.agency.memory) || (ag && ag.memory) || (bot && bot.pur && bot.pur.memory) || (bot && bot.memory) || null
-    }
-    const agencyBusy = () => {
-      const ag = getAgency()
-      return !!(ag && typeof ag.busy === 'function' && ag.busy())
-    }
 
     let active = false // режим «гуляй» включён
     let suppressed = false // «стой» — режим запрещён до нового поручения
@@ -124,22 +115,6 @@ module.exports = {
       return true
     }
 
-    const pauseStepForAgency = () => {
-      if (!active || !busy) return
-      runId++
-      busy = false
-      closeWin()
-      if (bot.entity) { try { bot.setControlState('sneak', false) } catch (_) {} }
-      emitState()
-      log('изучение', 'пауза шага — перехватила более важная задача')
-    }
-
-    const onAgencyBusy = (isBusy) => {
-      if (isBusy) pauseStepForAgency()
-      else if (active) emitState()
-    }
-    bot.on('agency_busy', onAgencyBusy)
-
     bus.on('owner_message', ({ text }) => {
       const t = String(text).toLowerCase().replace(/[.!,]/g, '').trim()
       let m
@@ -150,7 +125,7 @@ module.exports = {
       if (/^(стой|стоп|стоять|отмена|отмени|хватит|прекрати|отбой)$/.test(t)) {
         suppressed = /^(стой|стоп|стоять)$/.test(t)
         stopAll('хозяин остановил')
-      } else if (active && /^(ко мне|иди|сюда|беги|за мной|следуй|домой|на базу|наруби|сруби|поруби|добудь|собери|накопай|копай|сделай|скрафти|переплавь|пожарь|приготовь|построй|поставь|убей|атакуй|бей|охоться|поохоться|защищай|охраняй|ложись|спи|дай|скинь|выброси|сложи|возьми|достань|забери|верни)/.test(t)) {
+      } else if (active && /^(ко мне|иди|сюда|беги|за мной|следуй|сломай|поставь|возьми|подбери)/.test(t)) {
         stopAll('новое поручение хозяина')
         suppressed = false
       } else if (!active) {
@@ -230,15 +205,14 @@ module.exports = {
       const name = NAMES.get(b.name)
       const prep = PREP.get(b.name) || ('в ' + name)
       const myRun = runId
-      const alive = () => active && runId === myRun && !!bot.entity && !agencyBusy()
+      const alive = () => active && runId === myRun && !!bot.entity
       const waitMs = (a, bMs) => sleep(ctx.fastMode ? 15 : rand(a, bMs))
       busy = true
       emitState()
       try {
-        const g = findGround(new Vec3(pos.x, Math.floor(me().y) + 2, pos.z), 4)
-        if (g === null) { seen.add(keyOf(pos)); return }
-        await nav.goto(new GoalNear(pos.x + 0.5, g + 0.6, pos.z + 0.5, 1.6), { timeoutMs: 45000 })
+        await nav.goto(new GoalInteract(bot, pos.x, pos.y, pos.z, 2.8, hasLineOfSightToBlock), { timeoutMs: 45000 })
         if (!alive()) return
+        if (!hasLineOfSightToBlock(bot, pos)) { seen.add(keyOf(pos)); return }
         if (head.hold) head.hold(4.5)
         head.lookAtPoint(new Vec3(pos.x + 0.5, pos.y + 0.5, pos.z + 0.5), 'calm')
         await waitMs(600, 1100)
@@ -271,11 +245,6 @@ module.exports = {
           try {
             await waitMs(1200, 2200)
             const items = c.items() || []
-            const mem = getMemory()
-            if (mem && typeof mem.recordChest === 'function') {
-              const dim = (bot.game && bot.game.dimension) || 'overworld'
-              mem.recordChest(live.position || pos, dim, items.map(it => ({ name: it.name, count: it.count })))
-            }
             stationMeta = {
               items: items.slice(0, 16).map(it => ({ name: it.name, count: it.count }))
             }
@@ -329,23 +298,23 @@ module.exports = {
       const gazeY = e.name === 'enderman' ? 0.8 : 1.4
       const sneakGazeY = e.name === 'enderman' ? 0.8 : 1.2
       const myRun = runId
-      const alive = () => active && runId === myRun && !!bot.entity && !agencyBusy()
+      const alive = () => active && runId === myRun && !!bot.entity
       busy = true
       emitState()
       try {
         const g = spotNear(e)
         if (!g) return
         await nav.goto(g, { timeoutMs: 25000 })
-        if (!alive() || !e.isValid) return
+        if (!alive() || e.isValid === false) return
         if (head.hold) head.hold(3)
         head.lookAtPoint(e.position.offset(0, gazeY, 0), 'calm')
         await sleep(rand(1200, 2400))
-        if (!alive() || !e.isValid) return
+        if (!alive() || e.isValid === false) return
         if (Math.random() < 0.5 && !m.hostile) {
           // кружение: 1–2 круга по 4 точки вокруг моба
           const laps = Math.random() < 0.4 ? 2 : 1
           say('дай-ка погляжу на ' + whom + ' поближе')
-          for (let i = 0; i < laps * 4 && alive() && e.isValid; i++) {
+          for (let i = 0; i < laps * 4 && alive() && e.isValid !== false; i++) {
             const base = e.position
             const ang = (i / 4) * Math.PI * 2 + rand(-0.4, 0.4)
             const r = rand(3, 4.5)
@@ -355,7 +324,7 @@ module.exports = {
             const gr = findGround(new Vec3(x, Math.floor(base.y) + 2, z), 3)
             if (gr === null) continue
             await nav.goto(new GoalNear(x + 0.5, gr + 0.6, z + 0.5, 1.4), { timeoutMs: 15000 })
-            if (!alive() || !e.isValid) return
+            if (!alive() || e.isValid === false) return
             if (head.hold) head.hold(1.5)
             head.lookAtPoint(e.position.offset(0, gazeY, 0), 'calm')
             await sleep(rand(500, 1000))
@@ -404,14 +373,14 @@ module.exports = {
       return false
     }
 
-    bot.on('death', () => stopAll('умерла'))
+    const onDeath = () => stopAll('умерла')
+    bot.on('death', onDeath)
 
     const onTick = () => {
       if (!bot.entity) return
       if (!active || busy) return
       if (++ticks % 10 !== 0) return // раз в полсекунды
       if (suppressed) return
-      if (agencyBusy()) return // приоритетная задача (бой/рефлекс/работа) заняла управление
       if (nav.moving) return // nav сам доведёт до точки
       try {
         const now = Date.now()
@@ -447,7 +416,7 @@ module.exports = {
       stop: () => {
         stopAll('модуль остановлен')
         bot.removeListener('physicsTick', onTick)
-        bot.removeListener('agency_busy', onAgencyBusy)
+        bot.removeListener('death', onDeath)
       }
     }
   }

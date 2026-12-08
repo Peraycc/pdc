@@ -5,6 +5,7 @@
 // внимание в этот момент уходит на него. Сам тычок — сырой пакет block_dig (start → cancel)
 // + взмах руки, как ванильный клиент, без bot.dig (чтобы ничего не сломать).
 const { HOSTILE, PASSIVE } = require('./attention')
+const { findVisibleFace } = require('../interact/sight')
 
 const rand = (a, b) => a + Math.random() * (b - a)
 const MIN_TAP_MS = 250 // белый список: «с первого тычка не сломается»
@@ -20,7 +21,7 @@ module.exports = {
     let tapping = false // идёт серия тычков
     let suppressed = false // «стой» — не тапаем
     let exploreBusy = false // осмотр в explore — не тапаем
-    let timers = []
+    const timers = new Set()
     let lastLogAt = 0
     let ticks = 0
 
@@ -29,10 +30,17 @@ module.exports = {
     bus.on('owner_message', ({ text }) => {
       const t = String(text).toLowerCase().replace(/[.!,]/g, '').trim()
       if (/^(стой|стоп|стоять)$/.test(t)) suppressed = true
-      else if (/^(ко мне|иди сюда|сюда|беги ко мне|бегом ко мне|быстро ко мне|за мной|следуй|иди за мной|иди \d|беги \d)/.test(t)) suppressed = false
+      else if (/^(ко мне|иди сюда|сюда|беги ко мне|бегом ко мне|быстро ко мне|за мной|следуй|иди за мной|иди \d|беги \d|сломай|поставь|возьми|подбери)/.test(t)) suppressed = false
     })
 
-    const later = (fn, ms) => timers.push(setTimeout(fn, ms))
+    const later = (fn, ms) => {
+      const id = setTimeout(() => {
+        timers.delete(id)
+        fn()
+      }, ms)
+      timers.add(id)
+      return id
+    }
 
     // моб рядом — не до постукиваний
     function mobNear () {
@@ -60,16 +68,16 @@ module.exports = {
             let t
             try { t = bot.digTime(b) } catch (_) { continue }
             if (t < MIN_TAP_MS) continue
-            const center = p.offset(0.5, 0.5, 0.5)
-            if (center.distanceTo(eye) > 4.5) continue
-            cands.push(center)
+            const vis = findVisibleFace(bot, p, eye)
+            if (!vis.visible || !vis.hit) continue
+            cands.push({ center: vis.hit.intersect, loc: p, faceId: vis.hit.faceId })
           }
         }
       }
       if (!cands.length) return null
       const inView = cands.filter(c => {
-        const dx = c.x - eye.x
-        const dz = c.z - eye.z
+        const dx = c.center.x - eye.x
+        const dz = c.center.z - eye.z
         let dyaw = Math.abs(Math.atan2(-dx, -dz) - head.yaw)
         while (dyaw > Math.PI) dyaw = 2 * Math.PI - dyaw
         return dyaw < 1.6
@@ -98,16 +106,19 @@ module.exports = {
 
     const blocked = () => nav.moving || suppressed || exploreBusy || !!(bot.currentWindow && bot.currentWindow !== bot.inventory)
 
-    function tapOnce (center, left) {
+    function tapOnce (target, left) {
       if (blocked()) { abortSeries(); return }
-      head.glanceAt(center, rand(1.0, 1.8)) // взгляд держим, пока тапаем
-      const loc = center.floored()
-      bot._client.write('block_dig', { status: 0, location: loc, face: 1 }) // начало «копания»
+      head.glanceAt(target.center, rand(1.0, 1.8)) // взгляд держим, пока тапаем
+      if (bot._client && typeof bot._client.write === 'function') {
+        bot._client.write('block_dig', { status: 0, location: target.loc, face: target.faceId, sequence: 0 }) // начало «копания»
+      }
       bot.swingArm()
       later(() => {
-        bot._client.write('block_dig', { status: 1, location: loc, face: 0 }) // отмена — блок цел
+        if (bot._client && typeof bot._client.write === 'function') {
+          bot._client.write('block_dig', { status: 1, location: target.loc, face: 0, sequence: 0 }) // отмена — блок цел
+        }
         if (blocked()) { abortSeries(); return }
-        if (left > 1) later(() => tapOnce(center, left - 1), rand(250, 700))
+        if (left > 1) later(() => tapOnce(target, left - 1), rand(250, 700))
         else {
           tapping = false
           nextTapAt = Date.now() + rand(12000, 30000)
@@ -115,36 +126,37 @@ module.exports = {
       }, rand(110, 240))
     }
 
-    function tapSeries (center, left) {
-      head.glanceAt(center, rand(1.2, 2.0)) // сначала взгляд на блок...
-      const t = aimTo(center)
+    function tapSeries (target, left) {
+      head.glanceAt(target.center, rand(1.2, 2.0)) // сначала взгляд на блок...
+      const t = aimTo(target.center)
       const t0 = Date.now()
       const poll = setInterval(() => {
-        if (blocked()) { clearInterval(poll); abortSeries(); return }
+        if (blocked()) { clearInterval(poll); timers.delete(poll); abortSeries(); return }
         // ...и только когда голова довернулась (или 1.5 с максимум) — первый тычок
         if (offFrom(t) < 0.12 || Date.now() - t0 > 1500) {
           clearInterval(poll)
-          tapOnce(center, left)
+          timers.delete(poll)
+          tapOnce(target, left)
         }
       }, 60)
-      timers.push(poll)
+      timers.add(poll)
     }
 
     const onTick = () => {
       if (!bot.entity || tapping || suppressed || exploreBusy) return
       if (++ticks % 10 !== 0) return // раз в полсекунды
       if (nav.moving || bot.heldItem || (bot.currentWindow && bot.currentWindow !== bot.inventory) || Date.now() < nextTapAt || mobNear()) return
-      const center = findTapBlock()
-      if (!center) return
+      const target = findTapBlock()
+      if (!target) return
       tapping = true
       if (Date.now() - lastLogAt > 30000) {
         lastLogAt = Date.now()
         log('простой', 'постучу по блоку, пока стою')
       }
-      tapSeries(center, 1 + Math.floor(rand(0, 3))) // 1–3 тычка
+      tapSeries(target, 1 + Math.floor(rand(0, 3))) // 1–3 тычка
     }
 
     bot.on('physicsTick', onTick)
-    return { stop: () => { bot.removeListener('physicsTick', onTick); for (const t of timers) clearTimeout(t); timers = [] } }
+    return { stop: () => { bot.removeListener('physicsTick', onTick); for (const t of timers) clearTimeout(t); timers.clear() } }
   }
 }

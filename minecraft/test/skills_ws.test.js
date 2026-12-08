@@ -282,20 +282,17 @@ async function run () {
     assert.ok(unkRes && unkRes.ok === false && unkRes.status === 'failed', 'неизвестный навык возвращает status=failed')
     console.log('ok   неизвестный навык -> skill_result failed')
 
-    // 3. scan_area + explore_state уведомление через agency.run
-    const exploreStates = []
-    bus.on('explore_state', (s) => exploreStates.push(s))
+    // 3. scan_area
     wsOut.length = 0
     bridge.handleIncoming({ type: 'skill', id: 's-scan', name: 'scan_area', params: { radius: 16 } })
     const scanRes = await waitUntil(() => wsOut.find(m => m.type === 'skill_result' && m.id === 's-scan'), 2000)
     assert.ok(scanRes && scanRes.ok === true && scanRes.status === 'done', 'scan_area успешен')
-    assert.ok(scanRes.obs && scanRes.obs.scan && scanRes.obs.scan.blocks.chest && scanRes.obs.scan.blocks.furnace, 'scan_area нашёл сундук и печку')
-    assert.ok(scanRes.obs.scan.hostiles.some(h => h.name === 'zombie'), 'scan_area видит враждебного моба')
-    assert.ok(exploreStates.some(s => s.source === 'agency' && s.busy === true), 'RPC-навык уступает фоновые модули через agency explore_state')
-    console.log('ok   scan_area через agency.run + explore_state')
+    assert.ok(scanRes.obs && scanRes.obs.scan && scanRes.obs.scan.stations.some(s => s.name === 'chest') && scanRes.obs.scan.stations.some(s => s.name === 'furnace'), 'scan_area нашёл сундук и печку')
+    assert.ok(scanRes.obs.scan.entities.some(e => e.name === 'zombie'), 'scan_area видит враждебного моба')
+    console.log('ok   scan_area')
 
-    // 4. inspect_container, inspect_furnace, eat_food, flee_threat, sleep_bed
-    delete bot.entities[99] // убираем зомби перед спокойными тестами контейнеров
+    // 4. inspect_container, inspect_furnace + честный отказ для ещё не сделанных слоёв 2–4
+    delete bot.entities[99]
 
     wsOut.length = 0
     bridge.handleIncoming({ type: 'skill', id: 's-chest', name: 'inspect_container', params: { x: -3, y: 1, z: 0 } })
@@ -309,50 +306,19 @@ async function run () {
     assert.ok(furnRes && furnRes.ok && furnRes.obs.furnace.output.name === 'iron_ingot', 'inspect_furnace прочитал печку')
     assert.strictEqual(bot.currentWindow, null, 'окно печки закрыто')
 
-    wsOut.length = 0
-    bot.food = 12
-    bridge.handleIncoming({ type: 'skill', id: 's-eat', name: 'eat_food', params: {} })
-    const eatRes = await waitUntil(() => wsOut.find(m => m.type === 'skill_result' && m.id === 's-eat'), 3000)
-    assert.ok(eatRes && eatRes.ok && bot.food > 12, 'eat_food восстановил сытость')
+    for (const stubName of ['eat_food', 'sleep_bed', 'flee_threat', 'craft_item', 'smelt_item', 'build_structure']) {
+      wsOut.length = 0
+      bridge.handleIncoming({ type: 'skill', id: `s-${stubName}`, name: stubName, params: {} })
+      const r = await waitUntil(() => wsOut.find(m => m.type === 'skill_result' && m.id === `s-${stubName}`), 1500)
+      assert.ok(r && r.ok === false && r.status === 'failed' && r.summary.includes('ещё не реализован'), `${stubName} честно отвечает, что слой ещё не реализован`)
+    }
+    console.log('ok   inspect_container, inspect_furnace, заглушки слоёв 2–4')
 
+    // 5. gather_block (через Слой 1 interact), goto_pos, approach_entity, follow, stop
     wsOut.length = 0
-    bot.time.timeOfDay = 14000 // ночь
-    bridge.handleIncoming({ type: 'skill', id: 's-sleep', name: 'sleep_bed', params: {} })
-    const sleepRes = await waitUntil(() => wsOut.find(m => m.type === 'skill_result' && m.id === 's-sleep'), 3000)
-    assert.ok(sleepRes && sleepRes.ok && bot.isSleeping, 'sleep_bed уложил спать в свободную кровать')
-    bot.isSleeping = false
-    bot.time.timeOfDay = 6000
-
-    // flee_threat: ставим зомби рядом и отходим
-    bot.entities[99] = { id: 99, name: 'zombie', type: 'mob', isValid: true, position: bot.entity.position.offset(0, 0, -4) }
-    const distBeforeFlee = bot.entity.position.distanceTo(bot.entities[99].position)
-    wsOut.length = 0
-    bridge.handleIncoming({ type: 'skill', id: 's-flee', name: 'flee_threat', params: { distance: 8 } })
-    const fleeRes = await waitUntil(() => wsOut.find(m => m.type === 'skill_result' && m.id === 's-flee'), 4000)
-    assert.ok(fleeRes && fleeRes.ok && bot.entity.position.distanceTo(bot.entities[99].position) > distBeforeFlee, 'flee_threat увеличил дистанцию от угрозы')
-    delete bot.entities[99]
-    console.log('ok   inspect_container, inspect_furnace, eat_food, sleep_bed, flee_threat')
-
-    // 5. gather_block + craft_item + build_structure(torch) + goto_pos + approach_entity + follow + stop
-    wsOut.length = 0
-    bridge.handleIncoming({ type: 'skill', id: 's-gather', name: 'gather_block', params: { block: 'oak_log', count: 2 } })
+    bridge.handleIncoming({ type: 'skill', id: 's-gather', name: 'gather_block', params: { x: 3, y: 1, z: 0 } })
     const gatherRes = await waitUntil(() => wsOut.find(m => m.type === 'skill_result' && m.id === 's-gather'), 4000)
-    assert.ok(gatherRes && gatherRes.ok && bot.countOf('oak_log') >= 2, 'gather_block добыл oak_log')
-
-    wsOut.length = 0
-    bridge.handleIncoming({ type: 'skill', id: 's-craft', name: 'craft_item', params: { item: 'oak_planks', count: 4 } })
-    const craftRes = await waitUntil(() => wsOut.find(m => m.type === 'skill_result' && m.id === 's-craft'), 4000)
-    assert.ok(craftRes && craftRes.ok && bot.countOf('oak_planks') >= 4, 'craft_item скрафтил oak_planks')
-
-    wsOut.length = 0
-    bridge.handleIncoming({ type: 'skill', id: 's-smelt', name: 'smelt_item', params: { item: 'iron_ingot', count: 1 } })
-    const smeltRes = await waitUntil(() => wsOut.find(m => m.type === 'skill_result' && m.id === 's-smelt'), 4000)
-    assert.ok(smeltRes && smeltRes.status === 'failed' && smeltRes.summary.includes('missing_input'), 'smelt_item корректно делегирует в skills.smeltItem: ' + JSON.stringify(smeltRes))
-
-    wsOut.length = 0
-    bridge.handleIncoming({ type: 'skill', id: 's-build', name: 'build_structure', params: { structure: 'torch' } })
-    const buildRes = await waitUntil(() => wsOut.find(m => m.type === 'skill_result' && m.id === 's-build'), 4000)
-    assert.ok(buildRes && buildRes.ok, 'build_structure поставил факел')
+    assert.ok(gatherRes && gatherRes.ok && fw.block(3, 1, 0).name === 'air', 'gather_block сломал oak_log через Слой 1: ' + JSON.stringify(gatherRes))
 
     wsOut.length = 0
     bridge.handleIncoming({ type: 'skill', id: 's-goto', name: 'goto_pos', params: { x: 1, y: 1, z: 1, radius: 1.5 } })
@@ -367,13 +333,13 @@ async function run () {
     wsOut.length = 0
     bridge.handleIncoming({ type: 'skill', id: 's-fol', name: 'follow', params: { target: 'owner' } })
     const folRes = await waitUntil(() => wsOut.find(m => m.type === 'skill_result' && m.id === 's-fol'), 2000)
-    assert.ok(folRes && folRes.ok && bot.pur.agency.getMode() === 'follow', 'follow перевёл в режим follow')
+    assert.ok(folRes && folRes.ok, 'follow запустился')
 
     wsOut.length = 0
     bridge.handleIncoming({ type: 'skill', id: 's-stop', name: 'stop', params: {} })
     const stopRes = await waitUntil(() => wsOut.find(m => m.type === 'skill_result' && m.id === 's-stop'), 2000)
-    assert.ok(stopRes && stopRes.ok && bot.pur.agency.getMode() === 'stay', 'stop остановил и перевёл в режим stay')
-    console.log('ok   gather_block, craft_item, build_structure, goto_pos, approach_entity, follow, stop')
+    assert.ok(stopRes && stopRes.ok, 'stop остановил')
+    console.log('ok   gather_block (Слой 1), goto_pos, approach_entity, follow, stop')
 
     // 6. Отмена навыка через WS v2 {type: 'cancel', id} -> status: 'cancelled'
     wsOut.length = 0

@@ -15,9 +15,14 @@ class Head {
     this.drift = 0 // медленное блуждание взгляда по высоте
     this.glance = null // { yaw, pitch, until }
     this.heldUntil = 0 // удержание взгляда модулями (например, explore при осмотре)
+    this.preciseUntil = 0 // точный режим удержания (минимальный дрейф при копании/установке)
   }
 
-  hold (seconds = 1) { this.heldUntil = Date.now() + seconds * 1000 }
+  hold (seconds = 1, opts = {}) {
+    const until = Date.now() + seconds * 1000
+    this.heldUntil = until
+    if (opts.precise) this.preciseUntil = until
+  }
   busyHolding () { return this.heldUntil > Date.now() }
 
   // Куда смотреть. speed: 'calm' | 'normal' | 'fast'
@@ -53,11 +58,15 @@ class Head {
     if (this.paused) return // взглядом сейчас управляет действие (ставим блок)
     const g =this.busyGlancing() ? this.glance : this.want
     if (!this.busyGlancing()) this.glance = null
-    this.drift = Math.max(-0.08, Math.min(0.08, this.drift + rand(-0.006, 0.006)))
+    const precise = this.preciseUntil > Date.now()
+    const maxDrift = precise ? 0.01 : 0.08
+    const driftStep = precise ? 0.0015 : 0.006
+    const jitterYaw = precise ? 0.0005 : 0.003
+    this.drift = Math.max(-maxDrift, Math.min(maxDrift, this.drift + rand(-driftStep, driftStep)))
     const dy = wrap(g.yaw - this.yaw)
     const dp = (g.pitch + this.drift) - this.pitch
     const k = 0.45 // доля оставшегося угла за тик: быстро в начале, мягко в конце
-    this.yaw = wrap(this.yaw + Math.max(-this.speed, Math.min(this.speed, dy * k)) + rand(-0.003, 0.003))
+    this.yaw = wrap(this.yaw + Math.max(-this.speed, Math.min(this.speed, dy * k)) + rand(-jitterYaw, jitterYaw))
     this.pitch = Math.max(-1.5, Math.min(1.5, this.pitch + Math.max(-this.speed, Math.min(this.speed, dp * k))))
     this.bot.look(this.yaw, this.pitch, true)
   }

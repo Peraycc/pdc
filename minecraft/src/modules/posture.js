@@ -14,14 +14,14 @@ module.exports = {
     let nextPoseAt = Date.now() + rand(8000, 25000) // первая поза через 8–25 с после старта
     let suppressed = false // «стой» — стоять смирно, без поз
     let exploreBusy = false // осмотр в explore — не перебиваем позу
-    let timers = []
+    const timers = new Set()
     let lastLogAt = 0
     let ticks = 0
 
     const standUp = () => {
       if (!sneaking) return
       sneaking = false
-      bot.setControlState('sneak', false)
+      if (bot.entity) bot.setControlState('sneak', false)
     }
 
     bus.on('explore_state', ({ busy }) => {
@@ -32,12 +32,19 @@ module.exports = {
     bus.on('owner_message', ({ text }) => {
       const t = String(text).toLowerCase().replace(/[.!,]/g, '').trim()
       if (/^(стой|стоп|стоять)$/.test(t)) suppressed = true
-      else if (/^(ко мне|иди сюда|сюда|беги ко мне|бегом ко мне|быстро ко мне|за мной|следуй|иди за мной|иди \d|беги \d)/.test(t)) suppressed = false
+      else if (/^(ко мне|иди сюда|сюда|беги ко мне|бегом ко мне|быстро ко мне|за мной|следуй|иди за мной|иди \d|беги \d|сломай|поставь|возьми|подбери)/.test(t)) suppressed = false
       standUp()
       nextPoseAt = Date.now() + rand(8000, 25000)
     })
 
-    const later = (fn, ms) => timers.push(setTimeout(fn, ms))
+    const later = (fn, ms) => {
+      const id = setTimeout(() => {
+        timers.delete(id)
+        fn()
+      }, ms)
+      timers.add(id)
+      return id
+    }
 
     // прыжок на месте безопасен, если над головой свободно
     function canHop () {
@@ -85,9 +92,9 @@ module.exports = {
       stop: () => {
         bot.removeListener('physicsTick', onTick)
         standUp()
-        bot.setControlState('jump', false)
+        if (bot.entity) bot.setControlState('jump', false)
         for (const t of timers) clearTimeout(t)
-        timers = []
+        timers.clear()
       }
     }
   }

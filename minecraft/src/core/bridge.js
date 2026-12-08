@@ -1,6 +1,15 @@
 // Мост к ядру PUR (WebSocket): отправка обогащённого состояния мира, событий и чата, приём реплик и команд.
 const { HOSTILE, PASSIVE } = require('../modules/attention')
-const { isOwnerCommandText, ALLOWED_CORE_CMDS } = require('../modules/commands')
+const { isInteractCommand } = require('../modules/interact')
+
+const ALLOWED_CORE_CMDS = new Set([
+  'come', 'rush', 'follow', 'stop', 'explore', 'goto',
+  'gather', 'mine', 'make', 'smelt', 'build',
+  'give', 'deposit', 'withdraw',
+  'attack', 'hunt', 'guard',
+  'eat', 'equip', 'sleep',
+  'set_place', 'go_place', 'recover'
+])
 
 const CMD_MAP = {
   come: () => 'ко мне',
@@ -32,7 +41,7 @@ function isLocalCommand (text) {
   if (/^иди\s+-?\d+\s+-?\d+\s+-?\d+$/.test(t)) return true
   if (/^(снимок|состояние|полигон строй|полигон список|трассы)$/.test(t)) return true
   if (/^(трасса|скажи)\s+.+$/.test(t)) return true
-  if (isOwnerCommandText(text)) return true
+  if (isInteractCommand(text)) return true
   return false
 }
 
@@ -266,15 +275,9 @@ class CoreBridge {
     return (m && m.api) || (this.bot && this.bot.pur && this.bot.pur.skillRpc) || (this.bot && this.bot.skillRpc) || null
   }
 
-  _resolveAgency () {
-    const m = this.mods && this.mods.get && this.mods.get('agency')
-    return (m && m.api) || (this.bot && this.bot.pur && this.bot.pur.agency) || (this.bot && this.bot.agency) || null
-  }
-
-  _resolveMemory () {
-    const m = this.mods && this.mods.get && this.mods.get('agency')
-    const ag = this._resolveAgency()
-    return (m && m.memory) || (ag && ag.memory) || (this.bot && this.bot.pur && this.bot.pur.memory) || (this.bot && this.bot.memory) || null
+  _resolveInteract () {
+    const m = this.mods && this.mods.get && this.mods.get('interact')
+    return (m && m.api) || (this.bot && this.bot.interact) || null
   }
 
   snapshot () {
@@ -288,17 +291,13 @@ class CoreBridge {
     const weather = bot.thunderState > 0 ? 'thunder' : (bot.isRaining ? 'rain' : 'clear')
 
     const nav = this.mods && this.mods.get && this.mods.get('nav') && this.mods.get('nav').api
-    const agency = this._resolveAgency()
-    const memory = this._resolveMemory()
+    const interact = this._resolveInteract()
+    const iStatus = interact && typeof interact.status === 'function' ? interact.status() : null
 
-    const mode = (agency && typeof agency.getMode === 'function' && agency.getMode()) || 'free'
-    const curTask = agency && typeof agency.current === 'function' ? agency.current() : null
-    let task = null
-    if (curTask) {
-      task = typeof curTask === 'object'
-        ? { name: curTask.name || curTask.id || 'task', detail: curTask.detail || '' }
-        : { name: String(curTask), detail: '' }
-    }
+    const mode = 'free'
+    const task = iStatus && iStatus.busy
+      ? { name: iStatus.name || 'interact', detail: iStatus.detail || '' }
+      : null
 
     let activity = 'стоит'
     if (task && task.name) activity = task.detail ? `${task.name} (${task.detail})` : task.name
@@ -340,23 +339,8 @@ class CoreBridge {
       }
     }
 
-    let places = []
-    let recoverableDeath = null
-    if (memory) {
-      if (typeof memory.listPlaces === 'function') {
-        places = (memory.listPlaces() || []).slice(0, 12).map(pl => pl.name || pl.key).filter(Boolean)
-      }
-      if (typeof memory.latestRecoverableDeath === 'function') {
-        const d = memory.latestRecoverableDeath()
-        if (d) {
-          const dPos = normalizePos(d.pos || d)
-          recoverableDeath = {
-            pos: dPos || [0, 0, 0],
-            dimension: d.dimension || dimension
-          }
-        }
-      }
-    }
+    const places = []
+    const recoverableDeath = null
 
     const hp = Math.round(bot.health ?? 20)
     const food = Math.round(bot.food ?? 20)
@@ -458,11 +442,10 @@ class CoreBridge {
         skillRpc.handleCancel(msg)
         return
       }
-      const agency = this._resolveAgency()
-      if (agency) {
-        if (msg.id && typeof agency.cancel === 'function') agency.cancel(msg.id)
-        else if (typeof agency.cancelAll === 'function') agency.cancelAll('core_cancel')
-      }
+      const interact = this._resolveInteract()
+      if (interact && typeof interact.cancel === 'function') interact.cancel('core_cancel')
+      const nav = this.mods && this.mods.get && this.mods.get('nav') && this.mods.get('nav').api
+      if (nav && typeof nav.stop === 'function') nav.stop()
     }
   }
 
